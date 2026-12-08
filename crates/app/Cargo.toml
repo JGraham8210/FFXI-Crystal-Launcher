@@ -1,0 +1,14 @@
+[package]
+name = "crystal-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "crystal"
+path = "src/main.rs"
+
+[dependencies]
+crystal-ipc = { path = "../ipc" }
+crystal-core = { path = "../core" }
+gpui-kit = { version = "0.10.0", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png"] }

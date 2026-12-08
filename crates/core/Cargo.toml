@@ -1,0 +1,16 @@
+[package]
+name = "crystal-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+crystal-ipc = { path = "../ipc" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+chrono.workspace = true
+rand.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

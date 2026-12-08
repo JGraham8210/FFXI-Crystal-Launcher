@@ -1,0 +1,493 @@
+use crate::types::zeroize_byte_slice;
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use std::io::{self, Read, Write};
+use thiserror::Error;
+
+/// Environment variable carrying the loopback IPC socket address (`127.0.0.1:<port>`).
+pub const ENV_IPC_ADDR: &str = "CRYSTAL_IPC_ADDR";
+/// Environment variable carrying the 64-hex-char (256-bit) per-spawn authentication nonce.
+pub const ENV_IPC_TOKEN: &str = "CRYSTAL_IPC_TOKEN";
+
+/// Wire magic prefix (`CRYS` + version `2` mutual HMAC-SHA256 challenge-response).
+const HANDSHAKE_MAGIC: [u8; 5] = *b"CRYS\x02";
+/// Maximum single frame size (4 MiB) to bound memory allocation.
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Debug, Error)]
+pub enum WireError {
+    #[error("I/O error: {0}")]
+    Io(#[from] io::Error),
+    #[error("JSON codec error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("frame too large: {0} bytes")]
+    FrameTooLarge(usize),
+    #[error("invalid handshake magic or version")]
+    BadMagic,
+    #[error("authentication token rejected")]
+    Unauthorized,
+    #[error("invalid hex token format")]
+    InvalidTokenHex,
+}
+
+/// RAII wrapper ensuring transient IPC JSON payload buffers (which may carry `RetailAuthSpec`
+/// or `SubmitOtp`) are volatile-zeroized before heap deallocation on every return path.
+struct ZeroizingBuf(Vec<u8>);
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        zeroize_byte_slice(&mut self.0);
+    }
+}
+
+/// Fill `buf` with cryptographically secure random bytes directly from the OS kernel CSPRNG
+/// (`BCryptGenRandom` on Windows/Wine, `/dev/urandom` on Unix).
+pub fn fill_os_random(buf: &mut [u8]) -> io::Result<()> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        unsafe extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut core::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        for chunk in buf.chunks_mut(u32::MAX as usize) {
+            let status = unsafe {
+                BCryptGenRandom(
+                    core::ptr::null_mut(),
+                    chunk.as_mut_ptr(),
+                    chunk.len() as u32,
+                    BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+                )
+            };
+            if status < 0 {
+                return Err(io::Error::other(format!(
+                    "BCryptGenRandom failed: NTSTATUS 0x{:08X}",
+                    status as u32
+                )));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut f = std::fs::File::open("/dev/urandom")?;
+        f.read_exact(buf)
+    }
+}
+
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Streaming FIPS 180-4 SHA-256 implementation with Drop zeroization.
+struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Sha256State {
+    fn new() -> Self {
+        Self {
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(SHA256_K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+
+        for word in &mut w {
+            unsafe {
+                std::ptr::write_volatile(word, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.h, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let block: &[u8; 64] = data[..64].try_into().unwrap();
+            Self::compress(&mut self.h, block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.buf);
+
+        let mut out = [0u8; 32];
+        for (i, &word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
+impl Drop for Sha256State {
+    fn drop(&mut self) {
+        zeroize_byte_slice(&mut self.buf);
+        for word in &mut self.h {
+            unsafe {
+                std::ptr::write_volatile(word, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// RFC 2104 HMAC-SHA256 over `parts` keyed by a 32-byte token, volatile-zeroizing key pads.
+pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+
+    let mut inner = Sha256State::new();
+    inner.update(&ipad);
+    for part in parts {
+        inner.update(part);
+    }
+    let mut inner_digest = inner.finalize();
+
+    let mut outer = Sha256State::new();
+    outer.update(&opad);
+    outer.update(&inner_digest);
+    let mac = outer.finalize();
+
+    zeroize_byte_slice(&mut ipad);
+    zeroize_byte_slice(&mut opad);
+    zeroize_byte_slice(&mut inner_digest);
+    mac
+}
+
+/// Encode a 32-byte session token as 64 lowercase hex characters.
+pub fn encode_token_hex(token: &[u8; 32]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(64);
+    for &b in token {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decode a 64-char hex string into a 32-byte session token.
+pub fn decode_token_hex(hex: &str) -> Result<[u8; 32], WireError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(WireError::InvalidTokenHex);
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2]).ok_or(WireError::InvalidTokenHex)?;
+        let lo = hex_nibble(bytes[i * 2 + 1]).ok_or(WireError::InvalidTokenHex)?;
+        *slot = (hi << 4) | lo;
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Constant-time 32-byte comparison guarded with `black_box` to prevent compiler short-circuiting.
+fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    let mut diff = 0u8;
+    for i in 0..32 {
+        diff |= std::hint::black_box(a[i] ^ b[i]);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Client side: mutual 256-bit HMAC-SHA256 challenge-response handshake.
+///
+/// Never transmits raw `token` or any token-derived bytes before verifying the server's MAC,
+/// preventing untrusted loopback listeners (`reattach` impersonators) from harvesting tokens or
+/// spoofing an authenticated `pol.exe` host.
+pub fn write_client_handshake<S: Read + Write>(
+    stream: &mut S,
+    token: &[u8; 32],
+) -> Result<(), WireError> {
+    let mut client_nonce = [0u8; 32];
+    fill_os_random(&mut client_nonce)?;
+
+    let mut hello = [0u8; 37];
+    hello[..5].copy_from_slice(&HANDSHAKE_MAGIC);
+    hello[5..37].copy_from_slice(&client_nonce);
+    stream.write_all(&hello)?;
+    stream.flush()?;
+    zeroize_byte_slice(&mut hello);
+
+    // Server responds with `server_nonce (32B) || HMAC(token, "s2c" || client_nonce || server_nonce) (32B)`,
+    // or a 1-byte `0x00` rejection on bad magic.
+    let mut first = [0u8; 1];
+    stream.read_exact(&mut first)?;
+    let mut rest = [0u8; 63];
+    if let Err(err) = stream.read_exact(&mut rest) {
+        zeroize_byte_slice(&mut client_nonce);
+        zeroize_byte_slice(&mut rest);
+        if first[0] == 0
+            && matches!(
+                err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+            )
+        {
+            return Err(WireError::BadMagic);
+        }
+        return Err(WireError::Io(err));
+    }
+
+    let mut server_nonce = [0u8; 32];
+    server_nonce[0] = first[0];
+    server_nonce[1..32].copy_from_slice(&rest[..31]);
+    let mut got_s2c = [0u8; 32];
+    got_s2c.copy_from_slice(&rest[31..63]);
+    zeroize_byte_slice(&mut rest);
+
+    let mut expected_s2c = hmac_sha256(token, &[b"s2c", &client_nonce, &server_nonce]);
+    let server_ok = ct_eq_32(&got_s2c, &expected_s2c);
+    zeroize_byte_slice(&mut got_s2c);
+    zeroize_byte_slice(&mut expected_s2c);
+
+    if !server_ok {
+        // Send 32 random unauthenticated bytes (leaking zero bits of `token`) so the server
+        // deterministically fails its MAC check with `WireError::Unauthorized` without race EOFs.
+        let mut decoy = [0u8; 32];
+        let _ = fill_os_random(&mut decoy);
+        let _ = stream.write_all(&decoy);
+        let _ = stream.flush();
+        zeroize_byte_slice(&mut decoy);
+        zeroize_byte_slice(&mut client_nonce);
+        zeroize_byte_slice(&mut server_nonce);
+        return Err(WireError::Unauthorized);
+    }
+
+    let mut c2s = hmac_sha256(token, &[b"c2s", &client_nonce, &server_nonce]);
+    zeroize_byte_slice(&mut client_nonce);
+    zeroize_byte_slice(&mut server_nonce);
+
+    let write_res = stream.write_all(&c2s).and_then(|()| stream.flush());
+    zeroize_byte_slice(&mut c2s);
+    write_res?;
+
+    let mut ack = [0u8; 1];
+    stream.read_exact(&mut ack)?;
+    if ack[0] != 1 {
+        return Err(WireError::Unauthorized);
+    }
+    Ok(())
+}
+
+/// Server side: mutual 256-bit HMAC-SHA256 challenge-response handshake.
+pub fn accept_server_handshake<S: Read + Write>(
+    stream: &mut S,
+    expected_token: &[u8; 32],
+) -> Result<(), WireError> {
+    let mut hello = [0u8; 37];
+    stream.read_exact(&mut hello)?;
+    if hello[..5] != HANDSHAKE_MAGIC {
+        zeroize_byte_slice(&mut hello);
+        let _ = stream.write_all(&[0u8]);
+        let _ = stream.flush();
+        return Err(WireError::BadMagic);
+    }
+
+    let mut client_nonce = [0u8; 32];
+    client_nonce.copy_from_slice(&hello[5..37]);
+    zeroize_byte_slice(&mut hello);
+
+    let mut server_nonce = [0u8; 32];
+    fill_os_random(&mut server_nonce)?;
+
+    let mut s2c = hmac_sha256(expected_token, &[b"s2c", &client_nonce, &server_nonce]);
+    let mut challenge = [0u8; 64];
+    challenge[..32].copy_from_slice(&server_nonce);
+    challenge[32..64].copy_from_slice(&s2c);
+    zeroize_byte_slice(&mut s2c);
+
+    let write_res = stream.write_all(&challenge).and_then(|()| stream.flush());
+    zeroize_byte_slice(&mut challenge);
+    if let Err(err) = write_res {
+        zeroize_byte_slice(&mut client_nonce);
+        zeroize_byte_slice(&mut server_nonce);
+        return Err(WireError::Io(err));
+    }
+
+    let mut got_c2s = [0u8; 32];
+    if let Err(err) = stream.read_exact(&mut got_c2s) {
+        zeroize_byte_slice(&mut got_c2s);
+        zeroize_byte_slice(&mut client_nonce);
+        zeroize_byte_slice(&mut server_nonce);
+        if matches!(
+            err.kind(),
+            io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        ) {
+            return Err(WireError::Unauthorized);
+        }
+        return Err(WireError::Io(err));
+    }
+
+    let mut expected_c2s = hmac_sha256(expected_token, &[b"c2s", &client_nonce, &server_nonce]);
+    zeroize_byte_slice(&mut client_nonce);
+    zeroize_byte_slice(&mut server_nonce);
+
+    let client_ok = ct_eq_32(&got_c2s, &expected_c2s);
+    zeroize_byte_slice(&mut got_c2s);
+    zeroize_byte_slice(&mut expected_c2s);
+
+    if !client_ok {
+        let _ = stream.write_all(&[0u8]);
+        let _ = stream.flush();
+        return Err(WireError::Unauthorized);
+    }
+
+    stream.write_all(&[1u8])?;
+    stream.flush()?;
+    Ok(())
+}
+
+/// Write a single length-prefixed JSON frame (`u32 LE` length + UTF-8 payload), scrubbing the
+/// temporary serialized buffer on drop.
+pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), WireError> {
+    let payload = ZeroizingBuf(serde_json::to_vec(msg)?);
+    if payload.0.len() > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(payload.0.len()));
+    }
+    let len = (payload.0.len() as u32).to_le_bytes();
+    writer.write_all(&len)?;
+    writer.write_all(&payload.0)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Read a single length-prefixed JSON frame, scrubbing the temporary payload buffer on drop.
+/// Returns `Ok(None)` ONLY on clean EOF between frames.
+/// A truncated length prefix or body returns `Err(WireError::Io(UnexpectedEof))`.
+pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<Option<T>, WireError> {
+    let mut len_buf = [0u8; 4];
+    let first = loop {
+        match reader.read(&mut len_buf) {
+            Ok(0) => return Ok(None),
+            Ok(n) => break n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(WireError::Io(e)),
+        }
+    };
+    if first < len_buf.len() {
+        reader.read_exact(&mut len_buf[first..])?;
+    }
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(len));
+    }
+    let mut payload = ZeroizingBuf(vec![0u8; len]);
+    reader.read_exact(&mut payload.0)?;
+    let msg = serde_json::from_slice(&payload.0)?;
+    Ok(Some(msg))
+}
