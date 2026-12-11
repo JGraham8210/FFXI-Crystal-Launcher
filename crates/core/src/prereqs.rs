@@ -4,9 +4,10 @@
 //! - **DirectX 9.0c End-User Runtime (June 2010)** (`download.microsoft.com`)
 //! - **Visual C++ 2015–2022 Redistributable (x86)** (`aka.ms/vs/17/release/vc_redist.x86.exe`)
 //!
-//! Uses system `curl.exe` with HTTPS and Microsoft host checks plus
+//! Uses hardened system `curl.exe` (`http.rs`) with HTTPS and Microsoft host checks plus
 //! Win32 `ShellExecuteExW("runas")` elevation only after user confirmation.
 
+use crate::http::{host_matches_domain, parse_https_host};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -120,32 +121,13 @@ pub fn plan(component: PrereqComponent) -> PrereqPlan {
 
 /// Strict HTTPS host allowlist for initial Microsoft redistributable URLs (`aka.ms` allowed only before redirect).
 pub fn is_trusted_microsoft_url(url: &str) -> bool {
-    let Some(host) = parse_https_host(url) else {
-        return false;
-    };
-    host == "aka.ms" || host == "microsoft.com" || host.ends_with(".microsoft.com")
+    parse_https_host(url)
+        .is_some_and(|host| host == "aka.ms" || host_matches_domain(&host, "microsoft.com"))
 }
 
 /// Strict HTTPS host allowlist for post-redirect final download URLs (`aka.ms` shortener disallowed).
 pub fn is_trusted_final_microsoft_url(url: &str) -> bool {
-    let Some(host) = parse_https_host(url) else {
-        return false;
-    };
-    host == "microsoft.com" || host.ends_with(".microsoft.com")
-}
-
-fn parse_https_host(url: &str) -> Option<String> {
-    let rest = url.strip_prefix("https://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return None;
-    }
-    let host = authority
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    (!host.is_empty()).then_some(host)
+    parse_https_host(url).is_some_and(|host| host_matches_domain(&host, "microsoft.com"))
 }
 
 /// Format the `wextract.exe` `/T:"<path>"` argument so paths containing spaces (such as
@@ -174,46 +156,120 @@ pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
         let n = (b0 << 16) | (b1 << 8) | b2;
         out.push(B64[((n >> 18) & 0x3F) as usize] as char);
         out.push(B64[((n >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(B64[((n >> 6) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            B64[((n >> 6) & 0x3F) as usize] as char
         } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(B64[(n & 0x3F) as usize] as char);
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[(n & 0x3F) as usize] as char
         } else {
-            out.push('=');
-        }
+            '='
+        });
     }
     out
 }
 
 /// Build the single-elevation PowerShell script that unpacks the verified `directx_Jun2010_redist.exe`
-/// into an Administrators/SYSTEM-only staging directory, verifies `DXSETUP.exe`'s Authenticode
-/// signature, runs `DXSETUP.exe /silent`, cleans up, and forwards `DXSETUP.exe`'s exit code.
+/// into an Administrators/SYSTEM-only staging directory, verifies `DXSETUP.exe`'s Microsoft-chained
+/// Authenticode signature via `verifier_exe --verify-ms-authenticode`, runs `DXSETUP.exe /silent`,
+/// cleans up, and forwards `DXSETUP.exe`'s exit code.
 #[cfg(any(windows, test))]
-pub(crate) fn build_elevated_dx9_ps_script(redist_exe: &Path) -> String {
+pub(crate) fn build_elevated_dx9_ps_script(redist_exe: &Path, verifier_exe: &Path) -> String {
     let escaped_redist = redist_exe.display().to_string().replace('\'', "''");
+    let escaped_verifier = verifier_exe.display().to_string().replace('\'', "''");
     format!(
         "$ErrorActionPreference = 'Stop'\n\
          $redist = '{escaped_redist}'\n\
+         $verifier = '{escaped_verifier}'\n\
          $unpack = Join-Path $env:SystemRoot ('Temp\\CrystalDX9-' + [guid]::NewGuid().ToString('N'))\n\
          New-Item -ItemType Directory -Path $unpack -Force | Out-Null\n\
          try {{\n\
              & \"$env:SystemRoot\\System32\\icacls.exe\" $unpack /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)F' '*S-1-5-18:(OI)(CI)F' | Out-Null\n\
+             if ($LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }}\n\
              $tArg = '/T:\"' + $unpack + '\"'\n\
              $p1 = Start-Process -FilePath $redist -ArgumentList @('/Q', $tArg) -Wait -PassThru -WindowStyle Hidden\n\
              if ($p1.ExitCode -ne 0) {{ exit $p1.ExitCode }}\n\
              $dxsetup = Join-Path $unpack 'DXSETUP.exe'\n\
              if (-not (Test-Path -LiteralPath $dxsetup)) {{ exit 2 }}\n\
-             $sig = Get-AuthenticodeSignature -LiteralPath $dxsetup\n\
-             if ($sig.Status -ne 'Valid') {{ exit 2148204800 }}\n\
+             $dxArg = '\"' + $dxsetup + '\"'\n\
+             $pv = Start-Process -FilePath $verifier -ArgumentList @('--verify-ms-authenticode', $dxArg) -Wait -PassThru -WindowStyle Hidden\n\
+             if ($pv.ExitCode -ne 0) {{ exit $pv.ExitCode }}\n\
              $p2 = Start-Process -FilePath $dxsetup -ArgumentList '/silent' -WorkingDirectory $unpack -Wait -PassThru -WindowStyle Hidden\n\
              exit $p2.ExitCode\n\
          }} finally {{\n\
              Remove-Item -LiteralPath $unpack -Recurse -Force -ErrorAction SilentlyContinue\n\
          }}"
     )
+}
+
+/// Normalize a `GetFinalPathNameByHandleW(..., VOLUME_NAME_DOS)` path (`\\?\C:\...` or
+/// `\\?\UNC\server\share\...`) into a standard Win32 path for `WinVerifyTrust` and `ShellExecuteExW`.
+#[cfg(any(windows, test))]
+pub(crate) fn normalize_win32_final_path(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim_end_matches('\0').trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(unc_rest) = trimmed
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| trimmed.strip_prefix(r"\\?\unc\"))
+    {
+        if unc_rest.is_empty() {
+            return None;
+        }
+        return Some(std::path::PathBuf::from(format!(r"\\{unc_rest}")));
+    }
+    if let Some(dos_rest) = trimmed.strip_prefix(r"\\?\") {
+        let bytes = dos_rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && bytes[2] == b'\\'
+        {
+            return Some(std::path::PathBuf::from(dos_rest));
+        }
+    }
+    Some(std::path::PathBuf::from(trimmed))
+}
+
+/// Escape `!` inside double-quoted `cmd.exe /v:on` arguments so delayed expansion preserves
+/// literal exclamation marks in paths while expanding `!ERRORLEVEL!` / `!EC!`.
+#[cfg(any(windows, test))]
+fn escape_cmd_delayed_path(path: &Path) -> Result<String, String> {
+    let raw = path.display().to_string();
+    if raw.contains(['"', '\r', '\n', '\0']) {
+        return Err("Installer path contains invalid Windows path characters.".into());
+    }
+    Ok(raw.replace('!', "^!"))
+}
+
+/// Build the single-elevation `cmd.exe /v:on /d /s /c` fallback when PowerShell is unavailable:
+/// locks `admin_unpack` to Administrators/SYSTEM via `icacls.exe`, extracts the verified redist,
+/// runs the same Microsoft Authenticode verification on `DXSETUP.exe` via `verifier_exe`,
+/// runs `DXSETUP.exe /silent`, preserves its exit code across `rmdir`, and returns it via `exit`.
+#[cfg(any(windows, test))]
+pub(crate) fn build_elevated_dx9_cmd_args(
+    redist_exe: &Path,
+    admin_unpack: &Path,
+    icacls_exe: &Path,
+    verifier_exe: &Path,
+) -> Result<String, String> {
+    let redist = escape_cmd_delayed_path(redist_exe)?;
+    let unpack = escape_cmd_delayed_path(admin_unpack)?;
+    let icacls = escape_cmd_delayed_path(icacls_exe)?;
+    let verifier = escape_cmd_delayed_path(verifier_exe)?;
+    let dxsetup = escape_cmd_delayed_path(&admin_unpack.join("DXSETUP.exe"))?;
+    Ok(format!(
+        "/v:on /d /s /c \"mkdir \"{unpack}\" \
+         && \"{icacls}\" \"{unpack}\" /inheritance:r /grant:r \"*S-1-5-32-544:(OI)(CI)F\" \"*S-1-5-18:(OI)(CI)F\" >nul \
+         && \"{redist}\" /Q /T:\"{unpack}\" \
+         && \"{verifier}\" --verify-ms-authenticode \"{dxsetup}\" \
+         && \"{dxsetup}\" /silent \
+         & set \"EC=!ERRORLEVEL!\" \
+         & rmdir /s /q \"{unpack}\" >nul 2>&1 \
+         & exit !EC!\""
+    ))
 }
 
 const ERROR_CANCELLED: u32 = 1223;
@@ -267,10 +323,7 @@ pub fn map_vc_exit(code: u32) -> Result<PrereqOutcome, String> {
 pub fn open_windows_optional_features() -> Result<(), String> {
     #[cfg(windows)]
     {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let exe = std::path::PathBuf::from(root)
-            .join("System32")
-            .join("OptionalFeatures.exe");
+        let exe = crate::util::system_exe("OptionalFeatures.exe");
         std::process::Command::new(&exe)
             .spawn()
             .map(|_| ())
@@ -291,37 +344,17 @@ pub fn spawn_install_prereq(
     let _ = std::thread::Builder::new()
         .name(format!("crystal-prereq-{component:?}"))
         .spawn(move || {
-            let emit = |active: bool,
-                        stage: &str,
-                        detail: String,
-                        percent: u8,
-                        restart_required: bool,
-                        error: Option<String>| {
+            let emit = |active: bool, stage: &str, detail: String, percent: u8, restart_required: bool, error: Option<String>| {
                 let _ = tx.send(PrereqJobProgress {
-                    component,
-                    active,
-                    stage: stage.to_string(),
-                    detail,
-                    percent,
-                    restart_required,
-                    error,
+                    component, active, stage: stage.to_string(), detail, percent, restart_required, error,
                 });
             };
 
             #[cfg(not(windows))]
             {
                 let _ = cancel.load(Ordering::Relaxed);
-                emit(
-                    false,
-                    "Managed by Proton / Wine",
-                    format!(
-                        "{} is handled automatically by your Proton / Wine prefix on Linux.",
-                        component.title()
-                    ),
-                    100,
-                    false,
-                    None,
-                );
+                let msg = format!("{} is handled automatically by your Proton / Wine prefix on Linux.", component.title());
+                emit(false, "Managed by Proton / Wine", msg, 100, false, None);
             }
 
             #[cfg(windows)]
@@ -330,34 +363,17 @@ pub fn spawn_install_prereq(
                     emit(true, stage, detail, pct, false, None);
                 });
                 match res {
-                    Ok(PrereqOutcome::Done) => emit(
-                        false,
-                        "Installed",
-                        format!("{} is ready.", component.title()),
-                        100,
-                        false,
-                        None,
-                    ),
-                    Ok(PrereqOutcome::RestartRequired) => emit(
-                        false,
-                        "Restart required",
-                        format!("{} installed. Restart Windows to finish enabling it.", component.title()),
-                        100,
-                        true,
-                        None,
-                    ),
-                    Err(err) => emit(
-                        false,
-                        if cancel.load(Ordering::Relaxed) {
-                            "Cancelled"
-                        } else {
-                            "Failed"
-                        },
-                        err.clone(),
-                        0,
-                        false,
-                        Some(err),
-                    ),
+                    Ok(PrereqOutcome::Done) => {
+                        emit(false, "Installed", format!("{} is ready.", component.title()), 100, false, None);
+                    }
+                    Ok(PrereqOutcome::RestartRequired) => {
+                        let msg = format!("{} installed. Restart Windows to finish enabling it.", component.title());
+                        emit(false, "Restart required", msg, 100, true, None);
+                    }
+                    Err(err) => {
+                        let stage = if cancel.load(Ordering::Relaxed) { "Cancelled" } else { "Failed" };
+                        emit(false, stage, err.clone(), 0, false, Some(err));
+                    }
                 }
             }
         });
@@ -366,112 +382,105 @@ pub fn spawn_install_prereq(
 #[cfg(windows)]
 mod win32_install {
     use super::*;
+    use crate::http::{download_file_to_path, FileDownloadSpec, HttpError};
+    use crate::util::{
+        open_locked_share_read, run_elevated_windows, sha256_open_file_hex, system_exe,
+        system_powershell, verify_authenticode, wide_nul, ScratchDir,
+    };
     use std::ffi::c_void;
     use std::fs;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::process::CommandExt;
+    use std::io::Read;
+    use std::os::windows::io::AsRawHandle;
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Stdio};
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, HWND};
-    use windows_sys::Win32::System::Threading::{
-        GetExitCodeProcess, WaitForSingleObject, INFINITE,
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileAttributesExW, GetFileExInfoStandard, GetFinalPathNameByHandleW,
+        WIN32_FILE_ATTRIBUTE_DATA,
     };
 
-    const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
-    const SW_HIDE: i32 = 0;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
-    #[repr(C)]
-    struct ShellExecuteInfoW {
-        cb_size: u32,
-        f_mask: u32,
-        hwnd: HWND,
-        lp_verb: *const u16,
-        lp_file: *const u16,
-        lp_parameters: *const u16,
-        lp_directory: *const u16,
-        n_show: i32,
-        h_inst_app: *mut c_void,
-        lp_id_list: *mut c_void,
-        lp_class: *const u16,
-        hkey_class: *mut c_void,
-        dw_hot_key: u32,
-        h_icon_or_monitor: HANDLE,
-        h_process: HANDLE,
+    fn ensure_no_reparse_ancestors(path: &Path) -> Result<(), String> {
+        let mut cur: Option<&Path> = Some(path);
+        while let Some(p) = cur {
+            if p.as_os_str().is_empty() {
+                break;
+            }
+            let wide = wide_nul(p.as_os_str());
+            let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { core::mem::zeroed() };
+            let ok = unsafe {
+                GetFileAttributesExW(
+                    wide.as_ptr(),
+                    GetFileExInfoStandard,
+                    (&mut data as *mut WIN32_FILE_ATTRIBUTE_DATA).cast::<c_void>(),
+                )
+            };
+            if ok == 0 {
+                return Err(format!(
+                    "Could not inspect path attributes for '{}'.",
+                    p.display()
+                ));
+            }
+            if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(format!(
+                    "Refusing installer path traversing reparse point or junction '{}'.",
+                    p.display()
+                ));
+            }
+            cur = p.parent();
+        }
+        Ok(())
     }
 
-    #[link(name = "shell32")]
-    unsafe extern "system" {
-        fn ShellExecuteExW(p_exec_info: *mut ShellExecuteInfoW) -> i32;
+    fn final_path_for_open_file(file: &fs::File) -> Result<PathBuf, String> {
+        let handle = file.as_raw_handle() as HANDLE;
+        let mut buf = vec![0u16; 1024];
+        let len = unsafe {
+            GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if len == 0 {
+            return Err("GetFinalPathNameByHandleW failed on locked installer handle.".into());
+        }
+        let actual_len = if len >= buf.len() {
+            if len > 32_768 {
+                return Err("Resolved installer path exceeded Win32 path limit.".into());
+            }
+            buf.resize(len + 1, 0);
+            let retry = unsafe {
+                GetFinalPathNameByHandleW(handle, buf.as_mut_ptr(), buf.len() as u32, 0)
+            } as usize;
+            if retry == 0 || retry >= buf.len() {
+                return Err(
+                    "GetFinalPathNameByHandleW retry failed on locked installer handle.".into(),
+                );
+            }
+            retry
+        } else {
+            len
+        };
+        let raw = String::from_utf16_lossy(&buf[..actual_len]);
+        normalize_win32_final_path(&raw)
+            .ok_or_else(|| "Resolved installer path was empty.".into())
     }
 
-    fn wide_nul(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    /// Lock `path` with `FILE_SHARE_READ` only, resolve its canonical kernel handle path via
+    /// `GetFinalPathNameByHandleW`, and verify neither `path` nor `final_path` traverses any
+    /// NTFS junction/symlink (`FILE_ATTRIBUTE_REPARSE_POINT`) while the lock handle is open.
+    fn open_locked_verified_no_reparse(path: &Path) -> Result<(fs::File, PathBuf), String> {
+        ensure_no_reparse_ancestors(path)?;
+        let file = open_locked_share_read(path)
+            .map_err(|e| format!("Could not lock '{}': {e}", path.display()))?;
+        ensure_no_reparse_ancestors(path)?;
+        let final_path = final_path_for_open_file(&file)?;
+        ensure_no_reparse_ancestors(&final_path)?;
+        Ok((file, final_path))
     }
 
     fn run_elevated(exe: &Path, args: &str, work_dir: Option<&Path>) -> Result<u32, String> {
-        let verb = wide_nul("runas");
-        let file = wide_nul(&exe.to_string_lossy());
-        let params = wide_nul(args);
-        let dir_w = work_dir.map(|d| wide_nul(&d.to_string_lossy()));
-
-        let mut info = ShellExecuteInfoW {
-            cb_size: std::mem::size_of::<ShellExecuteInfoW>() as u32,
-            f_mask: SEE_MASK_NOCLOSEPROCESS,
-            hwnd: std::ptr::null_mut(),
-            lp_verb: verb.as_ptr(),
-            lp_file: file.as_ptr(),
-            lp_parameters: params.as_ptr(),
-            lp_directory: dir_w
-                .as_ref()
-                .map(|w| w.as_ptr())
-                .unwrap_or(std::ptr::null()),
-            n_show: SW_HIDE,
-            h_inst_app: std::ptr::null_mut(),
-            lp_id_list: std::ptr::null_mut(),
-            lp_class: std::ptr::null(),
-            hkey_class: std::ptr::null_mut(),
-            dw_hot_key: 0,
-            h_icon_or_monitor: std::ptr::null_mut(),
-            h_process: std::ptr::null_mut(),
-        };
-
-        let ok = unsafe { ShellExecuteExW(&mut info) };
-        if ok == 0 {
-            let err = unsafe { GetLastError() };
-            return Ok(err);
-        }
-        if info.h_process.is_null() {
-            return Err("Elevated installer process handle unavailable.".into());
-        }
-        let mut exit_code: u32 = 1;
-        unsafe {
-            let _ = WaitForSingleObject(info.h_process, INFINITE);
-            let _ = GetExitCodeProcess(info.h_process, &mut exit_code);
-            CloseHandle(info.h_process);
-        }
-        Ok(exit_code)
-    }
-
-    fn system_exe(name: &str) -> PathBuf {
-        let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        PathBuf::from(root).join("System32").join(name)
-    }
-
-    struct TempDir(PathBuf);
-    impl TempDir {
-        fn new(tag: &str) -> Result<Self, String> {
-            let nonce: u128 = rand::random();
-            let dir = std::env::temp_dir().join(format!(
-                "CrystalLauncher-{tag}-{}-{nonce:032x}",
-                std::process::id(),
-            ));
-            fs::create_dir(&dir).map_err(|e| format!("Could not create exclusive temp dir: {e}"))?;
-            Ok(Self(dir))
-        }
-    }
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+        match run_elevated_windows(exe, Some(args), work_dir, false, false) {
+            Ok(exit_code) => Ok(exit_code),
+            Err(0) => Err("Elevated installer process handle unavailable.".into()),
+            Err(win32_err) => Ok(win32_err),
         }
     }
 
@@ -483,79 +492,48 @@ mod win32_install {
         if !is_trusted_microsoft_url(url) {
             return Err("Refused untrusted download URL.".into());
         }
-        let curl = system_exe("curl.exe");
-        if !curl.is_file() {
-            return Err("Windows System32\\curl.exe is required to download runtimes.".into());
-        }
-        let mut child = Command::new(curl)
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .args([
-                "--silent",
-                "--fail",
-                "--location",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-redirs",
-                "6",
-                "--connect-timeout",
-                "15",
-                "--max-time",
-                "300",
-                "--max-filesize",
-                &MAX_INSTALLER_BYTES.to_string(),
-                "--write-out",
-                "%{url_effective}",
-                "--output",
-                &dest.to_string_lossy(),
-                "--",
-                url,
-            ])
-            .spawn()
-            .map_err(|e| format!("Could not launch curl.exe: {e}"))?;
+        let spec = FileDownloadSpec {
+            url,
+            dest,
+            headers: &[],
+            expected_size: None,
+            max_bytes: MAX_INSTALLER_BYTES,
+            max_redirs: 6,
+            connect_timeout_secs: 15,
+            max_time_secs: Some(300),
+            retries: 0,
+            http2: false,
+            allow_resume: false,
+        };
+        download_file_to_path(
+            &spec,
+            cancel,
+            None,
+            &is_trusted_final_microsoft_url,
+            |_, _| {},
+        )
+        .map_err(|e| match e {
+            HttpError::MissingCurl => {
+                "Windows System32\\curl.exe is required to download runtimes.".into()
+            }
+            HttpError::Cancelled => "Download cancelled.".into(),
+            HttpError::DisallowedUrl(msg) => msg,
+            _ => "Could not download installer from Microsoft.".into(),
+        })?;
 
-        loop {
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(dest);
-                return Err("Download cancelled.".into());
-            }
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                let out = child.wait_with_output().map_err(|e| e.to_string())?;
-                if !status.success() {
-                    let _ = fs::remove_file(dest);
-                    return Err("Could not download installer from Microsoft.".into());
-                }
-                let final_url = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !is_trusted_final_microsoft_url(&final_url) {
-                    let _ = fs::remove_file(dest);
-                    return Err(format!(
-                        "Refused redirected host outside microsoft.com ({final_url})."
-                    ));
-                }
-                // Verify non-empty PE executable header (`MZ`) without buffering 96 MB in RAM.
-                let mut f = fs::File::open(dest)
-                    .map_err(|e| format!("Could not verify download: {e}"))?;
-                let len = f
-                    .metadata()
-                    .map_err(|e| format!("Could not inspect download: {e}"))?
-                    .len();
-                let mut mz = [0u8; 2];
-                use std::io::Read;
-                if len < 64 || f.read_exact(&mut mz).is_err() || &mz != b"MZ" {
-                    drop(f);
-                    let _ = fs::remove_file(dest);
-                    return Err("Downloaded file was not a valid Microsoft executable.".into());
-                }
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(80));
+        let mut f = fs::File::open(dest).map_err(|e| format!("Could not verify download: {e}"))?;
+        let len = f
+            .metadata()
+            .map_err(|e| format!("Could not inspect download: {e}"))?
+            .len();
+        let mut header = [0u8; 512];
+        let n = f.read(&mut header).unwrap_or(0);
+        if len < 64 || !crate::util::is_valid_pe(&header[..n]) {
+            drop(f);
+            let _ = fs::remove_file(dest);
+            return Err("Downloaded file was not a valid Microsoft executable.".into());
         }
+        Ok(())
     }
 
     pub fn run(
@@ -578,8 +556,9 @@ mod win32_install {
                 map_dism_exit(code)
             }
             PrereqComponent::DirectX9 => {
-                let scratch = TempDir::new("dx9")?;
-                let redist = scratch.0.join("directx_Jun2010_redist.exe");
+                let scratch = ScratchDir::new_in(&std::env::temp_dir(), "CrystalLauncher-dx9")
+                    .map_err(|e| format!("Could not create exclusive temp dir: {e}"))?;
+                let redist = scratch.path().join("directx_Jun2010_redist.exe");
                 progress(
                     "Downloading…",
                     "Downloading DirectX 9.0c End-User Runtime (~96 MB) from download.microsoft.com…"
@@ -596,10 +575,11 @@ mod win32_install {
                     60,
                 );
                 // Hold a strict `FILE_SHARE_READ`-only lock across SHA-256 + Authenticode + UAC
-                // elevation so no Medium-IL process can modify or swap `directx_Jun2010_redist.exe`.
-                let mut locked_redist = crate::util::open_locked_share_read(&redist)
-                    .map_err(|e| format!("Could not lock DirectX archive: {e}"))?;
-                let actual_sha = crate::util::sha256_open_file_hex(&mut locked_redist)
+                // elevation and verify zero reparse-point ancestors so no Medium-IL process can
+                // modify, swap, or junction-retarget `directx_Jun2010_redist.exe`.
+                let (mut locked_redist, final_redist) =
+                    open_locked_verified_no_reparse(&redist)?;
+                let actual_sha = sha256_open_file_hex(&mut locked_redist)
                     .map_err(|e| format!("Could not hash DirectX archive: {e}"))?;
                 if !actual_sha.eq_ignore_ascii_case(DIRECTX9_REDIST_SHA256) {
                     drop(locked_redist);
@@ -608,7 +588,7 @@ mod win32_install {
                             .into(),
                     );
                 }
-                crate::util::verify_authenticode(&redist, true)?;
+                verify_authenticode(&final_redist, true)?;
 
                 progress(
                     "Installing…",
@@ -616,36 +596,41 @@ mod win32_install {
                         .into(),
                     80,
                 );
-                let ps_exe = system_exe(r"WindowsPowerShell\v1.0\powershell.exe");
+                let self_exe = std::env::current_exe().map_err(|e| {
+                    format!("Could not locate launcher binary to verify DXSETUP.exe: {e}")
+                })?;
+                let (locked_self, final_self) = open_locked_verified_no_reparse(&self_exe)?;
+                let work_dir = final_redist.parent().unwrap_or_else(|| scratch.path());
+                let ps_exe = system_powershell();
                 let code = if ps_exe.is_file() {
-                    let script = build_elevated_dx9_ps_script(&redist);
+                    let script = build_elevated_dx9_ps_script(&final_redist, &final_self);
                     let encoded = encode_powershell_encoded_command(&script);
                     let args = format!(
                         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand {encoded}"
                     );
-                    run_elevated(&ps_exe, &args, Some(&scratch.0))?
+                    run_elevated(&ps_exe, &args, Some(work_dir))?
                 } else {
                     let admin_unpack = PathBuf::from(
                         std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
                     )
                     .join("Temp")
                     .join(format!("CrystalDX9-{:032x}", rand::random::<u128>()));
-                    let t_arg = format_dx9_extract_arg(&admin_unpack);
-                    let dxsetup = admin_unpack.join("DXSETUP.exe");
-                    let cmd_line = format!(
-                        "/d /s /c \"\"{}\" /Q {t_arg} && \"{}\" /silent & set \"EC=!ERRORLEVEL!\" & rmdir /s /q \"{}\" >nul 2>&1\"",
-                        redist.display(),
-                        dxsetup.display(),
-                        admin_unpack.display()
-                    );
-                    run_elevated(&system_exe("cmd.exe"), &cmd_line, Some(&scratch.0))?
+                    let cmd_line = build_elevated_dx9_cmd_args(
+                        &final_redist,
+                        &admin_unpack,
+                        &system_exe("icacls.exe"),
+                        &final_self,
+                    )?;
+                    run_elevated(&system_exe("cmd.exe"), &cmd_line, Some(work_dir))?
                 };
+                drop(locked_self);
                 drop(locked_redist);
                 map_dxsetup_exit(code)
             }
             PrereqComponent::VcRedistX86 => {
-                let scratch = TempDir::new("vcredist")?;
-                let installer = scratch.0.join("vc_redist.x86.exe");
+                let scratch = ScratchDir::new_in(&std::env::temp_dir(), "CrystalLauncher-vcredist")
+                    .map_err(|e| format!("Could not create exclusive temp dir: {e}"))?;
+                let installer = scratch.path().join("vc_redist.x86.exe");
                 progress(
                     "Downloading…",
                     "Downloading Visual C++ 2015–2022 (x86) from Microsoft…".into(),
@@ -660,17 +645,22 @@ mod win32_install {
                     "Verifying Microsoft Authenticode certificate chain…".into(),
                     65,
                 );
-                let _locked_installer = crate::util::open_locked_share_read(&installer)
-                    .map_err(|e| format!("Could not lock Visual C++ installer: {e}"))?;
-                crate::util::verify_authenticode(&installer, true)?;
+                let (locked_installer, final_installer) =
+                    open_locked_verified_no_reparse(&installer)?;
+                verify_authenticode(&final_installer, true)?;
 
                 progress(
                     "Installing…",
                     "Running Visual C++ (x86) setup silently (check for a UAC prompt)…".into(),
                     80,
                 );
-                let code = run_elevated(&installer, "/install /quiet /norestart", Some(&scratch.0))?;
-                drop(_locked_installer);
+                let work_dir = final_installer.parent().unwrap_or_else(|| scratch.path());
+                let code = run_elevated(
+                    &final_installer,
+                    "/install /quiet /norestart",
+                    Some(work_dir),
+                )?;
+                drop(locked_installer);
                 map_vc_exit(code)
             }
         }
@@ -723,7 +713,6 @@ mod tests {
         assert!(!is_trusted_microsoft_url("https://microsoft.com.evil.example/foo.exe"));
         assert!(!is_trusted_microsoft_url("https://user@download.microsoft.com/foo.exe"));
 
-        // Post-redirect final URL allowlist must reject `aka.ms` link shorteners.
         assert!(!is_trusted_final_microsoft_url(
             "https://aka.ms/vs/17/release/vc_redist.x86.exe"
         ));
@@ -746,12 +735,39 @@ mod tests {
             r#"/T:"C:\Users\First Last & Co\AppData\Local\Temp\unpacked""#
         );
 
-        let script = build_elevated_dx9_ps_script(Path::new(
-            r"C:\Users\Alice's PC\Temp\directx_Jun2010_redist.exe",
-        ));
+        let script = build_elevated_dx9_ps_script(
+            Path::new(r"C:\Users\Alice's PC\Temp\directx_Jun2010_redist.exe"),
+            Path::new(r"C:\Program Files\Alice's Crystal\crystal.exe"),
+        );
         assert!(script.contains(r"C:\Users\Alice''s PC\Temp\directx_Jun2010_redist.exe"));
-        assert!(script.contains("Get-AuthenticodeSignature"));
+        assert!(script.contains(r"C:\Program Files\Alice''s Crystal\crystal.exe"));
+        assert!(script.contains("--verify-ms-authenticode"));
         assert!(script.contains("DXSETUP.exe"));
+
+        assert_eq!(
+            normalize_win32_final_path("\\\\?\\C:\\Users\\Alice\\Temp\\vc_redist.x86.exe\0"),
+            Some(std::path::PathBuf::from(r"C:\Users\Alice\Temp\vc_redist.x86.exe"))
+        );
+        assert_eq!(
+            normalize_win32_final_path(r"\\?\UNC\fileserver\share\Crystal\crystal.exe"),
+            Some(std::path::PathBuf::from(r"\\fileserver\share\Crystal\crystal.exe"))
+        );
+        assert_eq!(normalize_win32_final_path("   \0"), None);
+
+        let cmd_args = build_elevated_dx9_cmd_args(
+            Path::new(r"C:\Users\Alex!\Temp\directx_Jun2010_redist.exe"),
+            Path::new(r"C:\Windows\Temp\CrystalDX9-1234"),
+            Path::new(r"C:\Windows\System32\icacls.exe"),
+            Path::new(r"C:\Crystal\crystal.exe"),
+        )
+        .unwrap();
+        assert!(cmd_args.starts_with("/v:on /d /s /c "));
+        assert!(cmd_args.contains(r"C:\Users\Alex^!\Temp\directx_Jun2010_redist.exe"));
+        assert!(cmd_args.contains("icacls.exe"));
+        assert!(cmd_args.contains("--verify-ms-authenticode"));
+        assert!(cmd_args.contains("DXSETUP.exe"));
+        assert!(cmd_args.contains(r#"set "EC=!ERRORLEVEL!""#));
+        assert!(cmd_args.contains("exit !EC!"));
 
         let b64 = encode_powershell_encoded_command("Write-Output 'ok'");
         let raw = crate::import::decode_base64(&b64).unwrap();

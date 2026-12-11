@@ -132,6 +132,13 @@ impl Default for HotkeyBindings {
     }
 }
 
+const GLOBAL_ACTIONS: [HotkeyAction; 4] = [
+    HotkeyAction::CycleNext,
+    HotkeyAction::CyclePrev,
+    HotkeyAction::ToggleEco,
+    HotkeyAction::AutoTile,
+];
+
 impl HotkeyBindings {
     pub fn key_for(&self, action: &HotkeyAction) -> Option<&KeyBinding> {
         match action {
@@ -186,17 +193,11 @@ impl HotkeyBindings {
     }
 
     pub fn configured_count(&self) -> usize {
-        let pad_count = usize::from(self.pad_cycle_next.is_some())
-            + usize::from(self.pad_cycle_prev.is_some())
-            + usize::from(self.pad_toggle_eco.is_some())
-            + usize::from(self.pad_auto_tile.is_some())
+        let pad_count = GLOBAL_ACTIONS.iter().filter(|a| self.pad_for(a).is_some()).count()
             + self.pad_per_account.len();
         #[cfg(windows)]
         {
-            usize::from(self.cycle_next.is_some())
-                + usize::from(self.cycle_prev.is_some())
-                + usize::from(self.toggle_eco.is_some())
-                + usize::from(self.auto_tile.is_some())
+            GLOBAL_ACTIONS.iter().filter(|a| self.key_for(a).is_some()).count()
                 + self.per_account.len()
                 + pad_count
         }
@@ -207,42 +208,27 @@ impl HotkeyBindings {
     }
 
     fn all_key_entries(&self) -> Vec<(HotkeyAction, KeyBinding)> {
-        let mut out = Vec::new();
-        if let Some(b) = &self.cycle_next {
-            out.push((HotkeyAction::CycleNext, b.clone()));
-        }
-        if let Some(b) = &self.cycle_prev {
-            out.push((HotkeyAction::CyclePrev, b.clone()));
-        }
-        if let Some(b) = &self.toggle_eco {
-            out.push((HotkeyAction::ToggleEco, b.clone()));
-        }
-        if let Some(b) = &self.auto_tile {
-            out.push((HotkeyAction::AutoTile, b.clone()));
-        }
-        for (id, b) in &self.per_account {
-            out.push((HotkeyAction::FocusAccount(id.clone()), b.clone()));
-        }
-        out
+        GLOBAL_ACTIONS
+            .iter()
+            .filter_map(|a| self.key_for(a).map(|b| (a.clone(), b.clone())))
+            .chain(
+                self.per_account
+                    .iter()
+                    .map(|(id, b)| (HotkeyAction::FocusAccount(id.clone()), b.clone())),
+            )
+            .collect()
     }
 
     fn all_pad_entries(&self) -> Vec<(HotkeyAction, PadBinding)> {
-        let mut out = Vec::new();
-        if let Some(b) = &self.pad_cycle_next {
-            out.push((HotkeyAction::CycleNext, b.clone()));
-        }
-        if let Some(b) = &self.pad_cycle_prev {
-            out.push((HotkeyAction::CyclePrev, b.clone()));
-        }
-        if let Some(b) = &self.pad_toggle_eco {
-            out.push((HotkeyAction::ToggleEco, b.clone()));
-        }
-        if let Some(b) = &self.pad_auto_tile {
-            out.push((HotkeyAction::AutoTile, b.clone()));
-        }
-        for (id, b) in &self.pad_per_account {
-            out.push((HotkeyAction::FocusAccount(id.clone()), b.clone()));
-        }
+        let mut out: Vec<_> = GLOBAL_ACTIONS
+            .iter()
+            .filter_map(|a| self.pad_for(a).map(|b| (a.clone(), b.clone())))
+            .chain(
+                self.pad_per_account
+                    .iter()
+                    .map(|(id, b)| (HotkeyAction::FocusAccount(id.clone()), b.clone())),
+            )
+            .collect();
         // Check multi-button combos BEFORE single buttons so `LB + RB` matches before `LB`.
         out.sort_by_key(|(_, b)| std::cmp::Reverse(b.mask.count_ones()));
         out
@@ -356,23 +342,40 @@ pub fn format_key_combo(mods: u32, vk: u32) -> String {
     parts.join("+")
 }
 
-/// Map a GPUI / standard lowercase key name to a Win32 Virtual-Key code.
+/// Map a GPUI / standard / v1 lowercase key name to a Win32 Virtual-Key code.
 pub fn key_name_to_vk(key: &str) -> Option<u32> {
     let k = key.to_ascii_lowercase();
     if k.len() == 1 {
         let b = k.as_bytes()[0];
         if b.is_ascii_lowercase() {
-            return Some((b - 32) as u32); // 'A'..'Z'
+            return Some((b - 32) as u32);
         }
         if b.is_ascii_digit() {
-            return Some(b as u32); // '0'..'9'
+            return Some(b as u32);
         }
+    }
+    if let Some(rest) = k.strip_prefix("numpad").or_else(|| k.strip_prefix("num"))
+        && rest.len() == 1
+        && rest.as_bytes()[0].is_ascii_digit()
+    {
+        return Some(0x60 + u32::from(rest.as_bytes()[0] - b'0'));
+    }
+    if let Some(num) = k.strip_prefix('f').and_then(|s| s.parse::<u32>().ok())
+        && (1..=24).contains(&num)
+    {
+        return Some(0x6F + num);
+    }
+    if let Some(hex) = k.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .filter(|c| (1..=0xFE).contains(c));
     }
     let vk = match k.as_str() {
         "backspace" | "back" => 0x08,
         "tab" => 0x09,
-        "enter" | "return" => 0x0D,
+        "enter" | "return" | "numenter" => 0x0D,
         "pause" => 0x13,
+        "esc" | "escape" => 0x1B,
         "space" => 0x20,
         "pageup" => 0x21,
         "pagedown" => 0x22,
@@ -382,48 +385,17 @@ pub fn key_name_to_vk(key: &str) -> Option<u32> {
         "up" => 0x26,
         "right" => 0x27,
         "down" => 0x28,
+        "printscreen" => 0x2C,
         "insert" => 0x2D,
         "delete" => 0x2E,
-        "numpad0" | "num0" => 0x60,
-        "numpad1" | "num1" => 0x61,
-        "numpad2" | "num2" => 0x62,
-        "numpad3" | "num3" => 0x63,
-        "numpad4" | "num4" => 0x64,
-        "numpad5" | "num5" => 0x65,
-        "numpad6" | "num6" => 0x66,
-        "numpad7" | "num7" => 0x67,
-        "numpad8" | "num8" => 0x68,
-        "numpad9" | "num9" => 0x69,
-        "numpad*" | "multiply" => 0x6A,
-        "numpad+" | "add" => 0x6B,
+        "menu" => 0x5D,
+        "numpad*" | "num*" | "multiply" => 0x6A,
+        "numpad+" | "num+" | "add" => 0x6B,
         "separator" => 0x6C,
-        "numpad-" | "subtract" => 0x6D,
-        "numpad." | "decimal" => 0x6E,
-        "numpad/" | "divide" => 0x6F,
-        "f1" => 0x70,
-        "f2" => 0x71,
-        "f3" => 0x72,
-        "f4" => 0x73,
-        "f5" => 0x74,
-        "f6" => 0x75,
-        "f7" => 0x76,
-        "f8" => 0x77,
-        "f9" => 0x78,
-        "f10" => 0x79,
-        "f11" => 0x7A,
-        "f12" => 0x7B,
-        "f13" => 0x7C,
-        "f14" => 0x7D,
-        "f15" => 0x7E,
-        "f16" => 0x7F,
-        "f17" => 0x80,
-        "f18" => 0x81,
-        "f19" => 0x82,
-        "f20" => 0x83,
-        "f21" => 0x84,
-        "f22" => 0x85,
-        "f23" => 0x86,
-        "f24" => 0x87,
+        "numpad-" | "num-" | "subtract" => 0x6D,
+        "numpad." | "num." | "decimal" => 0x6E,
+        "numpad/" | "num/" | "divide" => 0x6F,
+        "scrolllock" => 0x91,
         ";" => 0xBA,
         "=" => 0xBB,
         "," => 0xBC,

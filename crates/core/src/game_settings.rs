@@ -1,5 +1,6 @@
 //! Portable per-account FFXI graphics & sound/interface configuration snapshots.
 
+use crate::config::{is_managed_ffxi_dword, MANAGED_FFXI_DWORD_DEFAULTS};
 use crate::util::write_private_atomic;
 use crystal_ipc::VirtualGameConfig;
 use serde::{Deserialize, Serialize};
@@ -7,11 +8,6 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::Path;
-
-const MANAGED_KEYS: &[&str] = &[
-    "0000", "0001", "0002", "0003", "0004", "0007", "0011", "0017", "0018", "0019", "0021", "0022",
-    "0023", "0028", "0029", "0034", "0035", "0036", "0037", "0038", "0040", "0043", "0044",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GameSettingsBackup {
@@ -30,7 +26,7 @@ impl GameSettingsBackup {
         let dwords = cfg
             .dwords
             .iter()
-            .filter(|(k, _)| MANAGED_KEYS.contains(&k.as_str()))
+            .filter(|(k, _)| is_managed_ffxi_dword(k))
             .map(|(k, &v)| (k.clone(), v))
             .collect();
         Self {
@@ -47,11 +43,11 @@ impl GameSettingsBackup {
     }
 
     pub fn restore_into(&self, cfg: &mut VirtualGameConfig) {
-        for key in MANAGED_KEYS {
-            cfg.dwords.remove(*key);
+        for &(key, _) in MANAGED_FFXI_DWORD_DEFAULTS {
+            cfg.dwords.remove(key);
         }
         for (k, &v) in &self.dwords {
-            if MANAGED_KEYS.contains(&k.as_str()) {
+            if is_managed_ffxi_dword(k) {
                 cfg.dwords.insert(k.clone(), v);
             }
         }

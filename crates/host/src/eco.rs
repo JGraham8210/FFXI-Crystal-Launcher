@@ -1,6 +1,8 @@
-use crystal_ipc::EcoMode;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+use crystal_ipc::EcoRuntimeState;
+use crystal_ipc::{EcoMode, EcoPolicy, NativeFpsMode};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 const MODE_FULL: u8 = 0;
@@ -8,29 +10,105 @@ const MODE_ECO: u8 = 1;
 const MODE_ZERO_GPU: u8 = 2;
 const MODE_GHOST: u8 = 3;
 
+const NATIVE_FPS_OFF: u8 = 0;
+const NATIVE_FPS_SAFE_CS: u8 = 1;
+const NATIVE_FPS_ALL: u8 = 2;
+
 const EXT_FOCUS_UNSET: u8 = 0;
 const EXT_FOCUS_FALSE: u8 = 1;
 const EXT_FOCUS_TRUE: u8 = 2;
 
+/// Minimum cooldown between automatic Ghost working-set trims so rapid Alt-Tabbing never thrashes.
+const GHOST_RAM_TRIM_COOLDOWN_MS: u64 = 30_000;
+
+/// Zero-spin frame budget for native 60 FPS (`FrameRateDivisor = 1`).
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub const NATIVE_60_FRAME_BUDGET: Duration = Duration::from_micros(17_050);
+
+/// Zero-spin frame budget for cutscene-safe 30 FPS (`FrameRateDivisor = 2`).
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub const NATIVE_30_FRAME_BUDGET: Duration = Duration::from_micros(34_050);
+
+fn encode_native_fps(mode: NativeFpsMode) -> u8 {
+    match mode {
+        NativeFpsMode::Off => NATIVE_FPS_OFF,
+        NativeFpsMode::Fps60SafeCutscenes => NATIVE_FPS_SAFE_CS,
+        NativeFpsMode::Fps60All => NATIVE_FPS_ALL,
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+fn decode_native_fps(raw: u8) -> NativeFpsMode {
+    match raw {
+        NATIVE_FPS_SAFE_CS => NativeFpsMode::Fps60SafeCutscenes,
+        NATIVE_FPS_ALL => NativeFpsMode::Fps60All,
+        _ => NativeFpsMode::Off,
+    }
+}
+
 static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 #[inline]
-fn monotonic_now_ms() -> u64 {
+pub fn monotonic_now_ms() -> u64 {
     PROCESS_EPOCH
         .get_or_init(Instant::now)
         .elapsed()
         .as_millis() as u64
 }
 
-/// Lock-free 3-tier Background Eco / Zero-GPU / Ghost Box state queried on every D3D8 draw & frame tick.
+/// Complete per-frame render & pacing decision computed once at each frame boundary.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameDecision {
+    /// Skip D3D8 `BeginScene`/`EndScene`/`Clear`/`CopyRects`/`Draw*`/`Present` for the upcoming frame.
+    pub skip_gpu_draw: bool,
+    /// Allow emitting a single solid-black clear transition frame (pure-black `0-GPU` mode only).
+    pub allow_black_clear: bool,
+    /// Effective FPS ceiling for monotonic frame pacing (`None` = uncapped).
+    pub fps_cap: Option<u16>,
+    /// Live runtime badge state for UI telemetry.
+    pub state: EcoRuntimeState,
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+impl FrameDecision {
+    #[inline]
+    const fn new(
+        skip_gpu_draw: bool,
+        allow_black_clear: bool,
+        fps_cap: Option<u16>,
+        state: EcoRuntimeState,
+    ) -> Self {
+        Self { skip_gpu_draw, allow_black_clear, fps_cap, state }
+    }
+}
+
+/// Lock-free multibox frame-pacing, 0-GPU Peek, Hover-to-Peek, Cutscene/Zone smart-cap,
+/// Ghost Box, and live audio-mute state queried on every D3D8 frame boundary.
 pub struct EcoController {
     mode: AtomicU8,
     target_fps: AtomicU8,
+    foreground_fps_cap: AtomicU16,
+    zero_gpu_peek_x10: AtomicU8,
+    uncap_cutscenes: AtomicBool,
+    zone_fps_cap: AtomicU16,
+    hover_to_peek: AtomicBool,
+    trim_ghost_memory: AtomicBool,
+    passthrough_only: AtomicBool,
     win32_focused: AtomicBool,
     external_focus: AtomicU8,
+    hovered: AtomicBool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    in_cutscene: AtomicBool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    in_zone_load: AtomicBool,
+    mute_in_background: AtomicBool,
     summon_grace_until_ms: AtomicU64,
+    next_peek_draw_ms: AtomicU64,
+    last_ram_trim_ms: AtomicU64,
     auto_login_active: AtomicBool,
     prevent_idle_priority: AtomicBool,
+    native_fps: AtomicU8,
 }
 
 impl Default for EcoController {
@@ -44,11 +122,27 @@ impl EcoController {
         Self {
             mode: AtomicU8::new(MODE_FULL),
             target_fps: AtomicU8::new(60),
+            foreground_fps_cap: AtomicU16::new(0),
+            zero_gpu_peek_x10: AtomicU8::new(10),
+            uncap_cutscenes: AtomicBool::new(true),
+            zone_fps_cap: AtomicU16::new(60),
+            hover_to_peek: AtomicBool::new(true),
+            trim_ghost_memory: AtomicBool::new(true),
+            passthrough_only: AtomicBool::new(false),
             win32_focused: AtomicBool::new(true),
             external_focus: AtomicU8::new(EXT_FOCUS_UNSET),
+            hovered: AtomicBool::new(false),
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            in_cutscene: AtomicBool::new(false),
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            in_zone_load: AtomicBool::new(false),
+            mute_in_background: AtomicBool::new(false),
             summon_grace_until_ms: AtomicU64::new(0),
+            next_peek_draw_ms: AtomicU64::new(0),
+            last_ram_trim_ms: AtomicU64::new(0),
             auto_login_active: AtomicBool::new(false),
             prevent_idle_priority: AtomicBool::new(true),
+            native_fps: AtomicU8::new(NATIVE_FPS_OFF),
         }
     }
 
@@ -61,11 +155,33 @@ impl EcoController {
         };
         self.target_fps.store(fps, Ordering::Release);
         self.mode.store(code, Ordering::Release);
+        // Reset Peek schedule so mode changes take effect immediately on the next frame.
+        self.next_peek_draw_ms.store(0, Ordering::Release);
     }
 
-    pub fn set_focused(&self, focused: bool) {
-        self.win32_focused.store(focused, Ordering::Release);
+    pub fn set_policy(&self, policy: EcoPolicy) {
+        let fg = policy.foreground_fps_cap.map_or(0, |v| v.clamp(15, 360));
+        let zone = policy.zone_fps_cap.map_or(0, |v| v.clamp(15, 120));
+        let peek = if policy.zero_gpu_peek_x10 == 0 {
+            0
+        } else {
+            policy.zero_gpu_peek_x10.clamp(1, 100)
+        };
+        self.foreground_fps_cap.store(fg, Ordering::Release);
+        self.zero_gpu_peek_x10.store(peek, Ordering::Release);
+        self.uncap_cutscenes
+            .store(policy.uncap_cutscenes, Ordering::Release);
+        self.zone_fps_cap.store(zone, Ordering::Release);
+        self.hover_to_peek
+            .store(policy.hover_to_peek, Ordering::Release);
+        self.trim_ghost_memory
+            .store(policy.trim_ghost_memory, Ordering::Release);
+        self.next_peek_draw_ms.store(0, Ordering::Release);
     }
+
+    pub fn set_passthrough_only(&self, enabled: bool) { self.passthrough_only.store(enabled, Ordering::Release); }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_focused(&self, focused: bool) { self.win32_focused.store(focused, Ordering::Release); }
 
     /// Override focus with an authoritative external source (e.g. Linux Wayland compositor IPC),
     /// or pass `None` to fall back to Win32 foreground/focus detection.
@@ -76,6 +192,97 @@ impl EcoController {
             Some(true) => EXT_FOCUS_TRUE,
         };
         self.external_focus.store(raw, Ordering::Release);
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_hovered(&self, hovered: bool) { self.hovered.store(hovered, Ordering::Release); }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_game_context(&self, in_cutscene: bool, in_zone_load: bool) {
+        self.in_cutscene.store(in_cutscene, Ordering::Release);
+        self.in_zone_load.store(in_zone_load, Ordering::Release);
+    }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn in_cutscene(&self) -> bool { self.in_cutscene.load(Ordering::Acquire) }
+
+    /// Update native 60 FPS (`FrameRateDivisor`) and zero-spin pacer mode live.
+    /// Defaults to `NativeFpsMode::Off` so stock timing or addon FPS plugins remain untouched.
+    pub fn set_native_fps(&self, mode: NativeFpsMode) { self.native_fps.store(encode_native_fps(mode), Ordering::Release); }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn native_fps(&self) -> NativeFpsMode { decode_native_fps(self.native_fps.load(Ordering::Acquire)) }
+
+    /// Desired `FFXiMain` `FrameRateDivisor` (`1` = 60 FPS, `2` = 30 FPS), or `None` when
+    /// `NativeFpsMode::Off` (meaning Crystal must leave the divisor untouched).
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn native_fps_target_divisor(&self) -> Option<u32> {
+        match self.native_fps() {
+            NativeFpsMode::Off => None,
+            NativeFpsMode::Fps60SafeCutscenes => Some(if self.in_cutscene() { 2 } else { 1 }),
+            NativeFpsMode::Fps60All => Some(1),
+        }
+    }
+
+    /// Minimum zero-spin inter-frame duration required for `FFXiMain`'s 1 ms `timeGetTime()` loop
+    /// to pass iteration 0 without spinning (`17.05 ms` for `divisor=1`, `34.05 ms` for `divisor=2`).
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn native_fps_frame_budget(&self) -> Option<Duration> {
+        match self.native_fps_target_divisor()? {
+            1 => Some(NATIVE_60_FRAME_BUDGET),
+            _ => Some(NATIVE_30_FRAME_BUDGET),
+        }
+    }
+
+    /// Combine any active Eco/Foreground/Zone FPS cap with the native zero-spin minimum budget.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn effective_frame_budget(&self, fps_cap: Option<u16>) -> Option<Duration> {
+        match (Self::frame_budget_for_cap(fps_cap), self.native_fps_frame_budget()) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
+    }
+
+    pub fn set_mute_in_background(&self, enabled: bool) {
+        self.mute_in_background.store(enabled, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn should_mute_audio(&self) -> bool {
+        self.mute_in_background.load(Ordering::Acquire)
+            && !self.is_focused()
+            && !self.auto_login_active.load(Ordering::Acquire)
+    }
+
+    #[cfg(all(windows, target_arch = "x86"))]
+    #[inline]
+    pub fn hover_to_peek_enabled(&self) -> bool {
+        self.hover_to_peek.load(Ordering::Acquire)
+            && self.mode.load(Ordering::Acquire) == MODE_ZERO_GPU
+            && !self.passthrough_only.load(Ordering::Acquire)
+    }
+
+    /// Rate-limited claim for automatic working-set RAM trimming upon entering Ghost hide.
+    pub fn try_claim_ghost_ram_trim(&self) -> bool {
+        self.try_claim_ghost_ram_trim_at(monotonic_now_ms())
+    }
+
+    pub fn try_claim_ghost_ram_trim_at(&self, now_ms: u64) -> bool {
+        if !self.trim_ghost_memory.load(Ordering::Acquire) {
+            return false;
+        }
+        let prev = self.last_ram_trim_ms.load(Ordering::Acquire);
+        if prev != 0 && now_ms.saturating_sub(prev) < GHOST_RAM_TRIM_COOLDOWN_MS {
+            return false;
+        }
+        let stamp = now_ms.max(1);
+        self.last_ram_trim_ms
+            .compare_exchange(prev, stamp, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// Hold focus active briefly after an explicit Summon / FocusWindow request so a freshly
@@ -116,65 +323,156 @@ impl EcoController {
         }
     }
 
-    pub fn set_auto_login_active(&self, active: bool) {
-        self.auto_login_active.store(active, Ordering::Release);
-    }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_auto_login_active(&self, active: bool) { self.auto_login_active.store(active, Ordering::Release); }
+    pub fn is_auto_login_active(&self) -> bool { self.auto_login_active.load(Ordering::Acquire) }
+    pub fn set_prevent_idle_priority(&self, prevent: bool) { self.prevent_idle_priority.store(prevent, Ordering::Release); }
+    #[cfg(all(windows, target_arch = "x86"))]
+    pub fn prevent_idle_priority(&self) -> bool { self.prevent_idle_priority.load(Ordering::Acquire) }
 
-    pub fn is_auto_login_active(&self) -> bool {
-        self.auto_login_active.load(Ordering::Acquire)
-    }
-
-    pub fn set_prevent_idle_priority(&self, prevent: bool) {
-        self.prevent_idle_priority.store(prevent, Ordering::Release);
-    }
-
-    pub fn prevent_idle_priority(&self) -> bool {
-        self.prevent_idle_priority.load(Ordering::Acquire)
-    }
-
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn is_full_mode(&self) -> bool {
         self.mode.load(Ordering::Relaxed) == MODE_FULL
+            && self.foreground_fps_cap.load(Ordering::Relaxed) == 0
+            && self.zone_fps_cap.load(Ordering::Relaxed) == 0
+            && self.native_fps.load(Ordering::Relaxed) == NATIVE_FPS_OFF
     }
 
-    /// True when D3D8 `BeginScene`/`EndScene`/`Clear`/`CopyRects`/`Draw*`/`Present` should be
-    /// skipped completely (~0% GPU). Always returns `false` while focused or auto-logging in so
-    /// wake-up is <16 ms.
+    /// True when the configured policy expects GPU draw skipping while unfocused (used for
+    /// telemetry summaries and unit tests).
     #[inline]
     pub fn should_skip_gpu_draw(&self) -> bool {
-        if self.is_focused() || self.auto_login_active.load(Ordering::Acquire) {
+        if self.passthrough_only.load(Ordering::Acquire)
+            || self.is_focused()
+            || self.auto_login_active.load(Ordering::Acquire)
+        {
             return false;
         }
-        matches!(self.mode.load(Ordering::Acquire), MODE_ZERO_GPU | MODE_GHOST)
+        let mode = self.mode.load(Ordering::Acquire);
+        if mode == MODE_ZERO_GPU
+            && self.hover_to_peek.load(Ordering::Acquire)
+            && self.hovered.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        matches!(mode, MODE_ZERO_GPU | MODE_GHOST)
     }
 
     /// True when the window should remain hidden off-taskbar (Ghost Box mode while unfocused).
     #[inline]
     pub fn should_hide_window(&self) -> bool {
-        !self.is_focused()
+        !self.passthrough_only.load(Ordering::Acquire)
+            && !self.is_focused()
             && !self.auto_login_active.load(Ordering::Acquire)
             && self.mode.load(Ordering::Acquire) == MODE_GHOST
     }
 
-    /// Returns the active unfocused eco frame budget (`1_000_000 µs / target_fps`), or `None`
-    /// when focused, auto-logging in, or running in `EcoMode::Full`.
+    /// Decide render skipping, 0-GPU Peek cadence, smart caps, and active runtime badge for
+    /// the upcoming frame using the process monotonic clock.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
-    pub fn active_frame_budget(&self) -> Option<Duration> {
-        if self.is_focused() || self.auto_login_active.load(Ordering::Acquire) {
+    pub fn decide_next_frame(&self) -> FrameDecision {
+        self.decide_next_frame_at(monotonic_now_ms())
+    }
+
+    /// Pure deterministic frame decision given monotonic `now_ms`.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn decide_next_frame_at(&self, now_ms: u64) -> FrameDecision {
+        if self.passthrough_only.load(Ordering::Acquire) {
+            return FrameDecision::new(false, false, None, EcoRuntimeState::Passthrough);
+        }
+
+        let focused = self.is_focused();
+        let auto_login = self.auto_login_active.load(Ordering::Acquire);
+        let mode = self.mode.load(Ordering::Acquire);
+        let bg_fps = self.target_fps.load(Ordering::Acquire).max(5) as u16;
+        let fg_raw = self.foreground_fps_cap.load(Ordering::Acquire);
+        let fg_cap = (fg_raw > 0).then_some(fg_raw);
+        let zone_raw = self.zone_fps_cap.load(Ordering::Acquire);
+        let zone_cap = (zone_raw > 0).then_some(zone_raw);
+        let in_zone = self.in_zone_load.load(Ordering::Acquire);
+        let in_cs = self.in_cutscene.load(Ordering::Acquire);
+        let safe_cs_30 = in_cs && self.native_fps() == NativeFpsMode::Fps60SafeCutscenes;
+        let cs_boost = in_cs && self.uncap_cutscenes.load(Ordering::Acquire);
+
+        // 1. Zone loading safety cap: protects against high-FPS zone disconnects when focused
+        //    and lifts slow background alts up to safe `zone_cap` (default 60 FPS).
+        if in_zone && let Some(zcap) = zone_cap {
+            let eff_cap = fg_cap.map_or(zcap, |fc| fc.min(zcap));
+            let ghost_hidden = !focused && !auto_login && mode == MODE_GHOST;
+            return FrameDecision::new(ghost_hidden, false, Some(eff_cap), EcoRuntimeState::ZoneSafeCap);
+        }
+
+        // 2 & 3. Auto-Login, focused window, or Full mode: render normally, honoring any fg_cap.
+        if auto_login || focused || mode == MODE_FULL {
+            self.next_peek_draw_ms.store(0, Ordering::Relaxed);
+            let st = if fg_cap.is_some() { EcoRuntimeState::ForegroundCap } else { EcoRuntimeState::Full };
+            return FrameDecision::new(false, false, fg_cap, st);
+        }
+
+        // 4. Unfocused Eco FPS mode: draw every frame at `bg_fps` (or boost during cutscenes).
+        if mode == MODE_ECO {
+            self.next_peek_draw_ms.store(0, Ordering::Relaxed);
+            let eco_cs_cap = if safe_cs_30 { Some(fg_cap.map_or(30, |c| c.min(30))) } else { fg_cap };
+            return FrameDecision::new(
+                false,
+                false,
+                if cs_boost { eco_cs_cap } else { Some(bg_fps) },
+                if cs_boost { EcoRuntimeState::CutsceneBoost } else { EcoRuntimeState::EcoFps },
+            );
+        }
+
+        // Unfocused cutscene boost safely lifts background FPS to 60 (or 30 in cutscene-safe native
+        // 60 FPS, or lower fg_cap) instead of spinning uncapped while `Present` is skipped.
+        let cs_ceiling = if safe_cs_30 { 30 } else { 60 };
+        let unfocused_cs_cap = Some(fg_cap.map_or(cs_ceiling, |c| c.min(cs_ceiling)));
+        let bg_or_cs_cap = if cs_boost { unfocused_cs_cap } else { Some(bg_fps) };
+
+        // 5. Unfocused Zero-GPU mode: supports Hover-to-Peek, periodic Peek redraw, or pure black.
+        if mode == MODE_ZERO_GPU {
+            if self.hover_to_peek.load(Ordering::Acquire) && self.hovered.load(Ordering::Acquire) {
+                self.next_peek_draw_ms.store(0, Ordering::Relaxed);
+                let cap = if cs_boost { unfocused_cs_cap } else { Some(bg_fps.max(30)) };
+                return FrameDecision::new(false, false, cap, EcoRuntimeState::HoverPeek);
+            }
+
+            let peek_x10 = self.zero_gpu_peek_x10.load(Ordering::Acquire);
+            if peek_x10 == 0 {
+                let st = if cs_boost { EcoRuntimeState::CutsceneBoost } else { EcoRuntimeState::ZeroGpuBlack };
+                return FrameDecision::new(true, true, bg_or_cs_cap, st);
+            }
+
+            let interval_ms = (10_000u64 / u64::from(peek_x10)).max(100);
+            let due = self.next_peek_draw_ms.load(Ordering::Acquire);
+            let draw_peek_now = due != 0 && now_ms >= due;
+            if due == 0 || draw_peek_now {
+                self.next_peek_draw_ms.store(now_ms.saturating_add(interval_ms).max(1), Ordering::Release);
+            }
+            let st = if cs_boost { EcoRuntimeState::CutsceneBoost } else { EcoRuntimeState::ZeroGpuPeek };
+            return FrameDecision::new(!draw_peek_now, false, bg_or_cs_cap, st);
+        }
+
+        // 6. Unfocused Ghost mode: window hidden, always skip 100% of GPU draws.
+        self.next_peek_draw_ms.store(0, Ordering::Relaxed);
+        let st = if cs_boost { EcoRuntimeState::CutsceneBoost } else { EcoRuntimeState::Ghost };
+        FrameDecision::new(true, false, bg_or_cs_cap, st)
+    }
+
+    /// Returns the active unfocused eco frame budget (`1_000_000 µs / fps_cap`), or `None`
+    /// when uncapped.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    pub fn frame_budget_for_cap(fps_cap: Option<u16>) -> Option<Duration> {
+        let fps = fps_cap? as u64;
+        if fps == 0 {
             return None;
         }
-        if self.mode.load(Ordering::Acquire) == MODE_FULL {
-            return None;
-        }
-        let fps = self.target_fps.load(Ordering::Acquire).max(5) as u64;
         Some(Duration::from_micros(1_000_000 / fps))
     }
 
     /// Advance the monotonic frame-pacing deadline anchor after waking at `woke`.
-    ///
-    /// Preserves `target` across normal OS timer overshoot (`woke < target + budget`) so wakeup
-    /// jitter does not accumulate monotonically across frames, while re-anchoring to `woke` after
-    /// stalls >= 1 full frame budget so zone loads never burst catch-up frames.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     fn advance_deadline_anchor(target: Instant, budget: Duration, woke: Instant) -> Instant {
         if woke < target + budget {
@@ -184,19 +482,58 @@ impl EcoController {
         }
     }
 
-    /// Pace the current frame against monotonic `deadline_anchor` using an already-captured `now`
-    /// timestamp, returning `(actual_wakeup, next_deadline_anchor)`.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    #[inline]
+    fn compute_paced_target(
+        prev_wall: Instant,
+        deadline_anchor: Instant,
+        budget: Duration,
+        native_min: Option<Duration>,
+    ) -> Instant {
+        let anchored = deadline_anchor + budget;
+        match native_min {
+            Some(min_dt) => anchored.max(prev_wall + min_dt),
+            None => anchored,
+        }
+    }
+
+    /// Pace the frame against monotonic `deadline_anchor` and `prev_wall`, combining any
+    /// Eco/Foreground/Zone `fps_cap` with native zero-spin pacing when `NativeFpsMode` is enabled.
     ///
-    /// Replaces `FFXiMain`'s `Sleep(1)/_mm_pause()` busy-wait with real OS sleep while absorbing
-    /// Linux/Wine scheduler wakeup slack.
-    pub fn pace_frame_deadline(&self, deadline_anchor: Instant, now: Instant) -> (Instant, Instant) {
-        let Some(budget) = self.active_frame_budget() else {
+    /// - When native zero-spin pacing is active (`>= 17.05 ms` / `>= 34.05 ms`), guarantees
+    ///   `target >= prev_wall + native_min` even after OS timer overshoot so `FFXiMain`'s 1 ms
+    ///   `timeGetTime()` check exits on iteration 0 with pure OS sleep (`0%` busy-wait CPU).
+    /// - For non-native high-refresh foreground caps (`>= 90 FPS`), sleeps until ~1.5 ms before
+    ///   the deadline and finishes the final sub-millisecond with `spin_loop` for flat frametimes.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn pace_frame_deadline_for_decision(
+        &self,
+        prev_wall: Instant,
+        deadline_anchor: Instant,
+        now: Instant,
+        fps_cap: Option<u16>,
+    ) -> (Instant, Instant) {
+        let native_min = self.native_fps_frame_budget();
+        let Some(budget) = self.effective_frame_budget(fps_cap) else {
             return (now, now);
         };
-        let target = deadline_anchor + budget;
-        let woke = if let Some(sleep_for) = target.checked_duration_since(now) {
-            std::thread::sleep(sleep_for);
-            Instant::now()
+        let high_refresh_fg =
+            native_min.is_none() && self.is_focused() && fps_cap.is_some_and(|c| c >= 90);
+        let target = Self::compute_paced_target(prev_wall, deadline_anchor, budget, native_min);
+        let woke = if let Some(remaining) = target.checked_duration_since(now) {
+            if high_refresh_fg {
+                const SPIN_TAIL: Duration = Duration::from_micros(1_500);
+                if let Some(sleep_part) = remaining.checked_sub(SPIN_TAIL) {
+                    std::thread::sleep(sleep_part);
+                }
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+                Instant::now()
+            } else {
+                std::thread::sleep(remaining);
+                Instant::now()
+            }
         } else {
             now
         };
@@ -204,9 +541,35 @@ impl EcoController {
         (woke, next_anchor)
     }
 
+    /// Pace the frame against monotonic `deadline_anchor` using `fps_cap`.
+    ///
+    /// - For low/background caps (`< 90 FPS`), uses pure OS sleep (`0%` busy-wait CPU).
+    /// - For high-refresh foreground caps (`>= 90 FPS`), sleeps until ~1.5 ms before the deadline
+    ///   and finishes the final sub-millisecond with `spin_loop` for flat frametimes.
+    #[cfg(test)]
+    pub fn pace_frame_deadline_with_cap(
+        &self,
+        deadline_anchor: Instant,
+        now: Instant,
+        fps_cap: Option<u16>,
+    ) -> (Instant, Instant) {
+        self.pace_frame_deadline_for_decision(deadline_anchor, deadline_anchor, now, fps_cap)
+    }
+
+    #[cfg(test)]
+    pub fn active_frame_budget(&self) -> Option<Duration> {
+        Self::frame_budget_for_cap(self.decide_next_frame().fps_cap)
+    }
+
     #[cfg(test)]
     pub fn frame_sleep_duration(&self, frame_elapsed: Duration) -> Option<Duration> {
         self.active_frame_budget()?.checked_sub(frame_elapsed)
+    }
+
+    #[cfg(test)]
+    pub fn pace_frame_deadline(&self, deadline_anchor: Instant, now: Instant) -> (Instant, Instant) {
+        let cap = self.decide_next_frame().fps_cap;
+        self.pace_frame_deadline_with_cap(deadline_anchor, now, cap)
     }
 
     #[cfg(test)]
@@ -246,27 +609,143 @@ mod tests {
     fn external_focus_overrides_stale_wine_foreground_for_zero_gpu_and_ghost() {
         let eco = EcoController::new();
         eco.set_mode(EcoMode::Ghost { target_fps: 10 });
-        // Simulate Wine reporting GetForegroundWindow() == hwnd while a native Wayland app has focus.
         eco.set_focused(true);
         assert!(!eco.should_skip_gpu_draw());
         assert!(!eco.should_hide_window());
 
-        // Authoritative compositor says FFXI is unfocused -> Ghost hides & stops GPU drawing.
         eco.set_external_focus(Some(false));
         assert!(!eco.is_focused());
         assert!(eco.should_skip_gpu_draw());
         assert!(eco.should_hide_window());
 
-        // Switching to ZeroGpu while still unfocused keeps GPU drawing skipped, but shows window.
         eco.set_mode(EcoMode::ZeroGpu { target_fps: 12 });
         assert!(eco.should_skip_gpu_draw());
         assert!(!eco.should_hide_window());
 
-        // Authoritative compositor says FFXI gained focus -> full drawing resumes immediately.
         eco.set_external_focus(Some(true));
         assert!(eco.is_focused());
         assert!(!eco.should_skip_gpu_draw());
         assert!(!eco.should_hide_window());
+    }
+
+    #[test]
+    fn zero_gpu_peek_decouples_draw_cadence_from_logic_fps_without_black_flash() {
+        let eco = EcoController::new();
+        eco.set_mode(EcoMode::ZeroGpu { target_fps: 15 });
+        eco.set_policy(EcoPolicy {
+            zero_gpu_peek_x10: 10, // 1 draw/sec (1000 ms interval)
+            cpu_render_skip: true,
+            ..EcoPolicy::default()
+        });
+        eco.set_focused(false);
+
+        // t=1000: first unfocused frame skips GPU draw, schedules Peek at t=2000, no black flash.
+        let d0 = eco.decide_next_frame_at(1_000);
+        assert!(d0.skip_gpu_draw);
+        assert!(!d0.allow_black_clear);
+        assert_eq!(d0.fps_cap, Some(15));
+        assert_eq!(d0.state, EcoRuntimeState::ZeroGpuPeek);
+
+        // t=1500: still skipping.
+        let d1 = eco.decide_next_frame_at(1_500);
+        assert!(d1.skip_gpu_draw);
+
+        // t=2000: Peek due! Full GPU render executes cleanly once, next due at t=3000.
+        let d2 = eco.decide_next_frame_at(2_000);
+        assert!(!d2.skip_gpu_draw);
+        assert!(!d2.allow_black_clear);
+        assert_eq!(d2.state, EcoRuntimeState::ZeroGpuPeek);
+
+        // t=2066: back to skipping until t=3000.
+        let d3 = eco.decide_next_frame_at(2_066);
+        assert!(d3.skip_gpu_draw);
+
+        // Switching peek to 0 -> Pure Black 0-GPU allows single black-clear frame.
+        eco.set_policy(EcoPolicy {
+            zero_gpu_peek_x10: 0,
+            ..EcoPolicy::default()
+        });
+        let db = eco.decide_next_frame_at(3_000);
+        assert!(db.skip_gpu_draw);
+        assert!(db.allow_black_clear);
+        assert_eq!(db.state, EcoRuntimeState::ZeroGpuBlack);
+    }
+
+    #[test]
+    fn cutscene_uncap_zone_safe_cap_foreground_cap_and_hover_peek_priorities() {
+        let eco = EcoController::new();
+        eco.set_mode(EcoMode::ZeroGpu { target_fps: 12 });
+        eco.set_policy(EcoPolicy {
+            foreground_fps_cap: Some(144),
+            zero_gpu_peek_x10: 10,
+            uncap_cutscenes: true,
+            zone_fps_cap: Some(60),
+            hover_to_peek: true,
+            cpu_render_skip: true,
+            trim_ghost_memory: true,
+        });
+
+        // Focused -> respects 144 FPS foreground cap.
+        eco.set_focused(true);
+        let fg = eco.decide_next_frame_at(100);
+        assert!(!fg.skip_gpu_draw);
+        assert_eq!(fg.fps_cap, Some(144));
+        assert_eq!(fg.state, EcoRuntimeState::ForegroundCap);
+
+        // Focused + Zoning -> clamps safely to 60 FPS!
+        eco.set_game_context(false, true);
+        let zn = eco.decide_next_frame_at(200);
+        assert!(!zn.skip_gpu_draw);
+        assert_eq!(zn.fps_cap, Some(60));
+        assert_eq!(zn.state, EcoRuntimeState::ZoneSafeCap);
+
+        // Unfocused + Cutscene -> lifts background 12 FPS cap safely to 60 FPS (never uncapped
+        // while Present is skipped) while keeping GPU skip!
+        eco.set_focused(false);
+        eco.set_game_context(true, false);
+        let cs = eco.decide_next_frame_at(300);
+        assert!(cs.skip_gpu_draw);
+        assert_eq!(cs.fps_cap, Some(60));
+        assert_eq!(cs.state, EcoRuntimeState::CutsceneBoost);
+
+        // Unfocused + Hover-to-Peek -> wakes 0-GPU window to live 30 FPS preview without focus steal!
+        eco.set_game_context(false, false);
+        eco.set_hovered(true);
+        let hv = eco.decide_next_frame_at(400);
+        assert!(!hv.skip_gpu_draw);
+        assert_eq!(hv.fps_cap, Some(30));
+        assert_eq!(hv.state, EcoRuntimeState::HoverPeek);
+
+        // Moving cursor off immediately returns to ZeroGpuPeek at 12 FPS.
+        eco.set_hovered(false);
+        let off = eco.decide_next_frame_at(500);
+        assert!(off.skip_gpu_draw);
+        assert_eq!(off.fps_cap, Some(12));
+        assert_eq!(off.state, EcoRuntimeState::ZeroGpuPeek);
+    }
+
+    #[test]
+    fn ghost_ram_trim_is_rate_limited_and_live_audio_mute_tracks_focus() {
+        let eco = EcoController::new();
+        eco.set_policy(EcoPolicy {
+            trim_ghost_memory: true,
+            ..EcoPolicy::default()
+        });
+        assert!(eco.try_claim_ghost_ram_trim_at(1_000));
+        assert!(!eco.try_claim_ghost_ram_trim_at(15_000));
+        assert!(eco.try_claim_ghost_ram_trim_at(31_000));
+
+        eco.set_mute_in_background(true);
+        eco.set_focused(true);
+        assert!(!eco.should_mute_audio());
+        eco.set_focused(false);
+        assert!(eco.should_mute_audio());
+        eco.set_auto_login_active(true);
+        assert!(!eco.should_mute_audio());
+        eco.set_auto_login_active(false);
+        assert!(eco.should_mute_audio());
+        eco.set_mute_in_background(false);
+        assert!(!eco.should_mute_audio());
     }
 
     #[test]
@@ -285,13 +764,17 @@ mod tests {
         eco.clear_summon_grace();
         assert!(!eco.is_focused());
         assert!(eco.should_hide_window());
-        assert!(eco.should_hide_window());
         assert!(eco.should_skip_gpu_draw());
     }
 
     #[test]
     fn full_mode_reports_fast_path_and_reuses_now_timestamp() {
         let eco = EcoController::new();
+        eco.set_policy(EcoPolicy {
+            foreground_fps_cap: None,
+            zone_fps_cap: None,
+            ..EcoPolicy::default()
+        });
         assert!(eco.is_full_mode());
         let start = Instant::now();
         let now = start + Duration::from_millis(4);
@@ -312,12 +795,10 @@ mod tests {
 
         let t0 = Instant::now();
         let target1 = t0 + budget;
-        // +3 ms scheduler wakeup overshoot -> anchor stays locked to `target1`, not `t0 + 53 ms`.
         let woke_overshoot = target1 + Duration::from_millis(3);
         let anchor1 = EcoController::advance_deadline_anchor(target1, budget, woke_overshoot);
         assert_eq!(anchor1, target1);
 
-        // Next target is `t0 + 100 ms` (zero cumulative drift), leaving 45 ms sleep after 2 ms work.
         let target2 = anchor1 + budget;
         assert_eq!(target2, t0 + Duration::from_millis(100));
         let now2 = woke_overshoot + Duration::from_millis(2);
@@ -326,10 +807,98 @@ mod tests {
             Some(Duration::from_millis(45))
         );
 
-        // Long 400 ms stall (>= target + budget) -> re-anchors to `woke_stall` (no catch-up burst).
         let woke_stall = target2 + Duration::from_millis(400);
         let anchor_after_stall =
             EcoController::advance_deadline_anchor(target2, budget, woke_stall);
         assert_eq!(anchor_after_stall, woke_stall);
+    }
+
+    #[test]
+    fn native_fps_defaults_off_and_paces_for_1ms_timegettime_without_spin() {
+        let eco = EcoController::new();
+        assert_eq!(eco.native_fps(), NativeFpsMode::Off);
+        assert_eq!(eco.native_fps_target_divisor(), None);
+        assert_eq!(eco.native_fps_frame_budget(), None);
+        assert!(!eco.in_cutscene());
+
+        // Safe-cutscenes mode: gameplay divisor=1 (>=17.05 ms), cutscene divisor=2 (>=33.4 ms).
+        eco.set_native_fps(NativeFpsMode::Fps60SafeCutscenes);
+        assert!(!eco.is_full_mode());
+        assert_eq!(eco.native_fps_target_divisor(), Some(1));
+        assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_60_FRAME_BUDGET));
+        assert!(NATIVE_60_FRAME_BUDGET >= Duration::from_micros(17_050));
+        assert_eq!(eco.effective_frame_budget(None), Some(NATIVE_60_FRAME_BUDGET));
+        // Higher foreground cap (144 FPS) never undermines the 17.05 ms zero-spin floor.
+        assert_eq!(
+            eco.effective_frame_budget(Some(144)),
+            Some(NATIVE_60_FRAME_BUDGET)
+        );
+        // Slower background/eco cap (12 FPS = 83.3 ms) still governs unfocused power savings.
+        assert_eq!(
+            eco.effective_frame_budget(Some(12)),
+            Some(Duration::from_micros(1_000_000 / 12))
+        );
+
+        // Entering a cutscene drops divisor to 2 and raises budget >= 33.4 ms (34.05 ms).
+        eco.set_game_context(true, false);
+        assert!(eco.in_cutscene());
+        assert_eq!(eco.native_fps_target_divisor(), Some(2));
+        assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_30_FRAME_BUDGET));
+        assert!(NATIVE_30_FRAME_BUDGET >= Duration::from_micros(33_400));
+
+        // Fps60All keeps divisor=1 even during cutscenes.
+        eco.set_native_fps(NativeFpsMode::Fps60All);
+        assert_eq!(eco.native_fps_target_divisor(), Some(1));
+        assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_60_FRAME_BUDGET));
+    }
+
+    #[test]
+    fn native_fps_safe_cutscenes_reconciles_with_unfocused_cutscene_boost() {
+        let eco = EcoController::new();
+        eco.set_policy(EcoPolicy {
+            uncap_cutscenes: true,
+            foreground_fps_cap: Some(120),
+            ..EcoPolicy::default()
+        });
+        eco.set_native_fps(NativeFpsMode::Fps60SafeCutscenes);
+        eco.set_focused(false);
+        eco.set_game_context(true, false);
+
+        // EcoFps unfocused cutscene boost must cap at 30 FPS (not 120 / uncapped).
+        eco.set_mode(EcoMode::EcoFps { target_fps: 15 });
+        let eco_cs = eco.decide_next_frame_at(1_000);
+        assert_eq!(eco_cs.state, EcoRuntimeState::CutsceneBoost);
+        assert_eq!(eco_cs.fps_cap, Some(30));
+
+        // ZeroGpu unfocused cutscene boost must cap at 30 FPS (not 60).
+        eco.set_mode(EcoMode::ZeroGpu { target_fps: 12 });
+        let zg_cs = eco.decide_next_frame_at(1_100);
+        assert_eq!(zg_cs.state, EcoRuntimeState::CutsceneBoost);
+        assert_eq!(zg_cs.fps_cap, Some(30));
+
+        // Ghost unfocused cutscene boost must cap at 30 FPS (not 60).
+        eco.set_mode(EcoMode::Ghost { target_fps: 10 });
+        let ghost_cs = eco.decide_next_frame_at(1_200);
+        assert_eq!(ghost_cs.state, EcoRuntimeState::CutsceneBoost);
+        assert_eq!(ghost_cs.fps_cap, Some(30));
+
+        // Switching to Fps60All restores normal 60 FPS unfocused CutsceneBoost.
+        eco.set_native_fps(NativeFpsMode::Fps60All);
+        let all_cs = eco.decide_next_frame_at(1_300);
+        assert_eq!(all_cs.fps_cap, Some(60));
+    }
+
+    #[test]
+    fn native_fps_target_never_compresses_inter_frame_interval_after_overshoot() {
+        let t0 = Instant::now();
+        let budget = NATIVE_60_FRAME_BUDGET;
+        // Simulate frame N waking 1.5 ms late after OS sleep overshoot.
+        let prev_anchor = t0 + budget;
+        let prev_wall = prev_anchor + Duration::from_micros(1_500);
+        let next_target =
+            EcoController::compute_paced_target(prev_wall, prev_anchor, budget, Some(budget));
+        // Even though `prev_anchor + budget` is only `15.55 ms` after `prev_wall`, native floor
+        // guarantees `next_target - prev_wall >= 17.05 ms` so `timeGetTime()` never drops to 16 ms.
+        assert!(next_target.duration_since(prev_wall) >= NATIVE_60_FRAME_BUDGET);
     }
 }

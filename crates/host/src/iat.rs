@@ -1,20 +1,22 @@
-//! 32-bit PE Import Address Table (IAT) hook helpers.
+//! 32-bit PE Import Address Table (IAT), PE32 header/section inspection, and COM vtable hook helpers.
 //!
 //! Works on Windows and Wine/Proton without instruction disassembly or inline detours, using
-//! page-checked raw pointer bounds (`VirtualQuery` + `read_unaligned`) so packed or malformed
-//! third-party plugins never trigger slice UB or out-of-bounds memory accesses.
+//! multi-region page-checked raw pointer bounds (`VirtualQuery` + `read_unaligned`) so packed or
+//! malformed third-party plugins never trigger slice UB or out-of-bounds memory accesses.
 
-#[cfg(all(windows, target_arch = "x86"))]
+use crate::win32_util::win::module_path_and_basename;
 use std::ffi::c_void;
-
-#[cfg(all(windows, target_arch = "x86"))]
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::System::Memory::{
     VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ,
     PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_READONLY, PAGE_READWRITE,
     PAGE_WRITECOPY,
 };
+use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-#[cfg(all(windows, target_arch = "x86"))]
 const READABLE_PAGE_MASK: u32 = PAGE_READONLY
     | PAGE_READWRITE
     | PAGE_WRITECOPY
@@ -22,24 +24,35 @@ const READABLE_PAGE_MASK: u32 = PAGE_READONLY
     | PAGE_EXECUTE_READWRITE
     | PAGE_EXECUTE_WRITECOPY;
 
-#[cfg(all(windows, target_arch = "x86"))]
-const EXEC_PAGE_MASK: u32 =
-    PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+const WRITABLE_PAGE_MASK: u32 =
+    PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
-/// Verify `[ptr, ptr + len)` is backed entirely by committed, non-guard readable pages.
-#[cfg(all(windows, target_arch = "x86"))]
-pub unsafe fn is_readable_range(ptr: *const u8, len: usize) -> bool {
-    if ptr.is_null() || (ptr as usize) < 0x0001_0000 {
-        return false;
+const EXEC_PAGE_MASK: u32 = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+
+const IMAGE_FILE_MACHINE_I386: u16 = 0x014C;
+const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010B;
+
+/// Validated PE32 image header metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct Pe32Header {
+    pub base: *const u8,
+    pub image_size: usize,
+    pub e_lfanew: usize,
+    pub characteristics: u16,
+    pub num_sections: usize,
+    pub opt_header_size: usize,
+}
+
+unsafe fn committed_prefix_len(ptr: *const u8, max_len: usize, protect_mask: u32) -> usize {
+    let base = ptr as usize;
+    if base < 0x0001_0000 || max_len == 0 {
+        return 0;
     }
-    if len == 0 {
-        return true;
-    }
-    let Some(end_addr) = (ptr as usize).checked_add(len) else {
-        return false;
+    let Some(target_end) = base.checked_add(max_len) else {
+        return 0;
     };
-    let mut cur = ptr as usize;
-    while cur < end_addr {
+    let mut cur = base;
+    while cur < target_end {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let got = unsafe {
             VirtualQuery(
@@ -51,35 +64,43 @@ pub unsafe fn is_readable_range(ptr: *const u8, len: usize) -> bool {
         if got == 0
             || mbi.State != MEM_COMMIT
             || (mbi.Protect & PAGE_GUARD) != 0
-            || (mbi.Protect & READABLE_PAGE_MASK) == 0
+            || (mbi.Protect & protect_mask) == 0
         {
-            return false;
+            break;
         }
-        let region_base = mbi.BaseAddress as usize;
-        let Some(region_end) = region_base.checked_add(mbi.RegionSize) else {
-            return false;
+        let Some(region_end) = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize) else {
+            break;
         };
         if region_end <= cur {
-            return false;
+            break;
         }
-        cur = region_end;
+        cur = region_end.min(target_end);
     }
-    true
+    cur.saturating_sub(base)
 }
 
-/// Validate a 32-bit PE module header and return `(base_ptr, size_of_image)` without creating
-/// a `&'static [u8]` reference across potentially non-readable or mutable section pages.
-#[cfg(all(windows, target_arch = "x86"))]
-pub unsafe fn module_image_bounds(module: *mut c_void) -> Option<(*const u8, usize)> {
+/// Verify `[ptr, ptr + len)` is backed entirely by committed, non-guard readable pages
+/// (walking across adjacent VM regions).
+pub unsafe fn is_readable_range(ptr: *const u8, len: usize) -> bool {
+    (ptr as usize) >= 0x0001_0000
+        && (len == 0 || unsafe { committed_prefix_len(ptr, len, READABLE_PAGE_MASK) } >= len)
+}
+
+/// Verify `[ptr, ptr + len)` is backed entirely by committed, non-guard writable pages
+/// (walking across adjacent VM regions).
+pub unsafe fn is_writable_range(ptr: *const u8, len: usize) -> bool {
+    (ptr as usize) >= 0x0001_0000
+        && (len == 0 || unsafe { committed_prefix_len(ptr, len, WRITABLE_PAGE_MASK) } >= len)
+}
+
+/// Validate a 32-bit PE module header without creating a slice across unmapped section gaps.
+pub unsafe fn parse_pe32_header(module: *mut c_void) -> Option<Pe32Header> {
     if module.is_null() {
         return None;
     }
     unsafe {
         let base = module as *const u8;
-        if !is_readable_range(base, 0x40) {
-            return None;
-        }
-        if *base != b'M' || *base.add(1) != b'Z' {
+        if !is_readable_range(base, 0x40) || *base != b'M' || *base.add(1) != b'Z' {
             return None;
         }
         let e_lfanew = (base.add(0x3C) as *const u32).read_unaligned() as usize;
@@ -91,68 +112,75 @@ pub unsafe fn module_image_bounds(module: *mut c_void) -> Option<(*const u8, usi
             return None;
         }
         let nt = base.add(e_lfanew);
-        if !is_readable_range(nt, 0x98) {
-            return None;
-        }
-        if (nt as *const u32).read_unaligned() != 0x0000_4550 {
-            return None;
-        }
-        let opt = nt.add(0x18);
-        let magic = (opt as *const u16).read_unaligned();
-        if magic != 0x010B {
-            return None;
-        }
-        let size_of_image = (opt.add(0x38) as *const u32).read_unaligned() as usize;
-        if size_of_image <= nt_end
-            || size_of_image > isize::MAX as usize
-            || (base as usize).checked_add(size_of_image).is_none()
+        if !is_readable_range(nt, 0x98)
+            || (nt as *const u32).read_unaligned() != 0x0000_4550
+            || (nt.add(4) as *const u16).read_unaligned() != IMAGE_FILE_MACHINE_I386
         {
             return None;
         }
-        Some((base, size_of_image))
+        let num_sections = (nt.add(6) as *const u16).read_unaligned() as usize;
+        let opt_header_size = (nt.add(20) as *const u16).read_unaligned() as usize;
+        let characteristics = (nt.add(22) as *const u16).read_unaligned();
+        let opt = nt.add(0x18);
+        if (opt as *const u16).read_unaligned() != IMAGE_NT_OPTIONAL_HDR32_MAGIC {
+            return None;
+        }
+        let image_size = (opt.add(0x38) as *const u32).read_unaligned() as usize;
+        if image_size <= nt_end
+            || image_size > isize::MAX as usize
+            || (base as usize).checked_add(image_size).is_none()
+        {
+            return None;
+        }
+        Some(Pe32Header {
+            base,
+            image_size,
+            e_lfanew,
+            characteristics,
+            num_sections,
+            opt_header_size,
+        })
+    }
+}
+
+/// Parse PE32 section virtual ranges `(rva_range, characteristics)` from a validated header.
+pub unsafe fn parse_pe32_sections(hdr: &Pe32Header) -> Option<Vec<(Range<usize>, u32)>> {
+    if hdr.num_sections == 0 || hdr.num_sections > 96 {
+        return None;
+    }
+    let table_rva = hdr.e_lfanew.checked_add(24)?.checked_add(hdr.opt_header_size)?;
+    let table_bytes = hdr.num_sections.checked_mul(40)?;
+    if table_rva.checked_add(table_bytes)? > hdr.image_size {
+        return None;
+    }
+    unsafe {
+        let table = hdr.base.add(table_rva);
+        if !is_readable_range(table, table_bytes) {
+            return None;
+        }
+        let mut sections = Vec::with_capacity(hdr.num_sections);
+        for idx in 0..hdr.num_sections {
+            let sec = table.add(idx * 40);
+            let vsize = (sec.add(8) as *const u32).read_unaligned() as usize;
+            let vaddr = (sec.add(12) as *const u32).read_unaligned() as usize;
+            let flags = (sec.add(36) as *const u32).read_unaligned();
+            let end = vaddr.checked_add(vsize).filter(|&e| e <= hdr.image_size)?;
+            sections.push((vaddr..end, flags));
+        }
+        Some(sections)
     }
 }
 
 /// Return a contiguous committed, readable byte slice from `module` base for signature scanning
 /// (clamping at the first unmapped/guard page if a packed PE leaves virtual gaps).
-#[cfg(all(windows, target_arch = "x86"))]
 pub unsafe fn module_image_slice(module: *mut c_void) -> Option<&'static [u8]> {
     unsafe {
-        let (base, size_of_image) = module_image_bounds(module)?;
-        let base_addr = base as usize;
-        let target_end = base_addr.checked_add(size_of_image)?;
-        let mut cur = base_addr;
-        while cur < target_end {
-            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            let got = VirtualQuery(
-                cur as *const c_void,
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            );
-            if got == 0
-                || mbi.State != MEM_COMMIT
-                || (mbi.Protect & PAGE_GUARD) != 0
-                || (mbi.Protect & READABLE_PAGE_MASK) == 0
-            {
-                break;
-            }
-            let region_end = (mbi.BaseAddress as usize).checked_add(mbi.RegionSize)?;
-            if region_end <= cur {
-                break;
-            }
-            cur = region_end.min(target_end);
-        }
-        let readable_len = cur.saturating_sub(base_addr);
-        if readable_len < 0x100 {
-            return None;
-        }
-        Some(std::slice::from_raw_parts(base, readable_len))
+        let hdr = parse_pe32_header(module)?;
+        let readable_len = committed_prefix_len(hdr.base, hdr.image_size, READABLE_PAGE_MASK);
+        (readable_len >= 0x100).then(|| std::slice::from_raw_parts(hdr.base, readable_len))
     }
 }
 
-/// Bounded NUL-terminated ASCII string matcher within `[ptr, end_ptr)` (never reads past `end_ptr`
-/// or across non-readable pages).
-#[cfg(all(windows, target_arch = "x86"))]
 unsafe fn cstr_matches_bounded(
     ptr: *const u8,
     end_ptr: *const u8,
@@ -164,12 +192,8 @@ unsafe fn cstr_matches_bounded(
     if avail <= exp.len() {
         return false;
     }
-    let check_len = exp.len() + 1;
     unsafe {
-        if !is_readable_range(ptr, check_len) {
-            return false;
-        }
-        if *ptr.add(exp.len()) != 0 {
+        if !is_readable_range(ptr, exp.len() + 1) || *ptr.add(exp.len()) != 0 {
             return false;
         }
         let actual = std::slice::from_raw_parts(ptr, exp.len());
@@ -181,32 +205,24 @@ unsafe fn cstr_matches_bounded(
     }
 }
 
-/// Overwrite one IAT thunk entry, preserving `PAGE_EXECUTE_*` if the target page is executable.
-#[cfg(all(windows, target_arch = "x86"))]
-unsafe fn overwrite_iat_slot(
-    iat: *mut usize,
-    replacement: *const c_void,
-) -> Option<*const c_void> {
+/// Temporarily mark a pointer-sized slot writable (preserving `PAGE_EXECUTE_*`), run `write`,
+/// and restore its prior page protection.
+unsafe fn with_writable_slot<R>(slot: *mut usize, write: impl FnOnce() -> R) -> Option<R> {
     unsafe {
-        if !is_readable_range(iat as *const u8, std::mem::size_of::<usize>()) {
-            return None;
-        }
         let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-        let temp_prot = if VirtualQuery(
-            iat as *const c_void,
+        let got = VirtualQuery(
+            slot as *const c_void,
             &mut mbi,
             std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-        ) != 0
-            && (mbi.Protect & EXEC_PAGE_MASK) != 0
-        {
+        );
+        let temp_prot = if got != 0 && (mbi.Protect & EXEC_PAGE_MASK) != 0 {
             PAGE_EXECUTE_READWRITE
         } else {
             PAGE_READWRITE
         };
-
         let mut old_prot = 0u32;
         if VirtualProtect(
-            iat as *const c_void,
+            slot as *const c_void,
             std::mem::size_of::<usize>(),
             temp_prot,
             &mut old_prot,
@@ -214,43 +230,97 @@ unsafe fn overwrite_iat_slot(
         {
             return None;
         }
-        let prev = iat.read_unaligned() as *const c_void;
-        iat.write_unaligned(replacement as usize);
+        let out = write();
         let _ = VirtualProtect(
-            iat as *const c_void,
+            slot as *const c_void,
             std::mem::size_of::<usize>(),
             old_prot,
             &mut old_prot,
         );
-        Some(prev)
+        Some(out)
     }
 }
 
-/// Patch one imported function in a single 32-bit PE module's IAT by ASCII import name.
-///
-/// Returns the previous function pointer if the import entry was found and replaced.
-#[cfg(all(windows, target_arch = "x86"))]
-pub unsafe fn patch_iat_in_module(
-    module: *mut c_void,
-    dll_name: &str,
-    fn_name: &str,
-    replacement: *const c_void,
-) -> Option<*const c_void> {
-    const MAX_DESCRIPTORS: usize = 1024;
-    const MAX_THUNKS: usize = 16_384;
-
+/// Overwrite one pointer-sized IAT slot and return its previous value.
+unsafe fn overwrite_ptr_slot(slot: *mut usize, replacement: *const c_void) -> Option<*const c_void> {
     unsafe {
-        let (base, image_size) = module_image_bounds(module)?;
-        let end_ptr = base.add(image_size);
-        let e_lfanew = (base.add(0x3C) as *const u32).read_unaligned() as usize;
-        let opt = base.add(e_lfanew + 0x18);
+        if !is_readable_range(slot as *const u8, std::mem::size_of::<usize>()) {
+            return None;
+        }
+        with_writable_slot(slot, || {
+            let old = slot.read_unaligned() as *const c_void;
+            slot.write_unaligned(replacement as usize);
+            old
+        })
+    }
+}
 
+/// Patch one COM vtable slot in place, storing the previous function pointer in `orig_store`
+/// BEFORE updating the slot unless `should_skip(current)` returns `true`.
+pub unsafe fn patch_vtable_slot<FSkip>(
+    com_obj: *mut c_void,
+    slot_idx: usize,
+    replacement: *const c_void,
+    orig_store: &AtomicUsize,
+    should_skip: FSkip,
+) where
+    FSkip: Fn(usize) -> bool,
+{
+    let obj_addr = com_obj as usize;
+    if obj_addr < 0x10000 || (obj_addr & 3) != 0 {
+        return;
+    }
+    unsafe {
+        if !is_readable_range(com_obj as *const u8, std::mem::size_of::<usize>()) {
+            return;
+        }
+        let vtable = (com_obj as *const *mut usize).read_unaligned();
+        let vt_addr = vtable as usize;
+        let Some(slot_addr) = slot_idx
+            .checked_mul(std::mem::size_of::<usize>())
+            .and_then(|off| vt_addr.checked_add(off))
+        else {
+            return;
+        };
+        if vt_addr < 0x10000
+            || (vt_addr & 3) != 0
+            || !is_readable_range(slot_addr as *const u8, std::mem::size_of::<usize>())
+        {
+            return;
+        }
+        let slot = slot_addr as *mut usize;
+        let cell = &*(slot as *const AtomicUsize);
+        let current = cell.load(Ordering::Acquire);
+        if current == replacement as usize || should_skip(current) {
+            return;
+        }
+        let _ = with_writable_slot(slot, || {
+            orig_store.store(current, Ordering::SeqCst);
+            cell.store(replacement as usize, Ordering::Release);
+        });
+    }
+}
+
+/// Iterate every import descriptor in `module` matching `dll_name` (ASCII case-insensitive),
+/// stopping early when `visit` returns `true`.
+unsafe fn for_each_import_descriptor<F>(module: *mut c_void, dll_name: &str, mut visit: F)
+where
+    F: FnMut(*const u8, usize, *const u8, usize, usize) -> bool,
+{
+    const MAX_DESCRIPTORS: usize = 1024;
+    unsafe {
+        let Some(hdr) = parse_pe32_header(module) else {
+            return;
+        };
+        let base = hdr.base;
+        let image_size = hdr.image_size;
+        let end_ptr = base.add(image_size);
+        let opt = base.add(hdr.e_lfanew + 0x18);
         let import_rva = (opt.add(0x68) as *const u32).read_unaligned() as usize;
         let import_size = (opt.add(0x6C) as *const u32).read_unaligned() as usize;
         if import_rva == 0 || import_size == 0 || import_rva.saturating_add(20) > image_size {
-            return None;
+            return;
         }
-
         let mut desc = base.add(import_rva);
         for _ in 0..MAX_DESCRIPTORS {
             if (desc as usize).saturating_add(20) > (end_ptr as usize)
@@ -266,7 +336,29 @@ pub unsafe fn patch_iat_in_module(
             }
             if name_rva < image_size
                 && cstr_matches_bounded(base.add(name_rva), end_ptr, dll_name, true)
+                && visit(base, image_size, end_ptr, orig_first_thunk, first_thunk)
             {
+                break;
+            }
+            desc = desc.add(20);
+        }
+    }
+}
+
+/// Patch one imported function in a single 32-bit PE module's IAT by ASCII import name.
+pub unsafe fn patch_iat_in_module(
+    module: *mut c_void,
+    dll_name: &str,
+    fn_name: &str,
+    replacement: *const c_void,
+) -> Option<*const c_void> {
+    const MAX_THUNKS: usize = 16_384;
+    let mut found = None;
+    unsafe {
+        for_each_import_descriptor(
+            module,
+            dll_name,
+            |base, image_size, end_ptr, orig_first_thunk, first_thunk| {
                 let ilt_rva = if orig_first_thunk != 0 {
                     orig_first_thunk
                 } else {
@@ -275,8 +367,7 @@ pub unsafe fn patch_iat_in_module(
                 if ilt_rva.saturating_add(4) > image_size
                     || first_thunk.saturating_add(4) > image_size
                 {
-                    desc = desc.add(20);
-                    continue;
+                    return false;
                 }
                 let mut ilt = base.add(ilt_rva) as *const u32;
                 let mut iat = base.add(first_thunk) as *mut usize;
@@ -296,25 +387,23 @@ pub unsafe fn patch_iat_in_module(
                         && let Some(name_ptr_rva) = (thunk as usize).checked_add(2)
                         && name_ptr_rva < image_size
                         && cstr_matches_bounded(base.add(name_ptr_rva), end_ptr, fn_name, false)
-                        && let Some(prev) = overwrite_iat_slot(iat, replacement)
+                        && let Some(prev) = overwrite_ptr_slot(iat, replacement)
                     {
-                        return Some(prev);
+                        found = Some(prev);
+                        return true;
                     }
                     ilt = ilt.add(1);
                     iat = iat.add(1);
                 }
-            }
-            desc = desc.add(20);
-        }
-
-        None
+                false
+            },
+        );
     }
+    found
 }
 
 /// Patch every IAT entry inside `module` under `dll_name` whose resolved address equals
-/// `target_addr`. Works identically for imports resolved by name OR by ordinal (e.g.
-/// `ws2_32.dll` ordinal `#4` for `connect` or `XINPUT1_3.dll` ordinal `#2` for `XInputGetState`).
-#[cfg(all(windows, target_arch = "x86"))]
+/// `target_addr` (works for both name imports and ordinal imports).
 pub unsafe fn patch_iat_by_target_in_module(
     module: *mut c_void,
     dll_name: &str,
@@ -324,40 +413,17 @@ pub unsafe fn patch_iat_by_target_in_module(
     if target_addr.is_null() {
         return None;
     }
-    const MAX_DESCRIPTORS: usize = 1024;
     const MAX_THUNKS: usize = 16_384;
-
+    let target = target_addr as usize;
+    let mut first_prev = None;
     unsafe {
-        let (base, image_size) = module_image_bounds(module)?;
-        let end_ptr = base.add(image_size);
-        let e_lfanew = (base.add(0x3C) as *const u32).read_unaligned() as usize;
-        let opt = base.add(e_lfanew + 0x18);
-
-        let import_rva = (opt.add(0x68) as *const u32).read_unaligned() as usize;
-        let import_size = (opt.add(0x6C) as *const u32).read_unaligned() as usize;
-        if import_rva == 0 || import_size == 0 || import_rva.saturating_add(20) > image_size {
-            return None;
-        }
-
-        let target = target_addr as usize;
-        let mut desc = base.add(import_rva);
-        let mut first_prev = None;
-
-        for _ in 0..MAX_DESCRIPTORS {
-            if (desc as usize).saturating_add(20) > (end_ptr as usize)
-                || !is_readable_range(desc, 20)
-            {
-                break;
-            }
-            let name_rva = (desc.add(0x0C) as *const u32).read_unaligned() as usize;
-            let first_thunk = (desc.add(0x10) as *const u32).read_unaligned() as usize;
-            if name_rva == 0 && first_thunk == 0 {
-                break;
-            }
-            if name_rva < image_size
-                && first_thunk.saturating_add(4) <= image_size
-                && cstr_matches_bounded(base.add(name_rva), end_ptr, dll_name, true)
-            {
+        for_each_import_descriptor(
+            module,
+            dll_name,
+            |base, image_size, end_ptr, _orig_first_thunk, first_thunk| {
+                if first_thunk.saturating_add(4) > image_size {
+                    return false;
+                }
                 let mut iat = base.add(first_thunk) as *mut usize;
                 for _ in 0..MAX_THUNKS {
                     if (iat as usize).saturating_add(4) > (end_ptr as usize)
@@ -370,48 +436,29 @@ pub unsafe fn patch_iat_by_target_in_module(
                         break;
                     }
                     if cur == target
-                        && let Some(prev) = overwrite_iat_slot(iat, replacement)
+                        && let Some(prev) = overwrite_ptr_slot(iat, replacement)
                         && first_prev.is_none()
                     {
                         first_prev = Some(prev);
                     }
                     iat = iat.add(1);
                 }
-            }
-            desc = desc.add(20);
-        }
-
-        first_prev
+                false
+            },
+        );
     }
+    first_prev
 }
 
 /// Enumerate all loaded modules in the current 32-bit process, dynamically growing past 256 DLLs.
-#[cfg(all(windows, target_arch = "x86"))]
 pub unsafe fn loaded_modules() -> Vec<*mut c_void> {
-    use windows_sys::Win32::System::ProcessStatus::EnumProcessModules;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-
     const MAX_MODULES: usize = 8192;
     let ptr_sz = std::mem::size_of::<*mut c_void>();
-
     unsafe {
         let proc = GetCurrentProcess();
         let mut handles = vec![std::ptr::null_mut(); 256];
-        let mut needed = 0u32;
-        let ok = EnumProcessModules(
-            proc,
-            handles.as_mut_ptr(),
-            (handles.len() * ptr_sz) as u32,
-            &mut needed,
-        );
-        if ok == 0 {
-            return Vec::new();
-        }
-        let mut count = (needed as usize) / ptr_sz;
-        if count > handles.len() {
-            let new_cap = (count + 32).min(MAX_MODULES);
-            handles.resize(new_cap, std::ptr::null_mut());
-            needed = 0;
+        for attempt in 0..2 {
+            let mut needed = 0u32;
             if EnumProcessModules(
                 proc,
                 handles.as_mut_ptr(),
@@ -421,40 +468,45 @@ pub unsafe fn loaded_modules() -> Vec<*mut c_void> {
             {
                 return Vec::new();
             }
-            count = (needed as usize) / ptr_sz;
+            let count = (needed as usize) / ptr_sz;
+            if count <= handles.len() || attempt == 1 {
+                handles.truncate(count.min(handles.len()));
+                return handles;
+            }
+            handles.resize((count + 32).min(MAX_MODULES), std::ptr::null_mut());
         }
-        handles.truncate(count.min(handles.len()));
         handles
     }
 }
 
+/// Record the first non-null original function address into an atomic slot.
+#[inline]
+pub fn store_orig_once(slot: &AtomicUsize, orig: *const c_void) {
+    let addr = orig as usize;
+    if addr != 0 {
+        let _ = slot.compare_exchange(0, addr, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
 /// Patch one imported function across every currently loaded non-kernel module (excluding our own host binary).
-#[cfg(all(windows, target_arch = "x86"))]
 pub unsafe fn patch_iat_all_modules(
     dll_name: &str,
     fn_name: &str,
     replacement: *const c_void,
 ) -> Option<*const c_void> {
-    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleA};
-
     unsafe {
         let self_mod = GetModuleHandleA(std::ptr::null());
-        let mut buf = [0u16; 512];
         let mut first_orig = None;
         for module in loaded_modules() {
             if module == self_mod {
                 continue;
             }
-            let n = GetModuleFileNameW(module, buf.as_mut_ptr(), buf.len() as u32) as usize;
-            if n > 0 && n < buf.len() {
-                let path = String::from_utf16_lossy(&buf[..n]);
-                let base = path.rsplit(['\\', '/']).next().unwrap_or("");
-                if base.eq_ignore_ascii_case("kernel32.dll")
+            if let Some((_, base)) = module_path_and_basename(module)
+                && (base.eq_ignore_ascii_case("kernel32.dll")
                     || base.eq_ignore_ascii_case("kernelbase.dll")
-                    || base.eq_ignore_ascii_case("ntdll.dll")
-                {
-                    continue;
-                }
+                    || base.eq_ignore_ascii_case("ntdll.dll"))
+            {
+                continue;
             }
             if let Some(orig) = patch_iat_in_module(module, dll_name, fn_name, replacement)
                 && first_orig.is_none()

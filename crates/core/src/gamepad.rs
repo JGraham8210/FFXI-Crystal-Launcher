@@ -40,51 +40,45 @@ pub struct GamepadSnapshot {
     pub ry: f32,
 }
 
+struct PadButtonEntry {
+    bit: u32,
+    ffxi_code: Option<i32>,
+    xbox_mask: &'static str,
+    ps_mask: &'static str,
+    xbox_badge: &'static str,
+    ps_badge: &'static str,
+    xbox_color: Option<u32>,
+    ps_color: Option<u32>,
+}
+
+/// Single authoritative controller button table (mask display order, FFXI `padsin000` XInput
+/// codes `0..=15`, Xbox/PlayStation labels, and face-button accent colors).
+const PAD_BUTTONS: &[PadButtonEntry] = &[
+    PadButtonEntry { bit: PAD_GUIDE,      ffxi_code: None,     xbox_mask: "Guide",   ps_mask: "PS",            xbox_badge: "Guide",   ps_badge: "PS",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_LB,         ffxi_code: Some(8),  xbox_mask: "LB",      ps_mask: "L1",            xbox_badge: "LB",      ps_badge: "L1",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_RB,         ffxi_code: Some(11), xbox_mask: "RB",      ps_mask: "R1",            xbox_badge: "RB",      ps_badge: "R1",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_LT,         ffxi_code: Some(9),  xbox_mask: "LT",      ps_mask: "L2",            xbox_badge: "LT",      ps_badge: "L2",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_RT,         ffxi_code: Some(12), xbox_mask: "RT",      ps_mask: "R2",            xbox_badge: "RT",      ps_badge: "R2",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_BACK,       ffxi_code: Some(15), xbox_mask: "View",    ps_mask: "Create",        xbox_badge: "View",    ps_badge: "Create",  xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_START,      ffxi_code: Some(14), xbox_mask: "Menu",    ps_mask: "Options",       xbox_badge: "Menu",    ps_badge: "Options", xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_LTHUMB,     ffxi_code: Some(10), xbox_mask: "LS",      ps_mask: "L3",            xbox_badge: "LS",      ps_badge: "L3",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_RTHUMB,     ffxi_code: Some(13), xbox_mask: "RS",      ps_mask: "R3",            xbox_badge: "RS",      ps_badge: "R3",      xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_DPAD_UP,    ffxi_code: Some(6),  xbox_mask: "D-Up",    ps_mask: "D-Up",          xbox_badge: "D-Up",    ps_badge: "D-Up",    xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_DPAD_DOWN,  ffxi_code: Some(7),  xbox_mask: "D-Down",  ps_mask: "D-Down",        xbox_badge: "D-Down",  ps_badge: "D-Down",  xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_DPAD_LEFT,  ffxi_code: Some(5),  xbox_mask: "D-Left",  ps_mask: "D-Left",        xbox_badge: "D-Left",  ps_badge: "D-Left",  xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_DPAD_RIGHT, ffxi_code: Some(4),  xbox_mask: "D-Right", ps_mask: "D-Right",       xbox_badge: "D-Right", ps_badge: "D-Right", xbox_color: None,           ps_color: None },
+    PadButtonEntry { bit: PAD_A,          ffxi_code: Some(3),  xbox_mask: "A",       ps_mask: "Cross (×)",     xbox_badge: "A",       ps_badge: "×",       xbox_color: Some(0x6CC24A), ps_color: Some(0x7FA9EE) },
+    PadButtonEntry { bit: PAD_B,          ffxi_code: Some(0),  xbox_mask: "B",       ps_mask: "Circle (○)",    xbox_badge: "B",       ps_badge: "○",       xbox_color: Some(0xE9493F), ps_color: Some(0xEE6F6F) },
+    PadButtonEntry { bit: PAD_X,          ffxi_code: Some(1),  xbox_mask: "X",       ps_mask: "Square (□)",    xbox_badge: "X",       ps_badge: "□",       xbox_color: Some(0x3D8EEA), ps_color: Some(0xE68BC8) },
+    PadButtonEntry { bit: PAD_Y,          ffxi_code: Some(2),  xbox_mask: "Y",       ps_mask: "Triangle (△)",  xbox_badge: "Y",       ps_badge: "△",       xbox_color: Some(0xF2C232), ps_color: Some(0x3EC6A4) },
+];
+
 /// Format a button/trigger bitmask into a human-readable combo using Xbox or PlayStation labels.
 pub fn format_pad_mask_for_family(mask: u32, is_playstation: bool) -> String {
-    const NAMES_XBOX: &[(u32, &str)] = &[
-        (PAD_GUIDE, "Guide"),
-        (PAD_LB, "LB"),
-        (PAD_RB, "RB"),
-        (PAD_LT, "LT"),
-        (PAD_RT, "RT"),
-        (PAD_BACK, "View"),
-        (PAD_START, "Menu"),
-        (PAD_LTHUMB, "LS"),
-        (PAD_RTHUMB, "RS"),
-        (PAD_DPAD_UP, "D-Up"),
-        (PAD_DPAD_DOWN, "D-Down"),
-        (PAD_DPAD_LEFT, "D-Left"),
-        (PAD_DPAD_RIGHT, "D-Right"),
-        (PAD_A, "A"),
-        (PAD_B, "B"),
-        (PAD_X, "X"),
-        (PAD_Y, "Y"),
-    ];
-    const NAMES_PS: &[(u32, &str)] = &[
-        (PAD_GUIDE, "PS"),
-        (PAD_LB, "L1"),
-        (PAD_RB, "R1"),
-        (PAD_LT, "L2"),
-        (PAD_RT, "R2"),
-        (PAD_BACK, "Create"),
-        (PAD_START, "Options"),
-        (PAD_LTHUMB, "L3"),
-        (PAD_RTHUMB, "R3"),
-        (PAD_DPAD_UP, "D-Up"),
-        (PAD_DPAD_DOWN, "D-Down"),
-        (PAD_DPAD_LEFT, "D-Left"),
-        (PAD_DPAD_RIGHT, "D-Right"),
-        (PAD_A, "Cross (×)"),
-        (PAD_B, "Circle (○)"),
-        (PAD_X, "Square (□)"),
-        (PAD_Y, "Triangle (△)"),
-    ];
-    let table = if is_playstation { NAMES_PS } else { NAMES_XBOX };
-    let parts: Vec<&str> = table
+    let parts: Vec<&str> = PAD_BUTTONS
         .iter()
-        .filter(|&&(bit, _)| (mask & bit) != 0)
-        .map(|&(_, name)| name)
+        .filter(|b| (mask & b.bit) != 0)
+        .map(|b| if is_playstation { b.ps_mask } else { b.xbox_mask })
         .collect();
     if parts.is_empty() {
         "Not set".into()
@@ -164,50 +158,18 @@ pub fn format_padsin(slots: &[i32; 32]) -> String {
 /// Map a pressed `PAD_*` bitmask to its FFXI XInput `padsin000` button code (`0..=15`).
 /// Ignores `PAD_GUIDE` (not bindable inside FFXI).
 pub fn pad_mask_to_ffxi_code(mask: u32) -> Option<i32> {
-    const MAP: &[(u32, i32)] = &[
-        (PAD_B, 0),
-        (PAD_X, 1),
-        (PAD_Y, 2),
-        (PAD_A, 3),
-        (PAD_DPAD_RIGHT, 4),
-        (PAD_DPAD_LEFT, 5),
-        (PAD_DPAD_UP, 6),
-        (PAD_DPAD_DOWN, 7),
-        (PAD_LB, 8),
-        (PAD_LT, 9),
-        (PAD_LTHUMB, 10),
-        (PAD_RB, 11),
-        (PAD_RT, 12),
-        (PAD_RTHUMB, 13),
-        (PAD_START, 14),
-        (PAD_BACK, 15),
-    ];
-    MAP.iter()
-        .find(|&&(bit, _)| (mask & bit) != 0)
-        .map(|&(_, code)| code)
+    PAD_BUTTONS
+        .iter()
+        .filter_map(|b| b.ffxi_code.filter(|_| (mask & b.bit) != 0))
+        .min()
 }
 
 /// Map an FFXI XInput `padsin000` button code (`0..=15`) back to its `PAD_*` live-highlight bit.
 pub fn ffxi_code_to_pad_bit(code: i32) -> Option<u32> {
-    match code {
-        0 => Some(PAD_B),
-        1 => Some(PAD_X),
-        2 => Some(PAD_Y),
-        3 => Some(PAD_A),
-        4 => Some(PAD_DPAD_RIGHT),
-        5 => Some(PAD_DPAD_LEFT),
-        6 => Some(PAD_DPAD_UP),
-        7 => Some(PAD_DPAD_DOWN),
-        8 => Some(PAD_LB),
-        9 => Some(PAD_LT),
-        10 => Some(PAD_LTHUMB),
-        11 => Some(PAD_RB),
-        12 => Some(PAD_RT),
-        13 => Some(PAD_RTHUMB),
-        14 => Some(PAD_START),
-        15 => Some(PAD_BACK),
-        _ => None,
-    }
+    PAD_BUTTONS
+        .iter()
+        .find(|b| b.ffxi_code == Some(code))
+        .map(|b| b.bit)
 }
 
 /// Format an FFXI `padsin000` button code into a DualSense or Xbox badge label and optional
@@ -219,46 +181,10 @@ pub fn format_ffxi_code_for_family(
     if code < 0 {
         return ("Unbound", None);
     }
-    if is_playstation {
-        match code {
-            0 => ("○", Some(0xEE6F6F)),
-            1 => ("□", Some(0xE68BC8)),
-            2 => ("△", Some(0x3EC6A4)),
-            3 => ("×", Some(0x7FA9EE)),
-            4 => ("D-Right", None),
-            5 => ("D-Left", None),
-            6 => ("D-Up", None),
-            7 => ("D-Down", None),
-            8 => ("L1", None),
-            9 => ("L2", None),
-            10 => ("L3", None),
-            11 => ("R1", None),
-            12 => ("R2", None),
-            13 => ("R3", None),
-            14 => ("Options", None),
-            15 => ("Create", None),
-            _ => ("Button", None),
-        }
-    } else {
-        match code {
-            0 => ("B", Some(0xE9493F)),
-            1 => ("X", Some(0x3D8EEA)),
-            2 => ("Y", Some(0xF2C232)),
-            3 => ("A", Some(0x6CC24A)),
-            4 => ("D-Right", None),
-            5 => ("D-Left", None),
-            6 => ("D-Up", None),
-            7 => ("D-Down", None),
-            8 => ("LB", None),
-            9 => ("LT", None),
-            10 => ("LS", None),
-            11 => ("RB", None),
-            12 => ("RT", None),
-            13 => ("RS", None),
-            14 => ("Menu", None),
-            15 => ("View", None),
-            _ => ("Button", None),
-        }
+    match PAD_BUTTONS.iter().find(|b| b.ffxi_code == Some(code)) {
+        Some(b) if is_playstation => (b.ps_badge, b.ps_color),
+        Some(b) => (b.xbox_badge, b.xbox_color),
+        None => ("Button", None),
     }
 }
 

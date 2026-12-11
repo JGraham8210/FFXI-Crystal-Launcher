@@ -2,12 +2,12 @@
 //! and Windower/Ashita configuration files.
 
 use crate::util::{
-    join_case_insensitive, rename_with_retry, sha256_file_hex, write_private_atomic,
+    canonicalize_with_tail_no_symlink, format_bytes, is_real_dir, is_real_file,
+    join_case_insensitive, sha256_file_hex, write_atomic, write_private_atomic,
 };
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,13 +40,7 @@ pub struct BackupRecord {
 
 impl BackupRecord {
     pub fn size_label(&self) -> String {
-        if self.total_bytes >= 1024 * 1024 {
-            format!("{:.1} MB", self.total_bytes as f64 / (1024.0 * 1024.0))
-        } else if self.total_bytes >= 1024 {
-            format!("{} KB", (self.total_bytes + 512) / 1024)
-        } else {
-            format!("{} B", self.total_bytes)
-        }
+        format_bytes(self.total_bytes)
     }
 }
 
@@ -90,6 +84,16 @@ pub fn create_backup(
     hook_dirs: &[PathBuf],
     kind: &str,
     keep_limit: usize,
+) -> Result<BackupRecord, String> {
+    create_backup_inner(data_dir, ffxi_dirs, hook_dirs, kind, Some(keep_limit.max(1)))
+}
+
+fn create_backup_inner(
+    data_dir: &Path,
+    ffxi_dirs: &[PathBuf],
+    hook_dirs: &[PathBuf],
+    kind: &str,
+    prune_keep: Option<usize>,
 ) -> Result<BackupRecord, String> {
     let now = chrono::Local::now();
     let stamp = now.format("%Y-%m-%d %H:%M").to_string();
@@ -154,7 +158,9 @@ pub fn create_backup(
     write_private_atomic(&dest_dir.join("manifest.toml"), toml_text.as_bytes())
         .map_err(|e| format!("write manifest: {e}"))?;
 
-    prune_backups(data_dir, keep_limit.max(1));
+    if let Some(keep) = prune_keep {
+        prune_backups_preserving(data_dir, keep, &[]);
+    }
 
     Ok(BackupRecord {
         id,
@@ -164,14 +170,6 @@ pub fn create_backup(
         total_bytes,
         path: dest_dir,
     })
-}
-
-fn is_real_dir(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
-}
-
-fn is_real_file(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
 }
 
 fn is_safe_backup_rel(rel: &str) -> bool {
@@ -239,43 +237,8 @@ fn resolve_confined_restore_target(
         }
     }
 
-    // Find the deepest existing prefix of `orig` so `fs::canonicalize` normalizes OS drive/mount
-    // prefixes identically to `canon_ffxi_roots` / `canon_hook_roots`.
-    let mut missing_tail: Vec<&OsStr> = Vec::new();
-    let mut cur = orig;
-    let canon_candidate = loop {
-        match fs::symlink_metadata(cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(format!(
-                        "refusing backup restore through symlink: {}",
-                        cur.display()
-                    ));
-                }
-                let mut base = fs::canonicalize(cur)
-                    .map_err(|e| format!("canonicalize {}: {e}", cur.display()))?;
-                for seg in missing_tail.iter().rev() {
-                    base.push(seg);
-                }
-                break base;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let Some(name) = cur.file_name() else {
-                    return Err(format!(
-                        "backup restore root does not exist: {raw_original}"
-                    ));
-                };
-                let Some(parent) = cur.parent() else {
-                    return Err(format!(
-                        "backup restore root does not exist: {raw_original}"
-                    ));
-                };
-                missing_tail.push(name);
-                cur = parent;
-            }
-            Err(e) => return Err(format!("inspect {}: {e}", cur.display())),
-        }
-    };
+    let canon_candidate = canonicalize_with_tail_no_symlink(orig)
+        .map_err(|e| format!("backup restore {e}"))?;
 
     // 1. Check `<ffxi_dir>/USER/<...>` (1..=5 segments under `USER`, case-insensitive on Unix).
     for root in canon_ffxi_roots {
@@ -370,27 +333,7 @@ fn copy_verified_atomic_no_symlink(
     }
 
     let payload = fs::read(src).map_err(|e| format!("read backup payload {}: {e}", src.display()))?;
-    let fname = dst
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("restore");
-    let nonce: u64 = rand::random();
-    let tmp = parent.join(format!(".{fname}.{nonce:016x}.crystal-restore.tmp"));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("stage {}: {e}", dst.display()));
-    }
-    if let Err(e) = rename_with_retry(&tmp, dst) {
-        let _ = fs::remove_file(&tmp);
-        return Err(format!("restore {}: {e}", dst.display()));
-    }
-    Ok(())
+    write_atomic(dst, &payload).map_err(|e| format!("restore {}: {e}", dst.display()))
 }
 
 /// Restore a saved backup: verifies SHA-256 checksums and strict directory confinement before
@@ -462,14 +405,17 @@ pub fn restore_backup(
         plan.push((src, safe_dst));
     }
 
-    // Safety net: snapshot current live files before overwriting anything.
-    let _ = create_backup(data_dir, ffxi_dirs, hook_dirs, "Before restore", keep_limit);
+    // Safety net: snapshot current live files without pruning so the target backup cannot be
+    // deleted out from under us at steady-state `keep_limit`. Propagate safety-backup errors.
+    let pre_restore = create_backup_inner(data_dir, ffxi_dirs, hook_dirs, "Before restore", None)
+        .map_err(|e| format!("pre-restore safety backup failed: {e}"))?;
 
     let mut restored = 0usize;
     for (src, dst) in &plan {
         copy_verified_atomic_no_symlink(src, dst, &all_canon_roots)?;
         restored += 1;
     }
+    prune_backups_preserving(data_dir, keep_limit.max(1), &[backup_id, &pre_restore.id]);
     Ok(restored)
 }
 
@@ -532,10 +478,22 @@ fn copy_single_file(
     }
 }
 
-fn prune_backups(data_dir: &Path, keep_limit: usize) {
+fn prune_backups_preserving(data_dir: &Path, keep_limit: usize, preserve_ids: &[&str]) {
     let all = list_backups(data_dir);
-    for stale in all.into_iter().skip(keep_limit) {
-        let _ = fs::remove_dir_all(&stale.path);
+    let preserved_count = all
+        .iter()
+        .filter(|r| preserve_ids.iter().any(|pid| *pid == r.id))
+        .count();
+    let mut normal_budget = keep_limit.saturating_sub(preserved_count);
+    for rec in all {
+        if preserve_ids.iter().any(|pid| *pid == rec.id) {
+            continue;
+        }
+        if normal_budget > 0 {
+            normal_budget -= 1;
+        } else {
+            let _ = fs::remove_dir_all(&rec.path);
+        }
     }
 }
 
@@ -700,6 +658,50 @@ mod tests {
             assert!(err.contains("symlink"), "expected symlink rejection, got: {err}");
             assert_eq!(fs::read(&outside_file).unwrap(), b"untouched");
         }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn restore_oldest_backup_at_steady_state_keep_limit_preserves_and_restores_cleanly() {
+        let root = std::env::temp_dir().join(format!(
+            "crystal-backup-keep-test-{}-{}",
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let data_dir = root.join("data");
+        let ffxi_dir = root.join("ffxi");
+        let user_dir = ffxi_dir.join("USER").join("11111111");
+        fs::create_dir_all(&user_dir).unwrap();
+        let macro_file = user_dir.join("mcr0.dat");
+
+        fs::write(&macro_file, b"v1-oldest").unwrap();
+        let b1 = create_backup(&data_dir, std::slice::from_ref(&ffxi_dir), &[], "One", 2).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&macro_file, b"v2-newer").unwrap();
+        let _b2 = create_backup(&data_dir, std::slice::from_ref(&ffxi_dir), &[], "Two", 2).unwrap();
+        assert_eq!(list_backups(&data_dir).len(), 2);
+
+        // Mutate live file and restore oldest backup `b1` at steady-state `keep_limit = 2`.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        fs::write(&macro_file, b"v3-live").unwrap();
+        let restored =
+            restore_backup(&data_dir, &b1.id, std::slice::from_ref(&ffxi_dir), &[], 2).unwrap();
+        assert_eq!(restored, 1);
+        assert_eq!(fs::read(&macro_file).unwrap(), b"v1-oldest");
+
+        let remaining = list_backups(&data_dir);
+        assert_eq!(remaining.len(), 2);
+        assert!(
+            remaining.iter().any(|r| r.id == b1.id),
+            "restored oldest backup must be preserved"
+        );
+        assert!(
+            remaining.iter().any(|r| r.kind == "Before restore"),
+            "pre-restore safety backup must be preserved"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

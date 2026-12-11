@@ -41,6 +41,7 @@ impl LatchedPadFilter {
 
     /// Filter raw `wButtons` read from XInput for `slot`.
     /// Must be called on EVERY XInput read (including unfocused reads) so latches clear on release.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub fn filter_read(&self, slot: usize, raw_buttons: u16, block_all: bool) -> u16 {
         let Some(cell) = self.latched.get(slot) else {
             return if block_all { 0 } else { raw_buttons };

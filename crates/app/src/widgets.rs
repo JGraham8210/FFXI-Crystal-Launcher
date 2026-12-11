@@ -1,4 +1,11 @@
+mod domain;
+pub use domain::*;
+pub use crate::sanitize::{
+    is_bidi_control, redact_sensitive_text, redact_user_path, sanitize_ui_text,
+};
 use crate::theme::SkylineTheme;
+use crate::CrystalApp;
+use crystal_core::t;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -18,6 +25,16 @@ pub fn hbetween(gap: f32) -> Div {
 }
 
 #[inline]
+pub fn hairline(theme: SkylineTheme) -> Div {
+    div().h(px(1.0)).w_full().bg(theme.hairline)
+}
+
+#[inline]
+pub fn pane_title(title: &'static str, theme: SkylineTheme) -> Div {
+    bold_txt(18.0, theme.ink, t(title))
+}
+
+#[inline]
 pub fn card(pad: f32, gap: f32, theme: SkylineTheme) -> Div {
     vstack(gap)
         .p(px(pad))
@@ -25,6 +42,14 @@ pub fn card(pad: f32, gap: f32, theme: SkylineTheme) -> Div {
         .border_1()
         .border_color(theme.hairline)
         .bg(theme.fill)
+}
+
+pub fn card_heading(title: &'static str, desc: impl Into<SharedString>, theme: SkylineTheme) -> Div {
+    vstack(2.0)
+        .flex_1()
+        .min_w_0()
+        .child(bold_txt(14.5, theme.ink, t(title)))
+        .child(txt(12.0, theme.sub, desc.into()))
 }
 
 #[inline]
@@ -66,6 +91,30 @@ pub fn progress_bar(percent: u8, height: f32, fill: Hsla, track: Hsla) -> Div {
         )
 }
 
+/// Attaches client-side window drag, double-click zoom, and right-click system menu behavior.
+pub fn attach_window_drag(el: Stateful<Div>) -> Stateful<Div> {
+    let el = el.window_control_area(WindowControlArea::Drag);
+    #[cfg(not(target_os = "windows"))]
+    {
+        el.on_mouse_down(MouseButton::Left, |ev: &MouseDownEvent, window, _| {
+            if ev.click_count >= 2 {
+                window.zoom_window();
+            } else {
+                window.start_window_move();
+            }
+        })
+        .on_mouse_down(MouseButton::Right, |ev: &MouseDownEvent, window, _| {
+            if window.window_controls().window_menu {
+                window.show_window_menu(ev.position);
+            }
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        el
+    }
+}
+
 /// Dimmed backdrop and centered modal dialog with outside-click dismissal.
 pub fn modal_shell(
     id_prefix: &'static str,
@@ -97,376 +146,6 @@ pub fn modal_shell(
         )
 }
 
-/// Async native OS file/folder picker (with Linux `zenity`/`kdialog` fallback when
-/// `xdg-desktop-portal` FileChooser is absent on minimal Wayland/X11 compositors).
-pub fn spawn_path_picker(
-    files: bool,
-    directories: bool,
-    prompt: &'static str,
-    cx: &mut Context<crate::CrystalApp>,
-    on_pick: impl FnOnce(&mut crate::CrystalApp, std::path::PathBuf, &mut Context<crate::CrystalApp>)
-        + 'static,
-) {
-    // On Linux, `gpui_linux` maps `prompt` to `ashpd`'s `accept_label` (the OK button caption),
-    // so keep it a short verb there and use the full `prompt` as the dialog title on fallbacks.
-    let accept_prompt = if cfg!(target_os = "windows") {
-        prompt
-    } else {
-        "Select"
-    };
-    let rx = cx.prompt_for_paths(PathPromptOptions {
-        files,
-        directories,
-        multiple: false,
-        prompt: Some(accept_prompt.into()),
-    });
-    cx.spawn(async move |this, cx| match rx.await {
-        Ok(Ok(Some(paths))) => {
-            if let Some(path) = paths.into_iter().next() {
-                let _ = this.update(cx, |app, cx| on_pick(app, path, cx));
-            }
-        }
-        Ok(Ok(None)) => {}
-        #[cfg(not(target_os = "windows"))]
-        portal_fail => {
-            let portal_err = match portal_fail {
-                Ok(Err(e)) => e.to_string(),
-                Err(e) => e.to_string(),
-                Ok(Ok(_)) => String::new(),
-            };
-            let fallback = cx
-                .background_executor()
-                .spawn(async move { linux_fallback_path_dialog(files, directories, prompt) })
-                .await;
-            match fallback {
-                Ok(Some(path)) => {
-                    let _ = this.update(cx, |app, cx| on_pick(app, path, cx));
-                }
-                Ok(None) => {}
-                Err(fb_err) => {
-                    let _ = this.update(cx, |app, cx| {
-                        app.push_ui_warn(
-                            "system",
-                            format!(
-                                "File picker unavailable ({portal_err}; {fb_err}). Install xdg-desktop-portal-gtk, xdg-desktop-portal-kde, zenity, or kdialog."
-                            ),
-                        );
-                        cx.notify();
-                    });
-                }
-            }
-        }
-        #[cfg(target_os = "windows")]
-        Ok(Err(err)) => {
-            let _ = this.update(cx, |app, cx| {
-                app.push_ui_warn("system", format!("Could not open file picker: {err}"));
-                cx.notify();
-            });
-        }
-        #[cfg(target_os = "windows")]
-        Err(_) => {}
-    })
-    .detach();
-}
-
-#[cfg(not(target_os = "windows"))]
-fn linux_fallback_path_dialog(
-    files: bool,
-    directories: bool,
-    title: &str,
-) -> Result<Option<std::path::PathBuf>, String> {
-    use std::process::{Command, Stdio};
-
-    let dir_only = directories && !files;
-    let mut zenity = Command::new("zenity");
-    zenity
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .arg("--file-selection")
-        .arg(format!("--title={title}"));
-    if dir_only {
-        zenity.arg("--directory");
-    }
-    match zenity.output() {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let trimmed = raw.trim();
-            return Ok((!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed)));
-        }
-        Ok(_) => return Ok(None), // User cancelled dialog.
-        Err(_) => {}
-    }
-
-    let mut kdialog = Command::new("kdialog");
-    kdialog
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .arg(if dir_only {
-            "--getexistingdirectory"
-        } else {
-            "--getopenfilename"
-        })
-        .arg(".")
-        .args(["--title", title]);
-    match kdialog.output() {
-        Ok(out) if out.status.success() => {
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let trimmed = raw.trim();
-            Ok((!trimmed.is_empty()).then(|| std::path::PathBuf::from(trimmed)))
-        }
-        Ok(_) => Ok(None),
-        Err(e) => Err(format!("zenity/kdialog not found: {e}")),
-    }
-}
-
-/// Returns `true` for Unicode Bidirectional override/isolate controls that can visually spoof
-/// filenames, URLs, or PlayOnline handles (`U+202A..=U+202E`, `U+2066..=U+2069`, `U+200E/F`, `U+061C`).
-#[inline]
-pub fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{061C}'
-    )
-}
-
-/// Strips Unicode BiDi override/isolate codepoints and C0/C1 control characters from untrusted
-/// remote or external strings (RSS headlines, FFXIAH item names, PlayOnline mail, errors) and
-/// bounds length to `max_chars`.
-pub fn sanitize_ui_text(raw: &str, max_chars: usize, allow_newlines: bool) -> String {
-    if max_chars == 0 {
-        return String::new();
-    }
-    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
-    let mut count = 0usize;
-    let mut prev_cr = false;
-    for ch in raw.chars() {
-        if ch == '\r' {
-            prev_cr = true;
-            let mapped = if allow_newlines { '\n' } else { ' ' };
-            if count >= max_chars {
-                out.push('…');
-                return out;
-            }
-            out.push(mapped);
-            count += 1;
-            continue;
-        }
-        if ch == '\n' {
-            if prev_cr {
-                prev_cr = false;
-                continue;
-            }
-            let mapped = if allow_newlines { '\n' } else { ' ' };
-            if count >= max_chars {
-                out.push('…');
-                return out;
-            }
-            out.push(mapped);
-            count += 1;
-            continue;
-        }
-        prev_cr = false;
-        if ch == '\t' {
-            if count >= max_chars {
-                out.push('…');
-                return out;
-            }
-            out.push(' ');
-            count += 1;
-            continue;
-        }
-        if is_bidi_control(ch) || ch.is_control() {
-            continue;
-        }
-        if count >= max_chars {
-            out.push('…');
-            return out;
-        }
-        out.push(ch);
-        count += 1;
-    }
-    out
-}
-
-fn replace_ascii_ci(haystack: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return haystack.to_string();
-    }
-    if !needle.is_ascii() {
-        return haystack.replace(needle, replacement);
-    }
-    let h_low = haystack.to_ascii_lowercase();
-    let n_low = needle.to_ascii_lowercase();
-    let mut out = String::with_capacity(haystack.len());
-    let mut cursor = 0usize;
-    while let Some(rel) = h_low[cursor..].find(&n_low) {
-        let start = cursor + rel;
-        let end = start + needle.len();
-        if haystack.is_char_boundary(start) && haystack.is_char_boundary(end) {
-            out.push_str(&haystack[cursor..start]);
-            out.push_str(replacement);
-            cursor = end;
-        } else {
-            let step = haystack[cursor..]
-                .chars()
-                .next()
-                .map(char::len_utf8)
-                .unwrap_or(1);
-            out.push_str(&haystack[cursor..cursor + step]);
-            cursor += step;
-        }
-    }
-    out.push_str(&haystack[cursor..]);
-    out
-}
-
-fn mask_known_user_dir_prefix(s: &str, prefix: &str, sep: char) -> String {
-    let p_low = prefix.to_ascii_lowercase();
-    let mut current = s.to_string();
-    loop {
-        let c_low = current.to_ascii_lowercase();
-        let mut replaced = false;
-        let mut search_from = 0usize;
-        while let Some(rel) = c_low[search_from..].find(&p_low) {
-            let start = search_from + rel;
-            let user_start = start + prefix.len();
-            if !current.is_char_boundary(start) || !current.is_char_boundary(user_start) {
-                search_from = user_start.min(current.len());
-                continue;
-            }
-            let rest = &current[user_start..];
-            let seg_len = rest
-                .find([sep, '/', '\\', ' ', '"', '\'', ')'])
-                .unwrap_or(rest.len());
-            let seg = &rest[..seg_len];
-            if !seg.is_empty() && seg != "<user>" && seg != "Public" && seg != "Default" {
-                let mut next = String::with_capacity(current.len());
-                next.push_str(&current[..user_start]);
-                next.push_str("<user>");
-                next.push_str(&rest[seg_len..]);
-                current = next;
-                replaced = true;
-                break;
-            }
-            search_from = user_start + seg_len.max(1);
-            if search_from >= current.len() {
-                break;
-            }
-        }
-        if !replaced {
-            break;
-        }
-    }
-    current
-}
-
-fn redact_user_path_inner(
-    raw: &str,
-    privacy_mode: bool,
-    home: Option<&str>,
-    userprofile: Option<&str>,
-    username: Option<&str>,
-) -> String {
-    let mut out = sanitize_ui_text(raw, 512, false);
-    if !privacy_mode || out.is_empty() {
-        return out;
-    }
-    for base in [home, userprofile].into_iter().flatten() {
-        let trimmed = base.trim().trim_end_matches(['/', '\\']);
-        if trimmed.len() >= 3 {
-            out = replace_ascii_ci(&out, trimmed, "~");
-            let slash = trimmed.replace('\\', "/");
-            if slash != trimmed {
-                out = replace_ascii_ci(&out, &slash, "~");
-            }
-            let backslash = trimmed.replace('/', "\\");
-            if backslash != trimmed {
-                out = replace_ascii_ci(&out, &backslash, "~");
-            }
-        }
-    }
-    for (prefix, sep) in [
-        ("/home/", '/'),
-        ("/Users/", '/'),
-        ("/run/media/", '/'),
-        ("/media/", '/'),
-        (":\\Users\\", '\\'),
-        (":/Users/", '/'),
-    ] {
-        out = mask_known_user_dir_prefix(&out, prefix, sep);
-    }
-    if let Some(u) = username.map(str::trim).filter(|u| u.len() >= 2) {
-        out = replace_ascii_ci(&out, &format!("/{u}/"), "/<user>/");
-        out = replace_ascii_ci(&out, &format!("\\{u}\\"), "\\<user>\\");
-    }
-    out
-}
-
-/// Redacts OS user home directories (`$HOME`, `%USERPROFILE%`, `C:\Users\<Name>`, `/home/<user>`)
-/// when `privacy_mode` is enabled, and strips BiDi/control characters unconditionally.
-pub fn redact_user_path(raw: &str, privacy_mode: bool) -> String {
-    if !privacy_mode {
-        return sanitize_ui_text(raw, 512, false);
-    }
-    let home = std::env::var("HOME").ok();
-    let userprofile = std::env::var("USERPROFILE").ok();
-    let username = std::env::var("USER")
-        .ok()
-        .or_else(|| std::env::var("USERNAME").ok());
-    redact_user_path_inner(
-        raw,
-        true,
-        home.as_deref(),
-        userprofile.as_deref(),
-        username.as_deref(),
-    )
-}
-
-/// Redacts account raw names, account IDs, PlayOnline IDs, private-server hosts, and OS user
-/// paths from dynamic status/log/error strings when `snap.settings.privacy_mode` is enabled.
-pub fn redact_sensitive_text(raw: &str, snap: &crystal_core::AppSnapshot) -> String {
-    let mut out = sanitize_ui_text(raw, 1024, false);
-    if !snap.settings.privacy_mode || out.is_empty() {
-        return out;
-    }
-    for acc in &snap.accounts {
-        let pol = acc.pol_id.trim();
-        if !pol.is_empty() {
-            out = replace_ascii_ci(&out, pol, "••••••••");
-        }
-        let raw_name = acc.raw_name.trim();
-        if !raw_name.is_empty() && !raw_name.eq_ignore_ascii_case(&acc.display_name) {
-            out = replace_ascii_ci(&out, raw_name, &acc.display_name);
-        }
-        let id = acc.id.trim();
-        if id.len() >= 3 && !matches!(id, "main" | "alt-1" | "lsb-1") {
-            out = replace_ascii_ci(&out, id, &acc.display_name);
-        }
-        match &acc.target {
-            crystal_ipc::ServerTarget::LandSandBoat { host, .. } => {
-                let h = host.trim();
-                if h.len() >= 3 && h != "127.0.0.1" && !h.eq_ignore_ascii_case("localhost") {
-                    out = replace_ascii_ci(&out, h, "<private-host>");
-                }
-            }
-            crystal_ipc::ServerTarget::ExternalBootloader { exe_path, .. } => {
-                let p = exe_path.trim();
-                if p.len() >= 3 {
-                    out = replace_ascii_ci(&out, p, "<bootloader>");
-                }
-            }
-            crystal_ipc::ServerTarget::Retail { .. } => {}
-        }
-    }
-    redact_user_path(&out, true)
-}
-
 /// Monochrome SVG icon with explicit color (required by GPUI `svg()`).
 pub fn icon(path: &'static str, w: f32, h: f32, color: Hsla) -> Svg {
     svg().path(path).w(px(w)).h(px(h)).text_color(color)
@@ -495,6 +174,25 @@ pub fn icon_btn(
         .child(icon(path, icon_size.0, icon_size.1, color))
 }
 
+/// Non-interactive checkbox square visual.
+pub fn checkbox_visual(size_px: f32, radius_px: f32, checked: bool, theme: SkylineTheme) -> Div {
+    let check_sz = (size_px - 5.0).clamp(10.0, 12.0);
+    div()
+        .w(px(size_px))
+        .h(px(size_px))
+        .flex_shrink_0()
+        .rounded(px(radius_px))
+        .border_1()
+        .border_color(if checked { theme.ice } else { theme.line })
+        .bg(if checked { theme.ice } else { theme.field })
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked, |el| {
+            el.child(icon("icons/check.svg", check_sz, check_sz, theme.ice_ink))
+        })
+}
+
 pub fn checkbox(
     id: impl Into<ElementId>,
     size_px: f32,
@@ -503,22 +201,65 @@ pub fn checkbox(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    checkbox_visual(size_px, radius_px, checked, theme)
         .id(id)
-        .w(px(size_px))
-        .h(px(size_px))
-        .rounded(px(radius_px))
-        .border_1()
-        .border_color(if checked { theme.ice } else { theme.line })
-        .bg(if checked { theme.ice } else { theme.field })
-        .flex()
-        .items_center()
-        .justify_center()
         .cursor_pointer()
         .on_click(on_click)
-        .when(checked, |el| {
-            el.child(icon("icons/check.svg", 12.0, 12.0, theme.ice_ink))
-        })
+}
+
+/// Interactive checkbox paired with a text label.
+pub fn labeled_checkbox(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    checked: bool,
+    compact: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let (gap, box_sz, radius, font_sz, color) = if compact {
+        (7.0, 16.0, 4.0, 12.5, theme.ink2)
+    } else {
+        (10.0, 18.0, 5.0, 13.5, theme.ink)
+    };
+    hstack(gap)
+        .id(id)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(checkbox_visual(box_sz, radius, checked, theme))
+        .child(txt(font_sz, color, t(label)).min_w_0())
+}
+
+fn toggle_row_inner(
+    id: impl Into<ElementId>,
+    title: &'static str,
+    desc: &'static str,
+    on: bool,
+    card_padded: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let desc = t(desc);
+    let title_weight = if card_padded {
+        FontWeight::SEMIBOLD
+    } else {
+        FontWeight::MEDIUM
+    };
+    hbetween(16.0)
+        .id(id)
+        .when(card_padded, |el| el.px(px(16.0)))
+        .py(px(14.0))
+        .border_b_1()
+        .border_color(theme.hairline)
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            vstack(2.0)
+                .flex_1()
+                .min_w_0()
+                .child(txt(14.0, theme.ink, t(title)).font_weight(title_weight))
+                .when(!desc.is_empty(), |el| el.child(txt(12.5, theme.sub, desc))),
+        )
+        .child(toggle_switch(on, theme))
 }
 
 pub fn toggle_row(
@@ -529,42 +270,7 @@ pub fn toggle_row(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .px(px(16.0))
-        .py(px(14.0))
-        .border_b_1()
-        .border_color(theme.hairline)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme.ink)
-                        .child(title),
-                )
-                .when(!desc.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme.sub)
-                            .child(desc),
-                    )
-                }),
-        )
-        .child(toggle_switch(on, theme))
+    toggle_row_inner(id, title, desc, on, true, theme, on_click)
 }
 
 pub fn flat_toggle_row(
@@ -572,46 +278,10 @@ pub fn flat_toggle_row(
     title: &'static str,
     desc: &'static str,
     on: bool,
-    indent: bool,
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
-        .id(id)
-        .pl(if indent { px(18.0) } else { px(0.0) })
-        .py(px(14.0))
-        .border_b_1()
-        .border_color(theme.hairline)
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(16.0))
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.ink)
-                        .child(title),
-                )
-                .when(!desc.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(theme.sub)
-                            .child(desc),
-                    )
-                }),
-        )
-        .child(toggle_switch(on, theme))
+    toggle_row_inner(id, title, desc, on, false, theme, on_click)
 }
 
 pub fn left_toggle_row(
@@ -622,6 +292,7 @@ pub fn left_toggle_row(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
+    let desc = t(desc);
     div()
         .id(id)
         .flex()
@@ -631,27 +302,11 @@ pub fn left_toggle_row(
         .on_click(on_click)
         .child(div().pt(px(1.0)).child(toggle_switch(on, theme)))
         .child(
-            div()
+            vstack(2.0)
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme.ink)
-                        .child(title),
-                )
-                .when(!desc.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.sub)
-                            .child(desc),
-                    )
-                }),
+                .child(txt(13.5, theme.ink, t(title)).font_weight(FontWeight::MEDIUM))
+                .when(!desc.is_empty(), |el| el.child(txt(12.0, theme.sub, desc))),
         )
 }
 
@@ -694,7 +349,7 @@ pub fn subnav_item(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    div()
+    hstack(12.0)
         .id(id)
         .w_full()
         .px(px(14.0))
@@ -708,37 +363,25 @@ pub fn subnav_item(
         .hover(move |s| s.bg(theme.fill))
         .cursor_pointer()
         .on_click(on_click)
-        .flex()
-        .items_center()
-        .gap(px(12.0))
-        .child(icon(
-            icon_path,
-            16.0,
-            16.0,
-            if active { theme.ice } else { theme.sub },
-        ))
         .child(
-            div()
+            icon(
+                icon_path,
+                16.0,
+                16.0,
+                if active { theme.ice } else { theme.sub },
+            )
+            .flex_shrink_0(),
+        )
+        .child(
+            vstack(1.5)
                 .flex_1()
                 .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(1.5))
-                .child(
-                    div()
-                        .text_size(px(13.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(if active { theme.ink } else { theme.ink2 })
-                        .child(title),
-                )
-                .when_some(subtitle, |el, sub| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.sub)
-                            .child(sub),
-                    )
-                }),
+                .child(bold_txt(
+                    13.5,
+                    if active { theme.ink } else { theme.ink2 },
+                    t(title),
+                ))
+                .when_some(subtitle, |el, sub| el.child(txt(12.0, theme.sub, sub))),
         )
 }
 
@@ -787,126 +430,338 @@ pub fn danger_btn(
         .child(label.into())
 }
 
-/// FFXI job and craft emblems for per-account portraits.
-pub const PORTRAIT_EMBLEMS: &[(&str, &str, u16)] = &[
-    ("WAR", "Warrior", 8),
-    ("MNK", "Monk", 26),
-    ("WHM", "White Mage", 195),
-    ("BLM", "Black Mage", 265),
-    ("RDM", "Red Mage", 352),
-    ("THF", "Thief", 142),
-    ("PLD", "Paladin", 212),
-    ("DRK", "Dark Knight", 285),
-    ("BST", "Beastmaster", 38),
-    ("BRD", "Bard", 174),
-    ("RNG", "Ranger", 112),
-    ("SAM", "Samurai", 340),
-    ("NIN", "Ninja", 232),
-    ("DRG", "Dragoon", 204),
-    ("SMN", "Summoner", 158),
-    ("BLU", "Blue Mage", 208),
-    ("COR", "Corsair", 22),
-    ("PUP", "Puppetmaster", 315),
-    ("DNC", "Dancer", 332),
-    ("SCH", "Scholar", 190),
-    ("GEO", "Geomancer", 136),
-    ("RUN", "Rune Fencer", 184),
-    ("CRF", "Crafter / Mule", 46),
-];
-
-pub fn portrait_badge(code: &str, size: f32, theme: SkylineTheme) -> Div {
-    if let Some(rest) = code.strip_prefix("pol:")
-        && let Some((sheet, slot)) = rest.split_once(':')
-    {
-        let radius = (size * 0.24).max(5.0);
-        return div()
-            .w(px(size))
-            .h(px(size))
-            .flex_shrink_0()
-            .rounded(px(radius))
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme.ice.opacity(0.45))
-            .bg(theme.field)
-            .child(
-                img(SharedString::from(format!("pol-portrait/{sheet}/{slot}")))
-                    .w(px(size))
-                    .h(px(size))
-                    .object_fit(ObjectFit::Cover),
-            );
-    }
-    let hue = PORTRAIT_EMBLEMS
-        .iter()
-        .find(|(c, _, _)| c.eq_ignore_ascii_case(code))
-        .map(|&(_, _, h)| h)
-        .unwrap_or(204);
-    let bg = hsla(
-        (hue as f32) / 360.0,
-        0.52,
-        if theme.light { 0.44 } else { 0.34 },
-        1.0,
-    );
-    let border = hsla(
-        (hue as f32) / 360.0,
-        0.60,
-        if theme.light { 0.34 } else { 0.56 },
-        0.65,
-    );
-    div()
-        .w(px(size))
-        .h(px(size))
-        .flex_shrink_0()
-        .rounded(px(size * 0.5))
+/// Segmented control shell.
+pub fn seg_bar(height: f32, theme: SkylineTheme) -> Div {
+    hstack(0.0)
+        .h(px(height))
+        .p(px(3.0))
+        .rounded(px(if height >= 36.0 { 9.0 } else { 8.0 }))
+        .bg(theme.field)
         .border_1()
-        .border_color(border)
-        .bg(bg)
+        .border_color(theme.hairline)
+}
+
+/// Individual segment button inside `seg_bar`.
+pub fn seg_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    bold_txt(12.0, if active { theme.ink } else { theme.sub }, label)
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .px(px(4.0))
+        .overflow_hidden()
+        .rounded(px(6.0))
+        .bg(if active {
+            theme.fill2
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
         .flex()
         .items_center()
         .justify_center()
-        .font_family(SkylineTheme::FONT_MONO)
-        .text_size(px((size * 0.34).max(8.0)))
-        .font_weight(FontWeight::BOLD)
-        .text_color(rgb(0xFFFFFF))
-        .child(code.to_ascii_uppercase())
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .hover(move |s| s.text_color(theme.ink))
+        .cursor_pointer()
+        .on_click(on_click)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// Builds a complete segmented control from `(value, label, active)` tuples.
+pub fn seg_options<T, L>(
+    id_prefix: &str,
+    height: f32,
+    items: impl IntoIterator<Item = (T, L, bool)>,
+    theme: SkylineTheme,
+    on_select: impl Fn(T, &mut CrystalApp, &mut Context<CrystalApp>) + Copy + 'static,
+    cx: &mut Context<CrystalApp>,
+) -> Div
+where
+    T: Clone + 'static,
+    L: Into<SharedString>,
+{
+    seg_bar(height, theme).children(items.into_iter().enumerate().map(|(i, (val, label, active))| {
+        seg_item(
+            SharedString::from(format!("{id_prefix}-{i}")),
+            label,
+            active,
+            theme,
+            cx.listener(move |this, _, _, cx| on_select(val.clone(), this, cx)),
+        )
+    }))
+}
 
-    #[core::prelude::v1::test]
-    fn sanitize_ui_text_strips_bidi_and_control_chars_and_bounds_length() {
-        let spoof = "Update\u{202E}gpj.exe\u{202C}\x07\r\nLine2\u{2066}iso";
-        assert_eq!(sanitize_ui_text(spoof, 100, false), "Updategpj.exe Line2iso");
-        assert_eq!(sanitize_ui_text(spoof, 100, true), "Updategpj.exe\nLine2iso");
-        assert_eq!(sanitize_ui_text("abcdefgh", 5, false), "abcde…");
-    }
+/// Shared dropdown trigger field with trailing chevron.
+pub fn dropdown_trigger(
+    id: impl Into<ElementId>,
+    value: impl Into<SharedString>,
+    open: bool,
+    height: f32,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    hbetween(8.0)
+        .id(id)
+        .h(px(height))
+        .px(px(12.0))
+        .overflow_hidden()
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(if open { theme.ice } else { theme.line })
+        .bg(theme.field)
+        .hover(move |s| s.bg(theme.fill))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            txt(12.5, theme.ink, value)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+        )
+        .child(icon("icons/chevron-down.svg", 12.5, 12.5, theme.sub).flex_shrink_0())
+}
 
-    #[core::prelude::v1::test]
-    fn redact_user_path_masks_unix_and_windows_homes_when_privacy_enabled() {
-        let linux_p = "/home/alice/Games/ffxi-retail-us/drive_c";
-        assert_eq!(
-            redact_user_path_inner(linux_p, false, Some("/home/alice"), None, Some("alice")),
-            linux_p
-        );
-        assert_eq!(
-            redact_user_path_inner(linux_p, true, Some("/home/alice"), None, Some("alice")),
-            "~/Games/ffxi-retail-us/drive_c"
-        );
-        let win_p = r"C:\Users\RealName\AppData\Roaming\CrystalLauncher";
-        assert_eq!(
-            redact_user_path_inner(win_p, true, None, Some(r"C:\Users\RealName"), Some("RealName")),
-            r"~\AppData\Roaming\CrystalLauncher"
-        );
-        let win_slash = "D:/Users/Streamer/Games/PlayOnline";
-        assert_eq!(
-            redact_user_path_inner(win_slash, true, None, None, None),
-            "D:/Users/<user>/Games/PlayOnline"
-        );
-        let media = "/run/media/streamer/NVMe/FFXI";
-        assert_eq!(
-            redact_user_path_inner(media, true, None, None, None),
-            "/run/media/<user>/NVMe/FFXI"
-        );
+/// Floating popover menu surface (positioned by caller via `.top(...)`, `.left(...)`, `.right(...)`, `.w(...)`).
+pub fn popover_menu(id: impl Into<ElementId>, theme: SkylineTheme) -> Stateful<Div> {
+    vstack(2.0)
+        .id(id)
+        .absolute()
+        .p(px(6.0))
+        .rounded(px(10.0))
+        .border_1()
+        .border_color(theme.line)
+        .bg(theme.rail)
+        .shadow_lg()
+}
+
+/// Inline expanded dropdown menu box.
+pub fn inline_menu(theme: SkylineTheme) -> Div {
+    vstack(1.0)
+        .p(px(5.0))
+        .rounded(px(9.0))
+        .border_1()
+        .border_color(theme.line)
+        .bg(theme.bg)
+}
+
+/// Selectable menu option with active checkmark.
+pub fn menu_check_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    hbetween(8.0)
+        .id(id)
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            theme.fill2
+        } else {
+            hsla(0.0, 0.0, 0.0, 0.0)
+        })
+        .hover(move |s| s.bg(theme.fill2))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            txt(12.5, if active { theme.ice_hi } else { theme.ink }, label)
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                }),
+        )
+        .when(active, |r| r.child(txt(11.5, theme.ice, "✓").flex_shrink_0()))
+}
+
+/// Formats single-line input text with optional secret masking and focus caret.
+pub fn format_input_display(value: &str, placeholder: &str, secret: bool, focused: bool) -> String {
+    if value.is_empty() {
+        if focused { "|".into() } else { placeholder.into() }
+    } else if secret {
+        let dots = "•".repeat(value.chars().count());
+        if focused { format!("{dots}|") } else { dots }
+    } else if focused {
+        format!("{value}|")
+    } else {
+        value.into()
     }
 }
+
+/// Visual and value properties for `text_input_box`.
+#[derive(Clone, Copy)]
+pub struct TextInput<'a> {
+    pub placeholder: &'a str,
+    pub value: &'a str,
+    pub secret: bool,
+    pub focused: bool,
+    pub height: f32,
+}
+
+/// Shared single-line editable text box.
+pub fn text_input_box(
+    id: impl Into<ElementId>,
+    input: TextInput<'_>,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    let font_sz = if input.height <= 30.0 { 12.0 } else { 13.0 };
+    hstack(6.0)
+        .id(id)
+        .h(px(input.height))
+        .px(px(if input.height <= 30.0 { 9.0 } else { 12.0 }))
+        .rounded(px(if input.height <= 30.0 { 6.0 } else { 8.0 }))
+        .border_1()
+        .border_color(if input.focused { theme.ice } else { theme.line })
+        .bg(theme.field)
+        .cursor_text()
+        .on_click(on_click)
+        .child(
+            txt(
+                font_sz,
+                if input.value.is_empty() { theme.faint } else { theme.ink },
+                format_input_display(input.value, input.placeholder, input.secret, input.focused),
+            )
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .whitespace_nowrap(),
+        )
+}
+
+/// Compact tinted status/count badge.
+pub fn pill_badge(label: impl Into<SharedString>, tone: Hsla, mono: bool) -> Div {
+    let inner = if mono {
+        mono_txt(10.5, tone, label)
+    } else {
+        txt(10.5, tone, label)
+    };
+    inner
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .bg(tone.opacity(0.14))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+}
+
+/// Interactive pill toggle button.
+pub fn pill_toggle(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: SkylineTheme,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    bold_txt(11.5, if active { theme.ice_hi } else { theme.ink2 }, label)
+        .id(id)
+        .px(px(11.0))
+        .py(px(5.0))
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(if active { theme.ice } else { theme.line })
+        .bg(if active { theme.badge } else { theme.fill })
+        .hover(move |s| s.border_color(theme.ice).text_color(theme.ink))
+        .cursor_pointer()
+        .on_click(on_click)
+}
+
+/// Inline confirmation row with prompt, Confirm (danger), and Cancel buttons.
+pub fn inline_confirm_bar(
+    id_prefix: &str,
+    prompt: impl Into<SharedString>,
+    confirm_label: &'static str,
+    theme: SkylineTheme,
+    on_confirm: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Div {
+    let prompt_str: SharedString = prompt.into();
+    hstack(8.0)
+        .flex_wrap()
+        .when(!prompt_str.is_empty(), |row| {
+            row.child(txt(12.0, theme.danger, prompt_str).min_w_0())
+        })
+        .child(
+            danger_btn(
+                SharedString::from(format!("{id_prefix}-confirm")),
+                t(confirm_label),
+                theme,
+                on_confirm,
+            )
+            .flex_shrink_0()
+            .whitespace_nowrap(),
+        )
+        .child(
+            action_btn(
+                SharedString::from(format!("{id_prefix}-cancel")),
+                t("Cancel"),
+                false,
+                theme,
+                on_cancel,
+            )
+            .flex_shrink_0()
+            .whitespace_nowrap(),
+        )
+}
+
+/// Tinted alert banner with icon and message.
+pub fn alert_banner(tone: Hsla, icon_path: &'static str, msg: impl Into<SharedString>) -> Div {
+    hstack(8.0)
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(tone.opacity(0.45))
+        .bg(tone.opacity(0.09))
+        .child(icon(icon_path, 14.0, 14.0, tone).flex_shrink_0())
+        .child(txt(12.0, tone, msg).flex_1().min_w_0())
+}
+
+/// Shared progress card for background wrapper, tool, and prerequisite jobs.
+pub fn job_progress_box(
+    title: impl Into<SharedString>,
+    accent: Hsla,
+    active_percent: Option<u8>,
+    detail: Option<String>,
+    cancel_btn: Option<Stateful<Div>>,
+    theme: SkylineTheme,
+) -> Div {
+    vstack(6.0)
+        .p(px(10.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(accent.opacity(0.35))
+        .bg(theme.field)
+        .child(
+            hbetween(8.0)
+                .child(bold_txt(12.0, accent, title).flex_1().min_w_0())
+                .when_some(active_percent, |row, pct| {
+                    row.child(
+                        hstack(8.0)
+                            .flex_shrink_0()
+                            .child(mono_txt(11.0, theme.sub, format!("{pct}%")))
+                            .when_some(cancel_btn, |r, btn| r.child(btn)),
+                    )
+                }),
+        )
+        .when_some(active_percent, |b, pct| {
+            b.child(progress_bar(pct, 4.0, theme.ice, theme.seg))
+        })
+        .when_some(detail, |b, msg| b.child(txt(11.5, theme.sub, msg)))
+}
+

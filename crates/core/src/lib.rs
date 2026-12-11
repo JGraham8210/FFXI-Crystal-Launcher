@@ -7,12 +7,17 @@ pub mod engine;
 pub mod game_settings;
 pub mod gamepad;
 pub mod graphics;
+pub mod hook_manager;
 pub mod hotkeys;
+pub(crate) mod http;
 pub mod import;
 pub mod installer;
 pub mod locale;
 pub mod logging;
 pub mod lsb;
+pub mod lsb_json;
+pub mod lsb_proxy;
+pub mod lsb_tls;
 pub mod market;
 pub mod news;
 pub mod pol;
@@ -23,10 +28,12 @@ pub mod release;
 pub mod runner;
 pub mod sky;
 pub mod supervisor;
+pub mod tool_updates;
 pub mod updater;
 pub mod util;
 pub mod vault;
 pub mod windows_desktop;
+pub(crate) mod winreg;
 
 pub use backups::BackupRecord;
 pub use config::{
@@ -38,7 +45,12 @@ pub use graphics::{
     DgVoodooProgress, XIrisAddonStatus, XIrisInstallOutcome, XIrisReleaseInfo, XIrisUpdateState,
     RESHADE_OFFICIAL_URL, XIRIS_OFFICIAL_URL, XIRIS_RELEASES_URL,
 };
-pub use locale::{is_japanese, t, UiLanguage};
+pub use hook_manager::{
+    CapabilityFlag, GithubCandidate, GithubInspectReport, HookGithubTracking, HookItemKind,
+    HookItemSource, HookManagedItem, HookManagerInventory, HookManagerTool,
+    WindowerProfileSummary,
+};
+pub use locale::{fmt as i18n_fmt, is_japanese, phrase, t, UiLanguage};
 pub use market::{format_gil, MarketQuote, MarketSearchResult};
 pub use discovery::{
     compute_layout_rects, compute_multi_monitor_layout_rects, detect_linux_compositor,
@@ -48,7 +60,7 @@ pub use discovery::{
 };
 pub use engine::{
     ffxiah_server_id, AccountLamp, AccountSelectionFilter, AccountView, AppSnapshot,
-    CrashedAccountView, Engine, EngineAction, LastUpdateResult, NewsFilter, PadPreset,
+    CrashedAccountView, Engine, EngineAction, LastUpdateResult, LsbOpStatus, NewsFilter, PadPreset,
     FFXIAH_SERVERS,
 };
 pub use installer::{
@@ -70,7 +82,7 @@ pub use hotkeys::{
 };
 pub use import::{discover_playonline_member_files, import_from_playonline};
 pub use logging::{LogEntry, LogRing};
-pub use news::{NewsItem, NewsKind};
+pub use news::{default_pol_news_url, NewsItem, NewsKind};
 pub use pol::{
     pol_wire_byte_len, BlockedEntry, FriendEntry, FriendStatus, MailFolder, MailMessage,
     PolSocialState, PresenceMode, SocialSnapshot, POL_MAX_BODY_BYTES, POL_MAX_SUBJECT_BYTES,
@@ -86,5 +98,9 @@ pub use release::{
 };
 pub use sky::{local_greeting, SkyPhase, VanaClock, VanaWeekday};
 pub use supervisor::{SessionEvent, Supervisor, SupervisorError};
+pub use tool_updates::{AshitaUpdatePlan, HookUpdateState, WindowerUpdatePlan};
 pub use updater::{InstallUpdateStatus, UpdateJobProgress};
-pub use vault::{AccountCredentials, CredentialVault};
+pub use vault::{
+    generate_totp, normalize_totp_secret, preview_totp, preview_totp_at, AccountCredentials,
+    CredentialVault,
+};

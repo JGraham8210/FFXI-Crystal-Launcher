@@ -5,16 +5,34 @@
 //! windows log straight into Vana'diel without stealing OS focus, sending global `SendInput`, or
 //! spawning polling threads.
 
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+use crate::eco::monotonic_now_ms;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 use crystal_ipc::RuntimeStage;
+use std::sync::Mutex;
+
+#[cfg(all(windows, target_arch = "x86"))]
+pub mod win32_input;
+
+/// DirectInput `DIJOYSTATE` payload size in bytes.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) const DIJOYSTATE_BYTES: u32 = 80;
+/// DirectInput `DIJOYSTATE2` payload size in bytes.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) const DIJOYSTATE2_BYTES: u32 = 272;
 
 /// Discrete key inputs injected synchronously on `FFXiMain`'s main thread inside `PollInput`.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GameKey {
     Enter,
     Up,
     Down,
+    Left,
+    Right,
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 impl GameKey {
     /// DirectInput scan code (`DIK_*`) matching `FFXiMain.dll`'s 256-byte `GetDeviceState` table.
     pub const fn dik_code(self) -> usize {
@@ -22,11 +40,14 @@ impl GameKey {
             Self::Enter => 0x1C, // DIK_RETURN
             Self::Up => 0xC8,    // DIK_UP
             Self::Down => 0xD0,  // DIK_DOWN
+            Self::Left => 0xCB,  // DIK_LEFT
+            Self::Right => 0xCD, // DIK_RIGHT
         }
     }
 }
 
 /// Snapshot of `FFXiMain` menu/game state read deterministically on the game thread once per frame.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Loading,
@@ -37,7 +58,58 @@ pub enum Screen {
     InGame,
 }
 
+/// Return `true` when a `CTkMenuPrimitive` is genuinely open and not animating closed
+/// (`FFXiMain` `sub_1015F920`/`sub_1015FB00`: closing menus set `*(prim + 16) == 14` or
+/// `*(prim + 110) != 0` for 25 frames while `*(obj + 8)` remains non-null).
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) const fn is_menu_primitive_open(state: u32, closing_flag: u8) -> bool {
+    state != 14 && closing_flag == 0
+}
+
+/// Decode a 1-based `CTkMenuPrimitive` button index (`*(u16*)(prim + 76)`) into a 0-based cursor,
+/// treating `0` and `0xFFFF` (0-button / uninitialized) safely as `0`.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) const fn decode_menu_cursor(raw_button: u16) -> u8 {
+    if raw_button == 0 || raw_button == u16::MAX {
+        0
+    } else {
+        let idx = raw_button.saturating_sub(1);
+        if idx > 31 { 31 } else { idx as u8 }
+    }
+}
+
+/// Resolve the true navigable list length for `dbnamese` (`FFXiMain` `sub_1023F1C0`):
+/// - Returns `0` when `active_count == 0` so Auto-Login disarms instead of looping on deactivated
+///   or missing characters.
+/// - Otherwise returns the highest occupied row (`*(obj + 176*i + 104) != 0`, covering both
+///   deactivated and active Content ID rows) so a deactivated slot before an active character
+///   never clamps `target_slot` down onto the deactivated row.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) fn resolve_dbnamese_total(active_count: u32, slot_occupied: &[bool; 16]) -> u8 {
+    if active_count == 0 {
+        return 0;
+    }
+    let highest_occupied = slot_occupied
+        .iter()
+        .rposition(|&occ| occ)
+        .map_or(0, |idx| (idx + 1) as u8);
+    highest_occupied.max(active_count.min(16) as u8)
+}
+
+/// Neutralize a DirectInput `DIJOYSTATE` (80 B) or `DIJOYSTATE2` (272 B) buffer when unfocused:
+/// zeroes all axes/sliders/buttons and sets `rgdwPOV[0..4]` (bytes `32..48`) to `0xFFFF_FFFF`
+/// because `FFXiMain` (`sub_100059C0` / `sub_10005A00`) decodes `0` as D-pad Up (0 degrees) and
+/// only treats `-1` (`u32::MAX`) as centered.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) fn neutralize_dinput_joy_state(buf: &mut [u8]) {
+    buf.fill(0);
+    if buf.len() >= 48 {
+        buf[32..48].fill(0xFF);
+    }
+}
+
 /// Single-frame, frame-counted Auto-Login state machine (zero background polling threads, zero wall-clock guesses).
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug)]
 pub struct AutoLoginMachine {
     target_slot: u8,
@@ -50,9 +122,12 @@ pub struct AutoLoginMachine {
     retry_attempts: u32,
 }
 
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 impl AutoLoginMachine {
     /// Minimum rendered frames between key presses so 6-box ReShade startup never drops or doubles a tap.
     const TAP_COOLDOWN_FRAMES: u32 = 8;
+    /// Frames to wait past `dbnamese`'s 8-frame fade-in (`sub_1023FB20`) before injecting navigation/Enter.
+    pub const CHAR_FADE_IN_FRAMES: u32 = 10;
     /// Frames to wait before re-pressing `Enter` if a local menu (`Lobby`/`Characters`/`Confirm`) did not close.
     const REPRESS_WAIT_FRAMES: u32 = 30;
     /// Frames between `StillLoggedIn` / error modal retries (~5 s at 30 FPS).
@@ -80,8 +155,8 @@ impl AutoLoginMachine {
         !self.done
     }
 
-    /// True when the machine disarmed via `MAX_STALLED_FRAMES` / `MAX_TOTAL_FRAMES` without
-    /// reaching `Screen::InGame`.
+    /// True when the machine disarmed via `MAX_STALLED_FRAMES` / `MAX_TOTAL_FRAMES` or an empty
+    /// character list without reaching `Screen::InGame`.
     pub fn timed_out(&self) -> bool {
         self.timed_out
     }
@@ -101,10 +176,13 @@ impl AutoLoginMachine {
             self.cooldown_frames = 2; // 2-frame settle after any screen transition
             match screen {
                 Screen::Lobby { .. } => Some(RuntimeStage::Lobby),
-                Screen::Characters { cursor, total } => Some(RuntimeStage::Characters {
-                    slot: cursor + 1,
-                    total,
-                }),
+                Screen::Characters { cursor, total } if total > 0 => {
+                    Some(RuntimeStage::Characters {
+                        slot: cursor + 1,
+                        total,
+                    })
+                }
+                Screen::Characters { .. } => None,
                 Screen::Confirm { .. } => Some(RuntimeStage::Confirm),
                 Screen::StillLoggedInDialog => {
                     self.retry_attempts += 1;
@@ -141,32 +219,13 @@ impl AutoLoginMachine {
             return (None, stage_change);
         }
 
+        let should_enter = self.same_screen_frames == 2
+            || self.same_screen_frames.is_multiple_of(Self::REPRESS_WAIT_FRAMES);
         let key = match screen {
             Screen::Lobby { cursor } => {
                 if cursor != 0 {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
                     Some(GameKey::Up)
-                } else if self.same_screen_frames == 2
-                    || self.same_screen_frames.is_multiple_of(Self::REPRESS_WAIT_FRAMES)
-                {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
-                    Some(GameKey::Enter)
-                } else {
-                    None
-                }
-            }
-            Screen::Characters { cursor, total } => {
-                let target = self.target_slot.min(total.saturating_sub(1));
-                if cursor < target {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
-                    Some(GameKey::Down)
-                } else if cursor > target {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
-                    Some(GameKey::Up)
-                } else if self.same_screen_frames == 2
-                    || self.same_screen_frames.is_multiple_of(Self::REPRESS_WAIT_FRAMES)
-                {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
+                } else if should_enter {
                     Some(GameKey::Enter)
                 } else {
                     None
@@ -174,36 +233,191 @@ impl AutoLoginMachine {
             }
             Screen::Confirm { cursor } => {
                 if cursor != 0 {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
-                    Some(GameKey::Up)
-                } else if self.same_screen_frames == 2
-                    || self.same_screen_frames.is_multiple_of(Self::REPRESS_WAIT_FRAMES)
-                {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
+                    // `ptc6yesn` (Yes/No) and `ptc8lice` (Accept/Decline) are horizontal 2-button
+                    // dialogs (`LEFT`/`RIGHT` only; `UP`/`DOWN` are no-ops in `ROM/176/74.DAT`).
+                    let use_right = self.same_screen_frames >= Self::REPRESS_WAIT_FRAMES
+                        && !(self.same_screen_frames / Self::REPRESS_WAIT_FRAMES).is_multiple_of(2);
+                    Some(if use_right {
+                        GameKey::Right
+                    } else {
+                        GameKey::Left
+                    })
+                } else if should_enter {
                     Some(GameKey::Enter)
                 } else {
                     None
                 }
             }
-            Screen::StillLoggedInDialog => {
+            Screen::Characters { cursor, total } => {
+                if total == 0 {
+                    if self.same_screen_frames >= Self::CHAR_FADE_IN_FRAMES {
+                        self.done = true;
+                        self.timed_out = true;
+                    }
+                    return (None, stage_change);
+                }
+                if self.same_screen_frames < Self::CHAR_FADE_IN_FRAMES {
+                    None
+                } else {
+                    let target = self.target_slot.min(total.saturating_sub(1));
+                    let since_ready = self.same_screen_frames - Self::CHAR_FADE_IN_FRAMES;
+                    let should_char_enter = since_ready.is_multiple_of(Self::REPRESS_WAIT_FRAMES);
+                    match cursor.cmp(&target) {
+                        std::cmp::Ordering::Less => Some(GameKey::Down),
+                        std::cmp::Ordering::Greater => Some(GameKey::Up),
+                        std::cmp::Ordering::Equal if should_char_enter => Some(GameKey::Enter),
+                        std::cmp::Ordering::Equal => None,
+                    }
+                }
+            }
+            Screen::StillLoggedInDialog
                 if self.same_screen_frames >= Self::RETRY_WAIT_FRAMES
-                    && self.same_screen_frames.is_multiple_of(Self::RETRY_WAIT_FRAMES)
-                {
-                    self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
-                    Some(GameKey::Enter)
-                } else {
-                    None
-                }
+                    && self.same_screen_frames.is_multiple_of(Self::RETRY_WAIT_FRAMES) =>
+            {
+                Some(GameKey::Enter)
             }
-            Screen::Loading | Screen::InGame => None,
+            Screen::StillLoggedInDialog | Screen::Loading | Screen::InGame => None,
         };
-
+        if key.is_some() {
+            self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
+        }
         (key, stage_change)
     }
 }
 
+/// Event-driven controller enumeration and `xinputdll.dll` reload gate.
+#[derive(Debug, Default)]
+pub struct ControllerEnumGate {
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    skip_gamepad_enum: bool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    boot_scan_done: bool,
+    rescan_dirty: bool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    last_scan_ms: Option<u64>,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    active_scan_until_ms: Option<u64>,
+}
+
+impl ControllerEnumGate {
+    /// Fallback periodic rescan interval when `WM_DEVICECHANGE` is unavailable (Wine/Proton BT wake).
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub const FALLBACK_RESCAN_INTERVAL_MS: u64 = 30_000;
+    /// Short burst window so one `sub_100083D0` invocation's `xinputdll.dll` probe + load +
+    /// `EnumDevices(0x101)` + `EnumDevices(0x001)` complete together as a single logical scan.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub const SCAN_BURST_WINDOW_MS: u64 = 500;
+
+    pub const fn new() -> Self {
+        Self {
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            skip_gamepad_enum: false,
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            boot_scan_done: false,
+            rescan_dirty: false,
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            last_scan_ms: None,
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            active_scan_until_ms: None,
+        }
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_skip_gamepad_enum(&mut self, skip: bool) {
+        self.skip_gamepad_enum = skip;
+        self.boot_scan_done = false;
+        self.rescan_dirty = false;
+        self.last_scan_ms = None;
+        self.active_scan_until_ms = None;
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn notify_device_change(&mut self) {
+        self.rescan_dirty = true;
+    }
+
+    pub fn request_reconnect(&mut self) {
+        self.rescan_dirty = true;
+    }
+
+    #[cfg(test)]
+    pub const fn is_rescan_dirty(&self) -> bool {
+        self.rescan_dirty
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    fn try_allow_scan_burst(&mut self, now_ms: u64) -> bool {
+        if self.skip_gamepad_enum {
+            return false;
+        }
+        if self
+            .active_scan_until_ms
+            .is_some_and(|until| now_ms <= until)
+        {
+            return true;
+        }
+        let fallback_due = self.last_scan_ms.is_some_and(|last| {
+            now_ms.saturating_sub(last) >= Self::FALLBACK_RESCAN_INTERVAL_MS
+        });
+        if !self.boot_scan_done || self.rescan_dirty || fallback_due {
+            self.boot_scan_done = true;
+            self.rescan_dirty = false;
+            self.last_scan_ms = Some(now_ms);
+            self.active_scan_until_ms = Some(now_ms.saturating_add(Self::SCAN_BURST_WINDOW_MS));
+            return true;
+        }
+        false
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn should_allow_enum_devices_at(&mut self, now_ms: u64) -> bool {
+        self.try_allow_scan_burst(now_ms)
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn should_allow_xinput_reload_at(&mut self, now_ms: u64) -> bool {
+        self.try_allow_scan_burst(now_ms)
+    }
+}
+
+static CONTROLLER_GATE: Mutex<ControllerEnumGate> = Mutex::new(ControllerEnumGate::new());
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn set_skip_gamepad_enum(skip: bool) {
+    if let Ok(mut gate) = CONTROLLER_GATE.lock() {
+        gate.set_skip_gamepad_enum(skip);
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn notify_device_change() {
+    if let Ok(mut gate) = CONTROLLER_GATE.lock() {
+        gate.notify_device_change();
+    }
+}
+
+pub fn request_controller_reconnect() {
+    if let Ok(mut gate) = CONTROLLER_GATE.lock() {
+        gate.request_reconnect();
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn should_allow_xinput_reload() -> bool {
+    CONTROLLER_GATE
+        .lock()
+        .map_or(true, |mut gate| gate.should_allow_xinput_reload_at(monotonic_now_ms()))
+}
+
+#[cfg(all(windows, target_arch = "x86"))]
+pub fn should_allow_gamepad_enum() -> bool {
+    CONTROLLER_GATE
+        .lock()
+        .map_or(true, |mut gate| gate.should_allow_enum_devices_at(monotonic_now_ms()))
+}
+
 /// True when Auto-Login disarmed due to a lobby stall/timeout without yet entering Vana'diel,
-/// suppressing `main.rs`'s fallback `frame_count > 0 -> RuntimeStage::InGame` synthesis.
+/// suppressing `ipc_loop`'s fallback `frame_count > 0 -> RuntimeStage::InGame` synthesis.
 pub fn is_auto_login_stalled() -> bool {
     #[cfg(all(windows, target_arch = "x86"))]
     {
@@ -215,540 +429,57 @@ pub fn is_auto_login_stalled() -> bool {
     }
 }
 
-#[cfg(all(windows, target_arch = "x86"))]
-pub mod win32_input {
-    use super::*;
-    use crate::com::ComGuid;
-    use crate::d3d8::GfxRuntimeState;
-    use crate::iat::{is_readable_range, patch_iat_in_module};
-    use crate::layout::MenuPointers;
-    use std::ffi::c_void;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock};
-    use windows_sys::Win32::System::Memory::{
-        VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
-        PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_READWRITE,
-    };
-
-    #[repr(C)]
-    struct RawSystemInfo {
-        oem_id: u32,
-        page_size: u32,
-        min_app_addr: *mut c_void,
-        max_app_addr: *mut c_void,
-        active_proc_mask: usize,
-        num_procs: u32,
-        proc_type: u32,
-        alloc_granularity: u32,
-        proc_level: u16,
-        proc_revision: u16,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemInfo(lp_system_info: *mut RawSystemInfo);
-    }
-
-    /// `{6F1D2B61-D5A0-11CF-BFC7-444553540000}` — DirectInput `GUID_SysKeyboard`.
-    const GUID_SYS_KEYBOARD: ComGuid =
-        ComGuid::new(0x6F1D_2B61, 0xD5A0, 0x11CF, [0xBF, 0xC7, 0x44, 0x45, 0x53, 0x54, 0x00, 0x00]);
-
-    const DI8_SLOT_CREATE_DEVICE: usize = 3; // +0x0C
-    const DI8_SLOT_ENUM_DEVICES: usize = 4; // +0x10
-    const DIDEV8_SLOT_GET_DEVICE_STATE: usize = 9; // +0x24
-    const DIDEV8_SLOT_GET_DEVICE_DATA: usize = 10; // +0x28
-    const DI8DEVCLASS_GAMECTRL: u32 = 4;
-
-    type FnDirectInput8Create = unsafe extern "system" fn(
-        *mut c_void,
-        u32,
-        *const ComGuid,
-        *mut *mut c_void,
-        *mut c_void,
-    ) -> i32;
-    type FnCreateDevice = unsafe extern "system" fn(
-        *mut c_void,
-        *const ComGuid,
-        *mut *mut c_void,
-        *mut c_void,
-    ) -> i32;
-    type FnEnumDevices =
-        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut c_void, u32) -> i32;
-    type FnGetDeviceState = unsafe extern "system" fn(*mut c_void, u32, *mut c_void) -> i32;
-    type FnGetDeviceData =
-        unsafe extern "system" fn(*mut c_void, u32, *mut c_void, *mut u32, u32) -> i32;
-
-    static ORIG_DINPUT8_CREATE: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_CREATE_DEVICE: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_ENUM_DEVICES: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_GET_DEVICE_STATE: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_GET_DEVICE_DATA: AtomicUsize = AtomicUsize::new(0);
-    static AUTO_LOGIN_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static AUTO_LOGIN_STALLED: AtomicBool = AtomicBool::new(false);
-    static LOGWINDO_PTR_VA: AtomicUsize = AtomicUsize::new(0);
-    static SKIP_GAMECTRL_ENUM: AtomicBool = AtomicBool::new(false);
-    static MAX_USER_VA: OnceLock<usize> = OnceLock::new();
-
-    fn max_user_address() -> usize {
-        *MAX_USER_VA.get_or_init(|| unsafe {
-            let mut info: RawSystemInfo = std::mem::zeroed();
-            GetSystemInfo(&mut info);
-            let max = info.max_app_addr as usize;
-            if max > 0x0001_0000 {
-                max
-            } else {
-                0xFFFE_FFFF
-            }
-        })
-    }
-
-    /// True while Auto-Login timed out on a lobby screen and `logwindo` (in-game chat window)
-    /// has not yet opened manually.
-    pub fn is_stalled_outside_game() -> bool {
-        if !AUTO_LOGIN_STALLED.load(Ordering::Acquire) {
-            return false;
-        }
-        let log_va = LOGWINDO_PTR_VA.load(Ordering::Acquire);
-        if log_va != 0 && unsafe { open_menu(log_va).is_some() } {
-            // Player manually passed the modal and entered Vana'diel — clear the stall latch!
-            AUTO_LOGIN_STALLED.store(false, Ordering::Release);
-            return false;
-        }
-        true
-    }
-
-    pub fn set_skip_gamepad_enum(skip: bool) {
-        SKIP_GAMECTRL_ENUM.store(skip, Ordering::Release);
-    }
-
-    struct ActiveDriver {
-        machine: AutoLoginMachine,
-        menus: MenuPointers,
-        gfx: Arc<GfxRuntimeState>,
-        emit_stage: Arc<dyn Fn(RuntimeStage) + Send + Sync>,
-    }
-
-    static DRIVER: Mutex<Option<ActiveDriver>> = Mutex::new(None);
-
-    /// RAII guard that disarms Auto-Login and unlocks Eco/0-GPU/Ghost if `GameStart` exits early.
-    pub struct AutoLoginGuard {
-        gfx: Arc<GfxRuntimeState>,
-    }
-
-    impl Drop for AutoLoginGuard {
-        fn drop(&mut self) {
-            AUTO_LOGIN_ACTIVE.store(false, Ordering::Release);
-            AUTO_LOGIN_STALLED.store(false, Ordering::Release);
-            LOGWINDO_PTR_VA.store(0, Ordering::Release);
-            self.gfx.eco.set_auto_login_active(false);
-            if let Ok(mut guard) = DRIVER.lock() {
-                *guard = None;
-            }
-        }
-    }
-
-    /// Arm hands-free Auto-Login for 1-based `target_slot` using resolved `FFXiMain` menu pointers.
-    pub fn arm(
-        target_slot_1_based: u8,
-        menus: MenuPointers,
-        gfx: Arc<GfxRuntimeState>,
-        emit_stage: Arc<dyn Fn(RuntimeStage) + Send + Sync>,
-    ) -> AutoLoginGuard {
-        LOGWINDO_PTR_VA.store(menus.logwindo, Ordering::Release);
-        AUTO_LOGIN_STALLED.store(false, Ordering::Release);
-        if let Ok(mut guard) = DRIVER.lock() {
-            *guard = Some(ActiveDriver {
-                machine: AutoLoginMachine::new(target_slot_1_based),
-                menus,
-                gfx: gfx.clone(),
-                emit_stage,
-            });
-        }
-        gfx.eco.set_auto_login_active(true);
-        AUTO_LOGIN_ACTIVE.store(true, Ordering::Release);
-        AutoLoginGuard { gfx }
-    }
-
-    /// Hook `DINPUT8.dll!DirectInput8Create` in `FFXiMain.dll`'s IAT.
-    pub unsafe fn install_in_module(module: *mut c_void) {
-        unsafe {
-            let replacement = hook_directinput8_create as *const c_void;
-            if let Some(orig) =
-                patch_iat_in_module(module, "DINPUT8.dll", "DirectInput8Create", replacement)
-                && orig != replacement
-            {
-                ORIG_DINPUT8_CREATE.store(orig as usize, Ordering::SeqCst);
-            }
-        }
-    }
-
-    unsafe fn patch_vtable_slot(
-        com_obj: *mut c_void,
-        slot_idx: usize,
-        replacement: *const c_void,
-        orig_store: &AtomicUsize,
-    ) {
-        if com_obj.is_null() {
-            return;
-        }
-        unsafe {
-            if !is_readable_range(com_obj as *const u8, std::mem::size_of::<usize>()) {
-                return;
-            }
-            let vtable = (com_obj as *const *mut usize).read_unaligned();
-            if vtable.is_null() {
-                return;
-            }
-            let slot = vtable.add(slot_idx);
-            if !is_readable_range(slot as *const u8, std::mem::size_of::<usize>()) {
-                return;
-            }
-            let current = slot.read_unaligned();
-            if current == replacement as usize {
-                return;
-            }
-            let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-            let temp_prot = if VirtualQuery(
-                slot as *const c_void,
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            ) != 0
-                && (mbi.Protect
-                    & (PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))
-                    != 0
-            {
-                PAGE_EXECUTE_READWRITE
-            } else {
-                PAGE_READWRITE
-            };
-
-            let mut old_prot = 0u32;
-            if VirtualProtect(
-                slot as *const c_void,
-                std::mem::size_of::<usize>(),
-                temp_prot,
-                &mut old_prot,
-            ) != 0
-            {
-                orig_store.store(current, Ordering::SeqCst);
-                slot.write_unaligned(replacement as usize);
-                let _ = VirtualProtect(
-                    slot as *const c_void,
-                    std::mem::size_of::<usize>(),
-                    old_prot,
-                    &mut old_prot,
-                );
-            }
-        }
-    }
-
-    unsafe extern "system" fn hook_directinput8_create(
-        hinst: *mut c_void,
-        dw_version: u32,
-        riidltf: *const ComGuid,
-        ppv_out: *mut *mut c_void,
-        punk_outer: *mut c_void,
-    ) -> i32 {
-        let orig = ORIG_DINPUT8_CREATE.load(Ordering::Relaxed);
-        if orig == 0 {
-            return -2147467259; // E_FAIL
-        }
-        unsafe {
-            let f: FnDirectInput8Create = std::mem::transmute(orig);
-            let hr = f(hinst, dw_version, riidltf, ppv_out, punk_outer);
-            if hr >= 0 && !ppv_out.is_null() && !(*ppv_out).is_null() {
-                patch_vtable_slot(
-                    *ppv_out,
-                    DI8_SLOT_CREATE_DEVICE,
-                    hook_create_device as *const c_void,
-                    &ORIG_CREATE_DEVICE,
-                );
-                patch_vtable_slot(
-                    *ppv_out,
-                    DI8_SLOT_ENUM_DEVICES,
-                    hook_enum_devices as *const c_void,
-                    &ORIG_ENUM_DEVICES,
-                );
-            }
-            hr
-        }
-    }
-
-    unsafe extern "system" fn hook_enum_devices(
-        this: *mut c_void,
-        dw_dev_type: u32,
-        lp_callback: *mut c_void,
-        pv_ref: *mut c_void,
-        dw_flags: u32,
-    ) -> i32 {
-        if SKIP_GAMECTRL_ENUM.load(Ordering::Acquire)
-            && dw_dev_type == DI8DEVCLASS_GAMECTRL
-            && matches!(dw_flags, 0 | 1)
-            && !lp_callback.is_null()
-        {
-            return 0; // DI_OK (0 controllers found)
-        }
-        let orig = ORIG_ENUM_DEVICES.load(Ordering::Relaxed);
-        if orig == 0 {
-            return -2147467259; // E_FAIL
-        }
-        unsafe {
-            let f: FnEnumDevices = std::mem::transmute(orig);
-            f(this, dw_dev_type, lp_callback, pv_ref, dw_flags)
-        }
-    }
-
-    unsafe extern "system" fn hook_create_device(
-        this: *mut c_void,
-        rguid: *const ComGuid,
-        lplp_dev: *mut *mut c_void,
-        punk_outer: *mut c_void,
-    ) -> i32 {
-        let orig = ORIG_CREATE_DEVICE.load(Ordering::Relaxed);
-        if orig == 0 {
-            return -2147467259;
-        }
-        unsafe {
-            let f: FnCreateDevice = std::mem::transmute(orig);
-            let hr = f(this, rguid, lplp_dev, punk_outer);
-            if hr >= 0
-                && !rguid.is_null()
-                && !lplp_dev.is_null()
-                && !(*lplp_dev).is_null()
-                && *rguid == GUID_SYS_KEYBOARD
-            {
-                let dev = *lplp_dev;
-                patch_vtable_slot(
-                    dev,
-                    DIDEV8_SLOT_GET_DEVICE_STATE,
-                    hook_get_device_state as *const c_void,
-                    &ORIG_GET_DEVICE_STATE,
-                );
-                patch_vtable_slot(
-                    dev,
-                    DIDEV8_SLOT_GET_DEVICE_DATA,
-                    hook_get_device_data as *const c_void,
-                    &ORIG_GET_DEVICE_DATA,
-                );
-            }
-            hr
-        }
-    }
-
-    /// Validate a 32-bit `/LARGEADDRESSAWARE` user-mode pointer (`0x0001_0000..lpMaximumApplicationAddress`)
-    /// and verify `[addr, addr + byte_len)` is backed by committed readable pages via `VirtualQuery`.
-    #[inline]
-    unsafe fn valid_readable_ptr(addr: usize, byte_len: usize) -> bool {
-        let max_va = max_user_address();
-        (0x0001_0000..=max_va).contains(&addr)
-            && (addr & 0x1) == 0
-            && addr.checked_add(byte_len).is_some_and(|end| end <= max_va + 1)
-            && unsafe { is_readable_range(addr as *const u8, byte_len) }
-    }
-
-    /// Check if a `CTkMenuCtrl` global pointer holds a live menu (`obj != NULL && *(obj + 8) != NULL`).
-    /// Returns `(obj_addr, prim_addr)`.
-    unsafe fn open_menu(global_ptr_va: usize) -> Option<(usize, usize)> {
-        unsafe {
-            if !valid_readable_ptr(global_ptr_va, 4) {
-                return None;
-            }
-            let obj = (global_ptr_va as *const usize).read_unaligned();
-            let obj_plus_8 = obj.checked_add(8)?;
-            if !valid_readable_ptr(obj_plus_8, 4) {
-                return None;
-            }
-            let prim = (obj_plus_8 as *const usize).read_unaligned();
-            let prim_plus_76 = prim.checked_add(76)?;
-            if !valid_readable_ptr(prim_plus_76, 2) {
-                return None;
-            }
-            Some((obj, prim))
-        }
-    }
-
-    /// Read the live 0-based menu cursor from `CTkMenuPrimitive` (`*(u16*)(prim + 76) - 1`).
-    unsafe fn read_cursor(prim: usize) -> u8 {
-        unsafe {
-            let Some(cursor_addr) = prim.checked_add(76) else {
-                return 0;
-            };
-            if !valid_readable_ptr(cursor_addr, 2) {
-                return 0;
-            }
-            let raw = (cursor_addr as *const u16).read_unaligned();
-            raw.saturating_sub(1).min(31) as u8
-        }
-    }
-
-    /// Inspect `FFXiMain`'s live menu stack in strict top-most z-order priority.
-    unsafe fn read_screen(menus: &MenuPointers) -> Screen {
-        unsafe {
-            if open_menu(menus.logwindo).is_some() {
-                return Screen::InGame;
-            }
-            if open_menu(menus.ok_dialog).is_some() {
-                return Screen::StillLoggedInDialog;
-            }
-            if let Some((_, prim)) = open_menu(menus.ptc6yesn) {
-                return Screen::Confirm {
-                    cursor: read_cursor(prim),
-                };
-            }
-            if let Some((_, prim)) = open_menu(menus.ptc8lice) {
-                return Screen::Confirm {
-                    cursor: read_cursor(prim),
-                };
-            }
-            if let Some((obj, prim)) = open_menu(menus.dbnamese) {
-                let raw_total = obj
-                    .checked_add(36)
-                    .filter(|&a| valid_readable_ptr(a, 4))
-                    .map(|a| (a as *const u32).read_unaligned())
-                    .unwrap_or(1);
-                let total = raw_total.clamp(1, 16) as u8;
-                return Screen::Characters {
-                    cursor: read_cursor(prim),
-                    total,
-                };
-            }
-            if let Some((_, prim)) = open_menu(menus.loby2win) {
-                return Screen::Lobby {
-                    cursor: read_cursor(prim),
-                };
-            }
-            if let Some((_, prim)) = open_menu(menus.loby1win) {
-                return Screen::Lobby {
-                    cursor: read_cursor(prim),
-                };
-            }
-            Screen::Loading
-        }
-    }
-
-    unsafe extern "system" fn hook_get_device_state(
-        this: *mut c_void,
-        cb_data: u32,
-        lpv_data: *mut c_void,
-    ) -> i32 {
-        let orig = ORIG_GET_DEVICE_STATE.load(Ordering::Relaxed);
-        if orig == 0 {
-            return -2147467259;
-        }
-        unsafe {
-            let f: FnGetDeviceState = std::mem::transmute(orig);
-            let mut hr = f(this, cb_data, lpv_data);
-
-            if !AUTO_LOGIN_ACTIVE.load(Ordering::Acquire) || cb_data != 256 || lpv_data.is_null() {
-                return hr;
-            }
-
-            // Any non-`DI_OK` return (`DIERR_INPUTLOST`, `DIERR_NOTACQUIRED`, or `S_FALSE`) must
-            // zero the 256-byte key state table and normalize to `DI_OK` while Auto-Login drives taps.
-            if hr != 0 {
-                std::ptr::write_bytes(lpv_data as *mut u8, 0, 256);
-                hr = 0;
-            }
-
-            let mut injected_key = None;
-            let mut stage_out = None;
-            let mut stage_cb: Option<Arc<dyn Fn(RuntimeStage) + Send + Sync>> = None;
-
-            if let Ok(mut guard) = DRIVER.try_lock()
-                && let Some(drv) = guard.as_mut()
-            {
-                let screen = read_screen(&drv.menus);
-                let (key, stage) = drv.machine.on_frame(screen);
-                injected_key = key;
-                stage_out = stage;
-                if stage_out.is_some() {
-                    stage_cb = Some(drv.emit_stage.clone());
-                }
-                if !drv.machine.is_active() {
-                    if drv.machine.timed_out() {
-                        AUTO_LOGIN_STALLED.store(true, Ordering::Release);
-                    }
-                    AUTO_LOGIN_ACTIVE.store(false, Ordering::Release);
-                    drv.gfx.eco.set_auto_login_active(false);
-                }
-            }
-
-            if let (Some(cb), Some(stage)) = (stage_cb, stage_out) {
-                cb(stage);
-            }
-            if let Some(key) = injected_key {
-                let buf = std::slice::from_raw_parts_mut(lpv_data as *mut u8, 256);
-                buf[key.dik_code()] = 0x80;
-            }
-
-            hr
-        }
-    }
-
-    unsafe extern "system" fn hook_get_device_data(
-        this: *mut c_void,
-        cb_object_data: u32,
-        rgdod: *mut c_void,
-        pdw_in_out: *mut u32,
-        dw_flags: u32,
-    ) -> i32 {
-        let orig = ORIG_GET_DEVICE_DATA.load(Ordering::Relaxed);
-        if orig == 0 {
-            return -2147467259;
-        }
-        unsafe {
-            let f: FnGetDeviceData = std::mem::transmute(orig);
-            let hr = f(this, cb_object_data, rgdod, pdw_in_out, dw_flags);
-            if hr != 0 && AUTO_LOGIN_ACTIVE.load(Ordering::Acquire) {
-                if !pdw_in_out.is_null() {
-                    pdw_in_out.write_unaligned(0);
-                }
-                return 0; // Suppress unfocused device-teardown / S_FALSE overflow churn while Auto-Login drives input.
-            }
-            hr
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn navigates_accept_lobby_slot_3_and_self_heals_overshoot() {
+    fn confirm_uses_left_right_and_characters_wait_past_fade_in() {
+        assert_eq!(GameKey::Left.dik_code(), 0xCB);
+        assert_eq!(GameKey::Right.dik_code(), 0xCD);
+
         let mut m = AutoLoginMachine::new(3); // 0-based target = 2
 
+        // Horizontal confirm dialog (`ptc6yesn` / `ptc8lice`): injects Left (never Up).
         assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, None);
         assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, None);
-        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, Some(GameKey::Up));
+        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, Some(GameKey::Left));
         m.on_frame(Screen::Confirm { cursor: 0 });
         m.on_frame(Screen::Confirm { cursor: 0 });
         assert_eq!(m.on_frame(Screen::Confirm { cursor: 0 }).0, Some(GameKey::Enter));
 
+        // Lobby still uses Up/Enter.
         let (k, s) = m.on_frame(Screen::Lobby { cursor: 0 });
         assert!(k.is_none());
         assert_eq!(s, Some(RuntimeStage::Lobby));
         assert_eq!(m.on_frame(Screen::Lobby { cursor: 0 }).0, None);
         assert_eq!(m.on_frame(Screen::Lobby { cursor: 0 }).0, Some(GameKey::Enter));
 
+        // `dbnamese` waits past 8-frame fade-in (`CHAR_FADE_IN_FRAMES == 10`) before navigating.
         let (k, s) = m.on_frame(Screen::Characters { cursor: 0, total: 5 });
         assert!(k.is_none());
         assert_eq!(s, Some(RuntimeStage::Characters { slot: 1, total: 5 }));
-        assert_eq!(m.on_frame(Screen::Characters { cursor: 0, total: 5 }).0, None);
+        for _ in 1..AutoLoginMachine::CHAR_FADE_IN_FRAMES {
+            assert_eq!(m.on_frame(Screen::Characters { cursor: 0, total: 5 }).0, None);
+        }
         assert_eq!(
             m.on_frame(Screen::Characters { cursor: 0, total: 5 }).0,
             Some(GameKey::Down)
         );
 
-        m.on_frame(Screen::Characters { cursor: 3, total: 5 });
-        m.on_frame(Screen::Characters { cursor: 3, total: 5 });
+        // Overshoot self-heal: cursor 3 -> Up after settle.
+        for _ in 0..AutoLoginMachine::CHAR_FADE_IN_FRAMES {
+            assert_eq!(m.on_frame(Screen::Characters { cursor: 3, total: 5 }).0, None);
+        }
         assert_eq!(
             m.on_frame(Screen::Characters { cursor: 3, total: 5 }).0,
             Some(GameKey::Up)
         );
 
-        m.on_frame(Screen::Characters { cursor: 2, total: 5 });
-        m.on_frame(Screen::Characters { cursor: 2, total: 5 });
+        // Target slot 2 -> Enter right on frame `CHAR_FADE_IN_FRAMES`.
+        for _ in 0..AutoLoginMachine::CHAR_FADE_IN_FRAMES {
+            assert_eq!(m.on_frame(Screen::Characters { cursor: 2, total: 5 }).0, None);
+        }
         assert_eq!(
             m.on_frame(Screen::Characters { cursor: 2, total: 5 }).0,
             Some(GameKey::Enter)
@@ -758,10 +489,80 @@ mod tests {
         m.on_frame(Screen::Confirm { cursor: 0 });
         assert_eq!(m.on_frame(Screen::Confirm { cursor: 0 }).0, Some(GameKey::Enter));
 
+        let (_, stage) = m.on_frame(Screen::StillLoggedInDialog);
+        assert_eq!(stage, Some(RuntimeStage::StillLoggedInRetry { attempt: 1 }));
+        for _ in 0..149 {
+            assert_eq!(m.on_frame(Screen::StillLoggedInDialog).0, None);
+        }
+        assert_eq!(m.on_frame(Screen::StillLoggedInDialog).0, Some(GameKey::Enter));
+
         let (_, stage) = m.on_frame(Screen::InGame);
         assert_eq!(stage, Some(RuntimeStage::InGame { zone: None }));
         assert!(!m.is_active());
         assert!(!m.timed_out());
+    }
+
+    #[test]
+    fn confirm_alternates_to_right_if_stuck_on_nonzero_cursor() {
+        let mut m = AutoLoginMachine::new(1);
+        let mut saw_left = false;
+        let mut saw_right = false;
+        for _ in 0..70 {
+            match m.on_frame(Screen::Confirm { cursor: 1 }).0 {
+                Some(GameKey::Left) => saw_left = true,
+                Some(GameKey::Right) => saw_right = true,
+                Some(other) => panic!("unexpected key on Confirm: {other:?}"),
+                None => {}
+            }
+        }
+        assert!(saw_left);
+        assert!(saw_right);
+    }
+
+    #[test]
+    fn dbnamese_count_handles_deactivated_leading_slot_and_zero_active_disarms() {
+        let mut occupied = [false; 16];
+        // Slot 0 deactivated, slot 1 active -> active_count == 1, occupied == [true, true, ...]
+        occupied[0] = true;
+        occupied[1] = true;
+        assert_eq!(resolve_dbnamese_total(1, &occupied), 2);
+        // Zero active characters (even if deactivated rows exist) -> 0 (never clamp 0 -> 1!)
+        assert_eq!(resolve_dbnamese_total(0, &occupied), 0);
+        assert_eq!(resolve_dbnamese_total(0, &[false; 16]), 0);
+
+        // `AutoLoginMachine` disarms cleanly on `total == 0` after fade-in without pressing Enter.
+        let mut m = AutoLoginMachine::new(1);
+        for frame in 0..AutoLoginMachine::CHAR_FADE_IN_FRAMES {
+            let (k, st) = m.on_frame(Screen::Characters { cursor: 0, total: 0 });
+            assert_eq!(k, None, "must never press Enter on empty character list (frame {frame})");
+            assert_eq!(st, None);
+            assert!(m.is_active());
+        }
+        let (k, _) = m.on_frame(Screen::Characters { cursor: 0, total: 0 });
+        assert_eq!(k, None);
+        assert!(!m.is_active());
+        assert!(m.timed_out());
+    }
+
+    #[test]
+    fn menu_primitive_closing_filter_cursor_decode_and_dinput_pad_neutralize() {
+        assert!(is_menu_primitive_open(0, 0));
+        assert!(!is_menu_primitive_open(14, 0));
+        assert!(!is_menu_primitive_open(0, 1));
+        assert!(!is_menu_primitive_open(14, 1));
+
+        assert_eq!(decode_menu_cursor(1), 0);
+        assert_eq!(decode_menu_cursor(2), 1);
+        assert_eq!(decode_menu_cursor(0), 0);
+        assert_eq!(decode_menu_cursor(u16::MAX), 0);
+
+        for len in [DIJOYSTATE_BYTES as usize, DIJOYSTATE2_BYTES as usize] {
+            let mut buf = vec![0x55u8; len];
+            neutralize_dinput_joy_state(&mut buf);
+            assert!(buf[..32].iter().all(|&b| b == 0));
+            assert!(buf[32..48].iter().all(|&b| b == 0xFF));
+            assert!(buf[48..].iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
@@ -789,5 +590,56 @@ mod tests {
         assert!(!oscillating.is_active());
         assert!(oscillating.timed_out());
         assert_eq!(oscillating.on_frame(Screen::Lobby { cursor: 0 }), (None, None));
+    }
+
+    #[test]
+    fn controller_gate_allows_boot_burst_blocks_90_frame_polls_and_honors_hotplug_reconnect_and_30s_fallback() {
+        let mut gate = ControllerEnumGate::new();
+
+        assert!(gate.should_allow_xinput_reload_at(100));
+        assert!(gate.should_allow_xinput_reload_at(105));
+        assert!(gate.should_allow_enum_devices_at(110));
+        assert!(gate.should_allow_enum_devices_at(120));
+
+        assert!(!gate.should_allow_xinput_reload_at(1_600));
+        assert!(!gate.should_allow_enum_devices_at(1_600));
+        assert!(!gate.should_allow_enum_devices_at(15_000));
+
+        gate.notify_device_change();
+        assert!(gate.is_rescan_dirty());
+        assert!(gate.should_allow_enum_devices_at(16_000));
+        assert!(!gate.is_rescan_dirty());
+        assert!(gate.should_allow_xinput_reload_at(16_050));
+        assert!(!gate.should_allow_enum_devices_at(17_500));
+
+        gate.request_reconnect();
+        assert!(gate.is_rescan_dirty());
+        assert!(gate.should_allow_xinput_reload_at(18_000));
+        assert!(gate.should_allow_enum_devices_at(18_020));
+        assert!(!gate.should_allow_xinput_reload_at(20_000));
+
+        assert!(!gate.should_allow_enum_devices_at(47_999));
+        assert!(gate.should_allow_enum_devices_at(48_000));
+        assert!(gate.should_allow_xinput_reload_at(48_050));
+        assert!(!gate.should_allow_enum_devices_at(50_000));
+    }
+
+    #[test]
+    fn controller_gate_blocks_all_scans_when_pad_disabled_and_resets_cleanly_for_next_session() {
+        let mut gate = ControllerEnumGate::new();
+        gate.set_skip_gamepad_enum(true);
+        gate.notify_device_change();
+        gate.request_reconnect();
+        assert!(!gate.should_allow_enum_devices_at(0));
+        assert!(!gate.should_allow_xinput_reload_at(60_000));
+
+        gate.set_skip_gamepad_enum(false);
+        assert!(gate.should_allow_enum_devices_at(65_000));
+        assert!(!gate.should_allow_enum_devices_at(66_500));
+
+        set_skip_gamepad_enum(false);
+        assert!(should_allow_xinput_reload());
+        notify_device_change();
+        request_controller_reconnect();
     }
 }

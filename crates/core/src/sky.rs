@@ -148,7 +148,10 @@ impl VanaClock {
 
 /// Skyline greeting shown over Vana'diel's sky on Home.
 pub fn local_greeting() -> &'static str {
-    "Welcome back to Vana'diel."
+    crate::locale::phrase(
+        "Welcome back to Vana'diel.",
+        "お帰りなさい、ヴァナ・ディールへ。",
+    )
 }
 
 #[cfg(test)]

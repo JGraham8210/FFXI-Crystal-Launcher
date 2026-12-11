@@ -57,10 +57,9 @@ pub fn single_instance_mutex_name(data_dir: &Path) -> String {
 mod win32 {
     use super::TrayCommand;
     use std::cell::Cell;
-    use std::ffi::{c_void, OsStr};
+    use std::ffi::c_void;
     use std::io;
     use std::mem::size_of;
-    use std::os::windows::ffi::OsStrExt;
     use std::ptr;
     use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
     use std::sync::OnceLock;
@@ -166,9 +165,7 @@ mod win32 {
         static QUITTING: Cell<bool> = const { Cell::new(false) };
     }
 
-    fn wide_nul(s: impl AsRef<OsStr>) -> Vec<u16> {
-        s.as_ref().encode_wide().chain(Some(0)).collect()
-    }
+    use crate::util::wide_nul;
 
     fn fill_tip(text: &str) -> [u16; 128] {
         let mut out = [0u16; 128];
@@ -361,23 +358,33 @@ mod win32 {
                                 menu,
                                 MF_STRING,
                                 MENU_SHOW,
-                                wide_nul("Open Crystal Launcher").as_ptr(),
+                                wide_nul(crate::locale::phrase(
+                                    "Open Crystal Launcher",
+                                    "Crystal Launcher を開く",
+                                ))
+                                .as_ptr(),
                             );
                             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                             AppendMenuW(
                                 menu,
                                 MF_STRING,
                                 MENU_PLAY_ALL,
-                                wide_nul("Play all").as_ptr(),
+                                wide_nul(crate::locale::phrase("Play all", "すべてプレイ")).as_ptr(),
                             );
                             AppendMenuW(
                                 menu,
                                 MF_STRING,
                                 MENU_SHUTDOWN_ALL,
-                                wide_nul("Shut down all").as_ptr(),
+                                wide_nul(crate::locale::phrase("Shut down all", "すべて終了"))
+                                    .as_ptr(),
                             );
                             AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
-                            AppendMenuW(menu, MF_STRING, MENU_EXIT, wide_nul("Quit").as_ptr());
+                            AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                MENU_EXIT,
+                                wide_nul(crate::locale::phrase("Quit", "終了")).as_ptr(),
+                            );
                             let mut pt = POINT { x: 0, y: 0 };
                             GetCursorPos(&mut pt);
                             SetForegroundWindow(hwnd);
@@ -403,7 +410,7 @@ mod win32 {
                                 }
                                 MENU_EXIT => {
                                     QUITTING.set(true);
-                                    clear_tray();
+                                    restore_and_focus(hwnd);
                                     PostMessageW(hwnd, WM_CLOSE, 0, 0);
                                 }
                                 _ => {}
@@ -488,7 +495,7 @@ mod win32 {
     }
 
     pub(super) fn close_to_tray() -> bool {
-        if QUITTING.get() {
+        if QUITTING.replace(false) {
             return false;
         }
         let Some(hwnd) = ensure_tray() else {
@@ -539,6 +546,12 @@ mod win32 {
     }
 
     pub(super) fn activate_existing_instance() {
+        let local = find_launcher_hwnd();
+        if !local.is_null() {
+            QUITTING.set(false);
+            restore_and_focus(local);
+            return;
+        }
         let msg = msg_activate();
         if msg == 0 {
             return;

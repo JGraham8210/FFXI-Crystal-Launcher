@@ -1,0 +1,341 @@
+use super::xiris::*;
+use super::xiris_install::*;
+use super::*;
+
+    
+    use crate::util::TestDir;
+
+    fn fake_pe_bytes() -> Vec<u8> {
+        fake_pe_bytes_tagged(b"")
+    }
+
+    fn fake_pe_bytes_tagged(tag: &[u8]) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x90];
+        buf[0] = b'M';
+        buf[1] = b'Z';
+        let copy_len = tag.len().min(0x38);
+        buf[2..2 + copy_len].copy_from_slice(&tag[..copy_len]);
+        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf
+    }
+
+    #[test]
+    fn parses_xiris_github_release_json_and_compares_versions() {
+        let sample = r#"{
+            "tag_name": "v1.0.4",
+            "html_url": "https://github.com/KraturLabs/XIris/releases/tag/v1.0.4",
+            "assets": [
+                {
+                    "name": "XIris-VR-1.0.4.zip",
+                    "size": 9999,
+                    "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "browser_download_url": "https://github.com/KraturLabs/XIris/releases/download/v1.0.4/XIris-VR-1.0.4.zip"
+                },
+                {
+                    "name": "XIris-1.0.4.zip",
+                    "size": 114000000,
+                    "digest": "sha256:8604b69dc18c6d80f06a4ce7744954b211b9a3f709d7ca07278d9cd491798fc9",
+                    "browser_download_url": "https://github.com/KraturLabs/XIris/releases/download/v1.0.4/XIris-1.0.4.zip"
+                }
+            ]
+        }"#;
+        let info = parse_xiris_release_json(sample).unwrap();
+        assert_eq!(info.tag, "v1.0.4");
+        assert_eq!(info.asset_name, "XIris-1.0.4.zip");
+        assert_eq!(info.size, 114_000_000);
+        assert_eq!(
+            info.sha256.as_deref(),
+            Some("8604b69dc18c6d80f06a4ce7744954b211b9a3f709d7ca07278d9cd491798fc9")
+        );
+
+        let evil = sample.replace(
+            "https://github.com/KraturLabs/XIris/",
+            "https://evil.example/XIris/",
+        );
+        assert!(parse_xiris_release_json(&evil).is_err());
+
+        let mut dotdot = info.clone();
+        dotdot.download_url =
+            "https://github.com/KraturLabs/XIris/releases/download/../../Attacker/Repo/XIris-1.0.4.zip"
+                .into();
+        assert!(validate_xiris_release(&dotdot).is_err());
+
+        let mut bad_asset = info.clone();
+        bad_asset.asset_name = "../XIris-1.0.4.zip".into();
+        assert!(validate_xiris_release(&bad_asset).is_err());
+
+        let mut missing_sha = info;
+        missing_sha.sha256 = None;
+        assert!(validate_xiris_release(&missing_sha).is_err());
+
+        assert!(is_xiris_release_newer("v1.0.3", "v1.0.4"));
+        assert!(is_xiris_release_newer("v1.0.9", "v1.0.10"));
+        assert!(is_xiris_release_newer("v1.0.4-rc1", "v1.0.4"));
+        assert!(!is_xiris_release_newer("v1.0.3", "v1.0.3"));
+        assert!(!is_xiris_release_newer("v1.0.4", "v1.0.3"));
+    }
+
+    #[test]
+    fn xiris_staging_updates_prunes_stale_dlls_blocks_sidecars_refreshes_addons_and_preserves_logs() {
+        let root = TestDir::new("xiris");
+        let data_dir = root.join("data");
+        let host_v1 = root.join("pol_v1.exe");
+        let host_v2 = root.join("pol_v2.exe");
+        fs::write(&host_v1, b"host-v1").unwrap();
+        fs::write(&host_v2, b"host-v2").unwrap();
+
+        let unpacked_v1 = root.join("unpacked_v1");
+        fs::create_dir_all(unpacked_v1.join("addons/xiris")).unwrap();
+        fs::create_dir_all(unpacked_v1.join("windower/xiris")).unwrap();
+        fs::create_dir_all(unpacked_v1.join("licenses")).unwrap();
+        let fsr_v1 = fake_pe_bytes_tagged(b"fsr-v1");
+        let fsr_v2 = fake_pe_bytes_tagged(b"fsr-v2");
+        let dlssg_v1 = fake_pe_bytes_tagged(b"dlssg-v1");
+        fs::write(unpacked_v1.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v1.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v1.join("amd_fidelityfx_loader_dx12.dll"), &fsr_v1).unwrap();
+        fs::write(unpacked_v1.join("nvngx_dlssg.dll"), &dlssg_v1).unwrap();
+        fs::write(unpacked_v1.join("version.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v1.join("evil.bat"), b"@echo pwn").unwrap();
+        fs::write(unpacked_v1.join("addons/xiris/xiris.lua"), b"-- ashita v1").unwrap();
+        fs::write(unpacked_v1.join("windower/xiris/xiris.lua"), b"-- windower v1").unwrap();
+        fs::write(unpacked_v1.join("licenses/LICENSING.md"), b"GPL-3.0").unwrap();
+
+        let dir = xiris_dir(&data_dir);
+        let mut rel_v1 = xiris_fallback_release();
+        rel_v1.tag = "v1.0.3".into();
+        rel_v1.asset_name = "XIris-1.0.3.zip".into();
+        stage_xiris_files(&dir, &host_v1, &unpacked_v1, &rel_v1).unwrap();
+        assert!(xiris_installed(&dir));
+        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.3"));
+        assert!(dir.join("nvngx_dlssg.dll").is_file());
+        assert!(
+            !dir.join("version.dll").exists(),
+            "unallowlisted sidecar DLL must be blocked"
+        );
+        assert!(
+            !dir.join("evil.bat").exists(),
+            "unallowlisted script must be blocked"
+        );
+        #[cfg(not(target_os = "windows"))]
+        if !XIRIS_LINUX_D3D12_SHIM32.is_empty() && !XIRIS_LINUX_D3D12_SHIM64.is_empty() {
+            assert!(dir.join("d3d12.dll").is_file());
+            assert!(dir.join("linux-helper/d3d12.dll").is_file());
+            assert!(dir.join("linux-helper/xiris-helper.exe").is_file());
+            assert!(dir.join("linux-helper/amd_fidelityfx_loader_dx12.dll").is_file());
+            assert!(dir.join("linux-helper/nvngx_dlssg.dll").is_file());
+            assert!(!dir.join("linux-helper/version.dll").exists());
+        }
+
+        let windower_dir = root.join("Windower4");
+        let ashita_dir = root.join("Ashita4");
+        fs::create_dir_all(windower_dir.join("addons/xiris/data")).unwrap();
+        fs::write(windower_dir.join("addons/xiris/data/settings.txt"), b"preset=2\n").unwrap();
+        fs::create_dir_all(ashita_dir.join("config/addons/xiris")).unwrap();
+        fs::write(ashita_dir.join("config/addons/xiris/settings.txt"), b"preset=3\n").unwrap();
+
+        let installed =
+            install_xiris_addons(&data_dir, Some(&windower_dir), Some(&ashita_dir)).unwrap();
+        assert_eq!(installed.len(), 2);
+        let status = xiris_addon_status(Some(&windower_dir), Some(&ashita_dir));
+        assert!(status.windower_installed && status.ashita_installed);
+
+        fs::write(dir.join("xiris.log"), b"runtime log").unwrap();
+        fs::write(dir.join("shader-cache.bin"), b"cached shaders").unwrap();
+        fs::create_dir_all(dir.join("linux-helper")).unwrap();
+        fs::write(dir.join("linux-helper/xiris-helper.log"), b"helper dxr log").unwrap();
+
+        let unpacked_v2 = root.join("unpacked_v2/XIris-1.0.4");
+        fs::create_dir_all(unpacked_v2.join("addons/xiris")).unwrap();
+        fs::create_dir_all(unpacked_v2.join("windower/xiris")).unwrap();
+        fs::write(unpacked_v2.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v2.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v2.join("amd_fidelityfx_loader_dx12.dll"), &fsr_v2).unwrap();
+        fs::write(unpacked_v2.join("addons/xiris/xiris.lua"), b"-- ashita v2").unwrap();
+        fs::write(unpacked_v2.join("windower/xiris/xiris.lua"), b"-- windower v2").unwrap();
+
+        let mut rel_v2 = rel_v1;
+        rel_v2.tag = "v1.0.4".into();
+        rel_v2.asset_name = "XIris-1.0.4.zip".into();
+        stage_xiris_files(&dir, &host_v2, &root.join("unpacked_v2"), &rel_v2).unwrap();
+        let refreshed = refresh_existing_xiris_addons(&dir, Some(&windower_dir), Some(&ashita_dir));
+        assert_eq!(refreshed, vec!["Windower 4", "Ashita v4"]);
+
+        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.4"));
+        assert!(
+            !dir.join("nvngx_dlssg.dll").exists(),
+            "obsolete release DLL must be pruned"
+        );
+        #[cfg(not(target_os = "windows"))]
+        if !XIRIS_LINUX_D3D12_SHIM32.is_empty() && !XIRIS_LINUX_D3D12_SHIM64.is_empty() {
+            assert!(
+                !dir.join("linux-helper/nvngx_dlssg.dll").exists(),
+                "obsolete companion DLL must be pruned from linux-helper"
+            );
+            assert_eq!(
+                fs::read(dir.join("linux-helper/amd_fidelityfx_loader_dx12.dll")).unwrap(),
+                fsr_v2
+            );
+        }
+        assert!(dir.join("xiris.log").is_file(), "runtime logs must survive update");
+        assert!(
+            dir.join("shader-cache.bin").is_file(),
+            "shader cache must survive update"
+        );
+        assert_eq!(
+            fs::read_to_string(windower_dir.join("addons/xiris/xiris.lua")).unwrap(),
+            "-- windower v2"
+        );
+        assert_eq!(
+            fs::read_to_string(windower_dir.join("addons/xiris/data/settings.txt")).unwrap(),
+            "preset=2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ashita_dir.join("addons/xiris/xiris.lua")).unwrap(),
+            "-- ashita v2"
+        );
+        assert_eq!(
+            fs::read_to_string(ashita_dir.join("config/addons/xiris/settings.txt")).unwrap(),
+            "preset=3\n"
+        );
+
+        fs::write(dir.join("pol.exe.old-deadbeef"), b"retired").unwrap();
+        let synced = sync_xiris_host(&dir, &host_v1).unwrap();
+        assert_eq!(fs::read(synced).unwrap(), b"host-v1");
+        assert!(!dir.join("pol.exe.old-deadbeef").exists());
+
+        let unpacked_v13 = root.join("unpacked_v13");
+        fs::create_dir_all(unpacked_v13.join("xiris/lang")).unwrap();
+        fs::create_dir_all(unpacked_v13.join("addons/xiris")).unwrap();
+        fs::create_dir_all(unpacked_v13.join("windower/xiris")).unwrap();
+        fs::write(unpacked_v13.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v13.join("material-labels.bin"), b"mat-base").unwrap();
+        fs::write(unpacked_v13.join("material-labels-NextHD.bin"), b"mat-nexthd").unwrap();
+        fs::write(unpacked_v13.join("shader-cache.bin"), b"precompiled-v13").unwrap();
+        fs::write(unpacked_v13.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v13.join("xiris/amd_fidelityfx_denoiser_dx12.dll"), &fsr_v2).unwrap();
+        fs::write(unpacked_v13.join("xiris/nvngx_dlss.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v13.join("xiris/lang/ja.txt"), b"ja-strings").unwrap();
+        fs::write(unpacked_v13.join("xiris/version.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v13.join("xiris/d3d12.dll"), fake_pe_bytes()).unwrap();
+        fs::write(unpacked_v13.join("addons/xiris/xiris.lua"), b"-- ashita v13").unwrap();
+        fs::write(unpacked_v13.join("windower/xiris/xiris.lua"), b"-- windower v13").unwrap();
+
+        let rel_v13 = xiris_fallback_release();
+        stage_xiris_files(&dir, &host_v2, &unpacked_v13, &rel_v13).unwrap();
+        assert!(xiris_installed(&dir));
+        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.13"));
+        assert!(dir.join("xiris/xiris-helper.exe").is_file());
+        assert!(dir.join("xiris/amd_fidelityfx_denoiser_dx12.dll").is_file());
+        assert!(dir.join("xiris/nvngx_dlss.dll").is_file());
+        assert!(dir.join("xiris/lang/ja.txt").is_file());
+        assert!(dir.join("material-labels.bin").is_file());
+        assert!(dir.join("material-labels-NextHD.bin").is_file());
+        assert!(
+            !dir.join("xiris-helper.exe").exists(),
+            "legacy flat helper must be pruned on v1.0.13 upgrade"
+        );
+        assert!(
+            !dir.join("xiris/version.dll").exists(),
+            "unallowlisted DLL inside xiris/ must be blocked"
+        );
+        #[cfg(not(target_os = "windows"))]
+        if !XIRIS_LINUX_D3D12_SHIM32.is_empty() && !XIRIS_LINUX_D3D12_SHIM64.is_empty() {
+            assert!(dir.join("d3d12.dll").is_file());
+            assert_eq!(
+                fs::read(dir.join("xiris/d3d12.dll")).unwrap(),
+                XIRIS_LINUX_D3D12_SHIM64
+            );
+            assert!(
+                !dir.join("linux-helper").exists(),
+                "legacy linux-helper dir must be cleaned up on v1.0.9+ layout"
+            );
+            assert_eq!(
+                fs::read(dir.join("xiris-helper.log")).unwrap(),
+                b"helper dxr log",
+                "linux-helper logs must be rescued into xiris dir on layout migration"
+            );
+        }
+
+        fs::write(dir.join("xiris/xiris-helper-2.log"), b"nested helper log").unwrap();
+        remove_xiris(&data_dir).unwrap();
+        assert!(!xiris_installed(&dir));
+        assert!(!dir.join("d3d8.dll").exists());
+        assert!(!dir.join("d3d12.dll").exists());
+        assert!(!dir.join("xiris-helper.exe").exists());
+        assert!(!dir.join("xiris").exists());
+        assert!(!dir.join("linux-helper").exists());
+        assert!(!dir.join("material-labels.bin").exists());
+        assert!(!dir.join("pol.exe").exists());
+        assert!(dir.join("xiris.log").is_file());
+        assert_eq!(
+            fs::read(dir.join("xiris-helper-2.log")).unwrap(),
+            b"nested helper log"
+        );
+        assert!(dir.join("shader-cache.bin").is_file());
+    }
+
+    #[test]
+    fn remove_xiris_preserves_user_settings_and_stage_validates_all_pe_before_overwriting() {
+        let root = TestDir::new("xiris-settings-and-pe");
+        let data_dir = root.join("data");
+        let host_exe = root.join("pol.exe");
+        fs::write(&host_exe, b"host-bin").unwrap();
+
+        let unpacked_good = root.join("unpacked_good");
+        fs::create_dir_all(unpacked_good.join("xiris/lang")).unwrap();
+        let good_d3d8 = fake_pe_bytes_tagged(b"good-d3d8");
+        fs::write(unpacked_good.join("d3d8.dll"), &good_d3d8).unwrap();
+        fs::write(unpacked_good.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(
+            unpacked_good.join("xiris/amd_fidelityfx_denoiser_dx12.dll"),
+            fake_pe_bytes(),
+        )
+        .unwrap();
+        fs::write(unpacked_good.join("xiris/lang/en.txt"), b"en").unwrap();
+
+        let dir = xiris_dir(&data_dir);
+        let rel = xiris_fallback_release();
+        stage_xiris_files(&dir, &host_exe, &unpacked_good, &rel).unwrap();
+
+        // Attempt an update where a later DLL has a corrupt PE header — live `d3d8.dll` must remain untouched.
+        let unpacked_bad = root.join("unpacked_bad");
+        fs::create_dir_all(unpacked_bad.join("xiris")).unwrap();
+        fs::write(
+            unpacked_bad.join("d3d8.dll"),
+            fake_pe_bytes_tagged(b"new-d3d8-should-not-write"),
+        )
+        .unwrap();
+        fs::write(unpacked_bad.join("xiris/xiris-helper.exe"), fake_pe_bytes()).unwrap();
+        fs::write(
+            unpacked_bad.join("xiris/amd_fidelityfx_denoiser_dx12.dll"),
+            b"not-a-valid-pe",
+        )
+        .unwrap();
+        assert!(stage_xiris_files(&dir, &host_exe, &unpacked_bad, &rel).is_err());
+        assert_eq!(
+            fs::read(dir.join("d3d8.dll")).unwrap(),
+            good_d3d8,
+            "failed PE validation on later DLL must not partially overwrite live d3d8.dll"
+        );
+
+        // User per-character settings inside `xiris/settings/` must survive `remove_xiris`.
+        fs::create_dir_all(dir.join("xiris/settings")).unwrap();
+        fs::write(dir.join("xiris/settings/global.ini"), b"[RT]\nEnabled=1\n").unwrap();
+        fs::write(dir.join("xiris/settings/Hero.ini"), b"[ToneMap]\nExposure=1.2\n").unwrap();
+
+        remove_xiris(&data_dir).unwrap();
+        assert!(!xiris_installed(&dir));
+        assert!(!dir.join("d3d8.dll").exists());
+        assert!(!dir.join("xiris/xiris-helper.exe").exists());
+        assert!(!dir.join("xiris/lang").exists(), "empty managed subdir should be pruned");
+        assert_eq!(
+            fs::read(dir.join("xiris/settings/global.ini")).unwrap(),
+            b"[RT]\nEnabled=1\n"
+        );
+        assert_eq!(
+            fs::read(dir.join("xiris/settings/Hero.ini")).unwrap(),
+            b"[ToneMap]\nExposure=1.2\n"
+        );
+    }

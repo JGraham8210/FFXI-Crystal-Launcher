@@ -182,10 +182,7 @@ impl CrystalAssets {
             return build_icon_svg(name).map(String::into_bytes);
         }
         if let Some(rest) = path.strip_prefix("ui/") {
-            if let Some(png) = build_ui_png(rest) {
-                return Some(png);
-            }
-            return build_ui_svg(rest).map(String::into_bytes);
+            return build_ui_png(rest);
         }
         if let Some(rest) = path.strip_prefix("crystal-cell/") {
             return self.slice_crystal_cell(rest);
@@ -233,78 +230,34 @@ impl CrystalAssets {
         }
     }
 
-    /// Applies Crystal's RGB tint + optional left-edge fade mask to alpha-mask PNGs.
+    /// Applies Crystal's RGB tint + left/bottom dissolve fade mask to the Chronicle crowd silhouette.
     fn tint_sky_mask(&self, key: &str) -> Option<Vec<u8>> {
         let parts: Vec<&str> = key.split('/').collect();
         let [phase, kind] = parts.as_slice() else {
             return None;
         };
-
-        if (*phase == "chronicle-dark" || *phase == "chronicle-light") && *kind == "crowd" {
-            let mut img = self.load_rgba("sky/crowd-1290.png")?;
-            let (w, h) = img.dimensions();
-            let wf = w.max(1) as f32;
-            let hf = h.max(1) as f32;
-            let tint: [u8; 3] = if *phase == "chronicle-light" {
-                [0x24, 0x1F, 0x1A]
-            } else {
-                [0xE4, 0xE0, 0xD8]
-            };
-            for (x, y, px) in img.enumerate_pixels_mut() {
-                px[0] = tint[0];
-                px[1] = tint[1];
-                px[2] = tint[2];
-                // Horizontal fade over left 22% and bottom dissolve.
-                let fx = ((x as f32 / wf) / 0.22).clamp(0.0, 1.0);
-                let sx = fx * fx * (3.0 - 2.0 * fx);
-                let fy = ((1.0 - (y as f32 / hf)) / 0.28).clamp(0.0, 1.0);
-                let sy = fy * fy * (3.0 - 2.0 * fy);
-                px[3] = ((px[3] as f32) * sx * sy).round() as u8;
-            }
-            return encode_png(&img);
+        if !matches!(*phase, "chronicle-dark" | "chronicle-light") || *kind != "crowd" {
+            return None;
         }
-
-        let (file, rgb_tint): (String, [u8; 3]) = match *kind {
-            "crowd" => {
-                let solid = matches!(*phase, "dawn" | "day" | "dusk");
-                let fname = if solid {
-                    "sky/crowd-solid-1720.png"
-                } else {
-                    "sky/crowd-1720.png"
-                };
-                let tint = match *phase {
-                    "night" => [0x04, 0x07, 0x0D],
-                    "dawn" => [0x0B, 0x0A, 0x16],
-                    "day" => [0x06, 0x10, 0x1F],
-                    "dusk" => [0x0A, 0x0A, 0x1C],
-                    _ => [0x23, 0x4B, 0x69], // light
-                };
-                (fname.to_string(), tint)
-            }
-            "soft" => {
-                let tint = if *phase == "light" {
-                    [0xF2, 0xEC, 0xE0]
-                } else {
-                    [0x0D, 0x0F, 0x14]
-                };
-                (format!("sky/soft-{phase}.png"), tint)
-            }
-            "fade" => {
-                let tint = if *phase == "light" {
-                    [0xF2, 0xEC, 0xE0]
-                } else {
-                    [0x0D, 0x0F, 0x14]
-                };
-                (format!("sky/fade-{phase}.png"), tint)
-            }
-            _ => return None,
+        let mut img = self.load_rgba("sky/crowd-1290.png")?;
+        let (w, h) = img.dimensions();
+        let wf = w.max(1) as f32;
+        let hf = h.max(1) as f32;
+        let tint: [u8; 3] = if *phase == "chronicle-light" {
+            [0x24, 0x1F, 0x1A]
+        } else {
+            [0xE4, 0xE0, 0xD8]
         };
-
-        let mut img = self.load_rgba(&file)?;
-        for px in img.pixels_mut() {
-            px[0] = rgb_tint[0];
-            px[1] = rgb_tint[1];
-            px[2] = rgb_tint[2];
+        for (x, y, px) in img.enumerate_pixels_mut() {
+            px[0] = tint[0];
+            px[1] = tint[1];
+            px[2] = tint[2];
+            // Horizontal fade over left 22% and bottom dissolve.
+            let fx = ((x as f32 / wf) / 0.22).clamp(0.0, 1.0);
+            let sx = fx * fx * (3.0 - 2.0 * fx);
+            let fy = ((1.0 - (y as f32 / hf)) / 0.28).clamp(0.0, 1.0);
+            let sy = fy * fy * (3.0 - 2.0 * fy);
+            px[3] = ((px[3] as f32) * sx * sy).round() as u8;
         }
         encode_png(&img)
     }
@@ -443,7 +396,7 @@ fn build_icon_svg(name: &str) -> Option<String> {
 /// Generates virtual UI textures:
 /// - 112-degree faceted Play button (`play-facet-{dark,light}.png`)
 /// - Dithered atmospheric wash (`chronicle-wash-{dark,light}.png`)
-/// - Bottom dissolve strip (`chronicle-fade-{dark,light}.png`)
+/// - Tapered gold hero rule (`gold-rule-{dark,light}.png`)
 fn build_ui_png(rest: &str) -> Option<Vec<u8>> {
     if rest == "chronicle-wash-dark.png" || rest == "chronicle-wash-light.png" {
         let light = rest.contains("light");
@@ -660,38 +613,4 @@ fn build_ui_png(rest: &str) -> Option<Vec<u8>> {
         }
     }
     encode_png(&img)
-}
-
-/// Generates lunar phase disc SVGs.
-fn build_ui_svg(rest: &str) -> Option<String> {
-    let inner = rest.strip_prefix("moon/")?.strip_suffix(".svg")?;
-    let mut it = inner.split('/');
-    let pct: f32 = it.next()?.parse().ok()?;
-    let waxing = it.next()? == "1";
-    Some(build_moon_svg(pct, waxing))
-}
-
-/// Builds a 28x28 SVG path of the lit lunar hemisphere for a phase percentage (0..100).
-fn build_moon_svg(pct: f32, waxing: bool) -> String {
-    let frac = (pct / 100.0).clamp(0.0, 1.0);
-    let r = 14.0_f32;
-    let rx = (r * (1.0 - 2.0 * frac).abs()).max(0.15);
-    let outer_sweep = if waxing { 1 } else { 0 };
-    let inner_sweep = if (waxing && frac >= 0.5) || (!waxing && frac < 0.5) {
-        1
-    } else {
-        0
-    };
-    let d = if frac <= 0.01 {
-        String::new()
-    } else if frac >= 0.99 {
-        "M14 0 A14 14 0 1 1 13.99 0 Z".to_string()
-    } else {
-        format!(
-            "M14 0 A14 14 0 0 {outer_sweep} 14 28 A{rx:.2} 14 0 0 {inner_sweep} 14 0 Z"
-        )
-    };
-    format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><path d="{d}" fill="#FFFFFF"/></svg>"##
-    )
 }

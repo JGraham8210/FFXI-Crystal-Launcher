@@ -1,8 +1,13 @@
-//! Live PlayOnline News RSS fetcher (WinHTTP on Windows, curl on Linux).
+//! Live PlayOnline News RSS fetcher (unified hardened HTTPS transport via `http.rs`).
 //!
-//! Parses Square Enix's `https://www.playonline.com/ff11us/polnews/news.xml`
-//! with an offline fallback so startup is never blocked.
+//! Fetches Square Enix's official English (`ff11us/polnews/news.xml`) or Japanese
+//! (`ff11/polnews/news.xml` + `pcd/topics/ff11/topics.xml`) feeds with an instant offline fallback.
 
+use crate::http::{
+    fetch_https, host_matches_any, parse_https_host, strip_html_tags, validate_redirect_location,
+    RequestOpts,
+};
+use crate::locale::{is_japanese, phrase};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -15,12 +20,21 @@ pub enum NewsKind {
 }
 
 impl NewsKind {
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Update => "VERSION UPDATE",
-            Self::Event => "CAMPAIGN",
-            Self::Maintenance => "MAINTENANCE",
-            Self::Topic => "PLAYONLINE",
+    pub fn label(self) -> &'static str {
+        if is_japanese() {
+            match self {
+                Self::Update => "アップデート",
+                Self::Event => "キャンペーン",
+                Self::Maintenance => "メンテナンス",
+                Self::Topic => "トピックス",
+            }
+        } else {
+            match self {
+                Self::Update => "VERSION UPDATE",
+                Self::Event => "CAMPAIGN",
+                Self::Maintenance => "MAINTENANCE",
+                Self::Topic => "PLAYONLINE",
+            }
         }
     }
 }
@@ -34,53 +48,193 @@ pub struct NewsItem {
     pub url: String,
 }
 
-const DEFAULT_POL_NEWS_URL: &str = "https://www.playonline.com/ff11us/index.shtml";
+const DEFAULT_POL_NEWS_URL_EN: &str = "https://www.playonline.com/ff11us/index.shtml";
+const DEFAULT_POL_NEWS_URL_JA: &str = "https://www.playonline.com/ff11/index.shtml";
+const EN_NEWS_FEED_URL: &str = "https://www.playonline.com/ff11us/polnews/news.xml";
+const JA_NEWS_FEED_URL: &str = "https://www.playonline.com/ff11/polnews/news.xml";
+const JA_TOPICS_FEED_URL: &str = "https://www.playonline.com/pcd/topics/ff11/topics.xml";
 const MAX_NEWS_FEED_BYTES: u64 = 512 * 1024;
+const ALLOWED_NEWS_DOMAINS: &[&str] = &[
+    "playonline.com",
+    "square-enix.com",
+    "square-enix-games.com",
+];
+
+/// Returns the active official PlayOnline FFXI news homepage URL for the current UI language.
+pub fn default_pol_news_url() -> &'static str {
+    phrase(DEFAULT_POL_NEWS_URL_EN, DEFAULT_POL_NEWS_URL_JA)
+}
+
+const fn fallback_url_for(ja: bool) -> &'static str {
+    if ja {
+        DEFAULT_POL_NEWS_URL_JA
+    } else {
+        DEFAULT_POL_NEWS_URL_EN
+    }
+}
 
 /// Fallback headlines shown immediately before live fetch completes (or offline).
 pub fn fallback_news() -> Vec<NewsItem> {
-    vec![
-        NewsItem {
-            kind: NewsKind::Update,
-            date: "Latest".into(),
-            title: "FINAL FANTASY XI Version Update Details".into(),
-            teaser: "Ambuscade rotation refresh, job adjustments, and monthly campaign schedule.".into(),
-            url: DEFAULT_POL_NEWS_URL.into(),
-        },
-        NewsItem {
-            kind: NewsKind::Event,
-            date: "Campaign".into(),
-            title: "Alter Ego & Chain Experience Campaign".into(),
-            teaser: "Bonus exemplar points, double seals, and special Unity Wanted dial campaigns.".into(),
-            url: DEFAULT_POL_NEWS_URL.into(),
-        },
-        NewsItem {
-            kind: NewsKind::Topic,
-            date: "Crystal Launcher".into(),
-            title: "Native GPUI · 3-Tier Eco · Instant Play · Private Servers (WIP)".into(),
-            teaser: "Single-frame AutoLogin, Zero-GPU unfocused mode, in-process config virtualization.".into(),
-            url: DEFAULT_POL_NEWS_URL.into(),
-        },
-    ]
+    if is_japanese() {
+        vec![
+            NewsItem {
+                kind: NewsKind::Update,
+                date: "最新".into(),
+                title: "ファイナルファンタジーXI バージョンアップ情報".into(),
+                teaser: "アンバスケードの更新、ジョブ調整、および今月のキャンペーン日程のお知らせ。".into(),
+                url: DEFAULT_POL_NEWS_URL_JA.into(),
+            },
+            NewsItem {
+                kind: NewsKind::Event,
+                date: "キャンペーン".into(),
+                title: "フェイス＆チェーン経験値ステップアップキャンペーン".into(),
+                teaser: "エグゼンプラーポイントボーナス、印章ドロップ率アップ、ユニティ：ウォンテッド特別企画を開催中。".into(),
+                url: DEFAULT_POL_NEWS_URL_JA.into(),
+            },
+            NewsItem {
+                kind: NewsKind::Topic,
+                date: "Crystal Launcher".into(),
+                title: "プレイオンライン & FFXI ランチャー".into(),
+                teaser: "複数アカウントの同時起動、Windower / Ashita アドオン管理、FFXI アップデートに対応しています。".into(),
+                url: DEFAULT_POL_NEWS_URL_JA.into(),
+            },
+        ]
+    } else {
+        vec![
+            NewsItem {
+                kind: NewsKind::Update,
+                date: "Latest".into(),
+                title: "FINAL FANTASY XI Version Update Details".into(),
+                teaser: "Ambuscade rotation refresh, job adjustments, and monthly campaign schedule.".into(),
+                url: DEFAULT_POL_NEWS_URL_EN.into(),
+            },
+            NewsItem {
+                kind: NewsKind::Event,
+                date: "Campaign".into(),
+                title: "Alter Ego & Chain Experience Campaign".into(),
+                teaser: "Bonus exemplar points, double seals, and special Unity Wanted dial campaigns.".into(),
+                url: DEFAULT_POL_NEWS_URL_EN.into(),
+            },
+            NewsItem {
+                kind: NewsKind::Topic,
+                date: "Crystal Launcher".into(),
+                title: "PlayOnline & FFXI Launcher".into(),
+                teaser: "Launch multiple accounts, manage Windower and Ashita addons, and keep FFXI up to date.".into(),
+                url: DEFAULT_POL_NEWS_URL_EN.into(),
+            },
+        ]
+    }
 }
 
 /// Fetch live Square Enix PlayOnline RSS news strictly over HTTPS (never downgrading to port 80).
 pub fn fetch_live_pol_news() -> Result<Vec<NewsItem>, String> {
-    let xml = https_get_text("www.playonline.com", "/ff11us/polnews/news.xml")?;
-    let items = parse_rss_items(&xml);
+    fetch_live_pol_news_for(is_japanese())
+}
+
+pub(crate) fn fetch_live_pol_news_for(ja: bool) -> Result<Vec<NewsItem>, String> {
+    if !ja {
+        return fetch_single_feed(EN_NEWS_FEED_URL, false);
+    }
+    let (pol_res, topics_res) = std::thread::scope(|s| {
+        let h_news = s.spawn(|| fetch_single_feed(JA_NEWS_FEED_URL, true));
+        let h_topics = s.spawn(|| fetch_single_feed(JA_TOPICS_FEED_URL, true));
+        (
+            h_news
+                .join()
+                .unwrap_or_else(|_| Err("JP news feed worker panicked".into())),
+            h_topics
+                .join()
+                .unwrap_or_else(|_| Err("JP topics feed worker panicked".into())),
+        )
+    });
+    match (pol_res, topics_res) {
+        (Ok(news), Ok(topics)) => Ok(merge_and_dedup_news(news, topics, 12)),
+        (Ok(items), Err(_)) | (Err(_), Ok(items)) => Ok(items),
+        (Err(e1), Err(e2)) => Err(format!("{e1}; {e2}")),
+    }
+}
+
+fn fetch_single_feed(url: &str, ja: bool) -> Result<Vec<NewsItem>, String> {
+    let opts = RequestOpts {
+        headers: &["User-Agent: CrystalLauncher/1.3"],
+        cookie: None,
+        connect_timeout_secs: 6,
+        max_time_secs: 8,
+        max_redirs: 3,
+        max_bytes: MAX_NEWS_FEED_BYTES,
+        http2: false,
+        head_only: false,
+    };
+    let check_redir = |loc: &str| {
+        validate_redirect_location(loc, is_allowed_pol_news_https_url, |p| {
+            p.starts_with('/') && !p.starts_with("//")
+        })
+    };
+    let resp = fetch_https(url, &opts, Some(&check_redir), Some(&is_allowed_pol_news_https_url))
+        .map_err(|e| e.to_string())?;
+    let xml = String::from_utf8_lossy(&resp.body);
+    let items = parse_rss_items_for(&xml, ja);
     if items.is_empty() {
         return Err("no <item> entries found in PlayOnline feed".into());
     }
     Ok(items)
 }
 
-/// RSS 1.0 (RDF) + RSS 2.0 `<item>` parser for PlayOnline's `news.xml`.
+/// Interleave and deduplicate items from PlayOnline Information (`news.xml`) and Topics (`topics.xml`).
+pub fn merge_and_dedup_news(
+    primary: Vec<NewsItem>,
+    secondary: Vec<NewsItem>,
+    limit: usize,
+) -> Vec<NewsItem> {
+    let mut out: Vec<NewsItem> = Vec::with_capacity(limit);
+    let mut it_a = primary.into_iter();
+    let mut it_b = secondary.into_iter();
+    let push_unique = |out: &mut Vec<NewsItem>, item: NewsItem| {
+        if out.len() >= limit {
+            return;
+        }
+        let is_fallback_url =
+            item.url == DEFAULT_POL_NEWS_URL_JA || item.url == DEFAULT_POL_NEWS_URL_EN;
+        let dup = out.iter().any(|existing| {
+            existing.title == item.title || (!is_fallback_url && existing.url == item.url)
+        });
+        if !dup {
+            out.push(item);
+        }
+    };
+    loop {
+        match (it_a.next(), it_b.next()) {
+            (None, None) => break,
+            (Some(a), Some(b)) => {
+                push_unique(&mut out, a);
+                push_unique(&mut out, b);
+            }
+            (Some(a), None) => push_unique(&mut out, a),
+            (None, Some(b)) => push_unique(&mut out, b),
+        }
+        if out.len() >= limit {
+            break;
+        }
+    }
+    out
+}
+
+/// RSS 1.0 (RDF) + RSS 2.0 `<item>` parser for PlayOnline's `news.xml` and `topics.xml`.
 pub fn parse_rss_items(xml: &str) -> Vec<NewsItem> {
+    parse_rss_items_for(xml, is_japanese())
+}
+
+pub(crate) fn parse_rss_items_for(xml: &str, ja: bool) -> Vec<NewsItem> {
     let mut out = Vec::new();
     let mut rest = xml;
+    let default_date = if ja { "最新" } else { "Latest" };
+    let default_teaser = if ja {
+        "詳細はプレイオンライン公式のお知らせをご確認ください。"
+    } else {
+        "Read the full PlayOnline announcement for details."
+    };
     while let Some(start) = rest.find("<item") {
         let after_tag = &rest[start + 5..];
-        // Distinguish `<item>` / `<item rdf:about="...">` from RDF `<items>`.
         let next_ch = after_tag.chars().next();
         if !matches!(next_ch, Some('>' | ' ' | '\t' | '\r' | '\n')) {
             rest = after_tag;
@@ -102,24 +256,21 @@ pub fn parse_rss_items(xml: &str) -> Vec<NewsItem> {
             continue;
         }
         let raw_link = extract_tag(block, "link").unwrap_or_default();
-        let url = sanitize_news_url(&decode_xml_entities(&raw_link));
+        let url = sanitize_news_url_for(&decode_xml_entities(&raw_link), ja);
         let raw_date = extract_tag(block, "pubDate")
             .or_else(|| extract_tag(block, "dc:date"))
             .unwrap_or_default();
-        let date = sanitize_rss_text(&shorten_pub_date(&decode_xml_entities(&raw_date)));
+        let date = sanitize_rss_text(&shorten_pub_date_for(&decode_xml_entities(&raw_date), ja));
         let desc = extract_tag(block, "description").unwrap_or_default();
-        let teaser = sanitize_rss_text(&strip_html_and_trim(&decode_xml_entities(&desc), 130));
+        let teaser_max = if ja { 84 } else { 130 };
+        let teaser = sanitize_rss_text(&strip_html_and_trim_for(&decode_xml_entities(&desc), teaser_max, ja));
         let kind = classify_news(&title);
 
         out.push(NewsItem {
             kind,
-            date: if date.is_empty() { "Latest".into() } else { date },
+            date: if date.is_empty() { default_date.into() } else { date },
             title,
-            teaser: if teaser.is_empty() {
-                "Read the full PlayOnline announcement for details.".into()
-            } else {
-                teaser
-            },
+            teaser: if teaser.is_empty() { default_teaser.into() } else { teaser },
             url,
         });
         if out.len() >= 12 {
@@ -145,14 +296,27 @@ fn extract_tag(block: &str, tag: &str) -> Option<String> {
 
 fn classify_news(title: &str) -> NewsKind {
     let lower = title.to_ascii_lowercase();
-    if lower.contains("maintenance") || lower.contains("recovery") || lower.contains("issue") {
+    if lower.contains("maintenance")
+        || lower.contains("recovery")
+        || lower.contains("issue")
+        || title.contains("メンテナンス")
+        || title.contains("障害")
+        || title.contains("復旧")
+    {
         NewsKind::Maintenance
-    } else if lower.contains("version update") || lower.contains("updated") {
+    } else if lower.contains("version update")
+        || lower.contains("updated")
+        || title.contains("バージョンアップ")
+        || title.contains("更新")
+    {
         NewsKind::Update
     } else if lower.contains("campaign")
         || lower.contains("event")
         || lower.contains("bout")
         || lower.contains("login")
+        || title.contains("キャンペーン")
+        || title.contains("イベント")
+        || title.contains("ログイン")
     {
         NewsKind::Event
     } else {
@@ -160,56 +324,66 @@ fn classify_news(title: &str) -> NewsKind {
     }
 }
 
+#[cfg(test)]
 fn shorten_pub_date(raw: &str) -> String {
-    // ISO-8601 (`dc:date`, e.g. "2026-11-18T08:00:00Z") -> "Nov 18"
-    if raw.len() >= 10 && raw.as_bytes()[4] == b'-' && raw.as_bytes()[7] == b'-' {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        if let (Ok(m), Ok(d)) = (raw[5..7].parse::<usize>(), raw[8..10].parse::<u32>())
-            && (1..=12).contains(&m)
-        {
-            return format!("{} {d}", MONTHS[m - 1]);
-        }
+    shorten_pub_date_for(raw, is_japanese())
+}
+
+fn shorten_pub_date_for(raw: &str, ja: bool) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let bytes = raw.as_bytes();
+    if raw.len() >= 10
+        && (bytes[4] == b'-' || bytes[4] == b'/')
+        && (bytes[7] == b'-' || bytes[7] == b'/')
+        && let (Ok(m), Ok(d)) = (raw[5..7].parse::<usize>(), raw[8..10].parse::<u32>())
+        && (1..=12).contains(&m)
+        && (1..=31).contains(&d)
+    {
+        return if ja {
+            format!("{m}月{d}日")
+        } else {
+            format!("{} {d}", MONTHS[m - 1])
+        };
     }
-    // RFC-2822 (`pubDate`, e.g. "Tue, 18 Nov 2026 08:00:00 GMT") -> "Nov 18"
     let parts: Vec<&str> = raw.split_whitespace().collect();
     if parts.len() >= 4 {
+        if ja
+            && let Ok(d) = parts[1].parse::<u32>()
+            && let Some(m_idx) = MONTHS.iter().position(|m| m.eq_ignore_ascii_case(parts[2]))
+        {
+            return format!("{}月{d}日", m_idx + 1);
+        }
         format!("{} {}", parts[2], parts[1])
     } else if raw.is_empty() {
-        "Latest".into()
+        if ja { "最新".into() } else { "Latest".into() }
     } else {
         raw.chars().take(12).collect()
     }
 }
 
-fn strip_html_and_trim(raw: &str, max_chars: usize) -> String {
-    let mut clean = String::with_capacity(raw.len().min(max_chars + 16));
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => {
-                if ch.is_whitespace() {
-                    if !clean.ends_with(' ') {
-                        clean.push(' ');
-                    }
-                } else {
-                    clean.push(ch);
-                }
-            }
-            _ => {}
-        }
-        if clean.chars().count() >= max_chars {
-            break;
-        }
-    }
-    let trimmed = clean.trim().to_string();
+fn strip_html_and_trim_for(raw: &str, max_chars: usize, ja: bool) -> String {
+    let spaced = raw
+        .replace("<br />", " ")
+        .replace("<br/>", " ")
+        .replace("<br>", " ")
+        .replace("<BR>", " ")
+        .replace("<BR />", " ");
+    let stripped = strip_html_tags(&spaced, true, Some(max_chars.saturating_add(1)));
+    let trimmed = stripped.trim();
     if trimmed.is_empty() {
-        "Read the full PlayOnline announcement for details.".into()
+        if ja {
+            "詳細はプレイオンライン公式のお知らせをご確認ください。".into()
+        } else {
+            "Read the full PlayOnline announcement for details.".into()
+        }
+    } else if trimmed.chars().count() > max_chars {
+        let cut: String = trimmed.chars().take(max_chars).collect();
+        let clean = cut.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '「' | '（' | '('));
+        format!("{clean}…")
     } else {
-        trimmed
+        trimmed.to_string()
     }
 }
 
@@ -277,30 +451,11 @@ pub fn sanitize_rss_text(s: &str) -> String {
     out.trim().to_string()
 }
 
-fn is_allowed_pol_news_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    [
-        "playonline.com",
-        "square-enix.com",
-        "square-enix-games.com",
-    ]
-    .iter()
-    .any(|dom| h == *dom || h.ends_with(&format!(".{dom}")))
-}
-
 fn is_allowed_pol_news_https_url(url: &str) -> bool {
-    let Some(rest) = url.strip_prefix("https://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains('@') || authority.contains('\\') {
-        return false;
-    }
-    let host = authority.split(':').next().unwrap_or("");
-    is_allowed_pol_news_host(host)
+    parse_https_host(url).is_some_and(|h| host_matches_any(&h, ALLOWED_NEWS_DOMAINS))
 }
 
-fn sanitize_news_url(raw: &str) -> String {
+fn sanitize_news_url_for(raw: &str, ja: bool) -> String {
     let cleaned: String = raw
         .chars()
         .filter(|&ch| !is_forbidden_bidi_or_control(ch) && !ch.is_whitespace())
@@ -313,299 +468,148 @@ fn sanitize_news_url(raw: &str) -> String {
     if is_allowed_pol_news_https_url(&candidate) {
         candidate
     } else {
-        DEFAULT_POL_NEWS_URL.into()
+        fallback_url_for(ja).into()
     }
-}
-
-#[cfg(windows)]
-fn https_get_text(host: &str, path: &str) -> Result<String, String> {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpCloseHandle, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
-        WinHttpQueryDataAvailable, WinHttpQueryHeaders, WinHttpQueryOption, WinHttpReadData,
-        WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
-        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_FLAG_SECURE,
-    };
-    const WINHTTP_OPTION_URL: u32 = 34;
-    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 2;
-    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-
-    let wide = |s: &str| -> Vec<u16> {
-        OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-    };
-
-    unsafe {
-        let ua = wide("CrystalLauncher/1.3");
-        let session = WinHttpOpen(
-            ua.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            std::ptr::null(),
-            std::ptr::null(),
-            0,
-        );
-        if session.is_null() {
-            return Err("WinHttpOpen failed".into());
-        }
-        let _ = WinHttpSetTimeouts(session, 5_000, 6_000, 6_000, 8_000);
-        let redirect_policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
-        let _ = WinHttpSetOption(
-            session,
-            WINHTTP_OPTION_REDIRECT_POLICY,
-            (&redirect_policy as *const u32).cast(),
-            core::mem::size_of::<u32>() as u32,
-        );
-
-        let w_host = wide(host);
-        let conn = WinHttpConnect(session, w_host.as_ptr(), 443, 0);
-        if conn.is_null() {
-            WinHttpCloseHandle(session);
-            return Err("WinHttpConnect failed".into());
-        }
-
-        let w_get = wide("GET");
-        let w_path = wide(path);
-        let req = WinHttpOpenRequest(
-            conn,
-            w_get.as_ptr(),
-            w_path.as_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
-            std::ptr::null_mut(),
-            WINHTTP_FLAG_SECURE,
-        );
-        if req.is_null() {
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(session);
-            return Err("WinHttpOpenRequest failed".into());
-        }
-
-        let sent = WinHttpSendRequest(req, std::ptr::null(), 0, std::ptr::null_mut(), 0, 0, 0);
-        if sent == 0 || WinHttpReceiveResponse(req, std::ptr::null_mut()) == 0 {
-            WinHttpCloseHandle(req);
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(session);
-            return Err("WinHTTP HTTPS request failed".into());
-        }
-
-        let mut status_buf = [0u16; 16];
-        let mut status_len = (status_buf.len() * 2) as u32;
-        let status_ok = WinHttpQueryHeaders(
-            req,
-            WINHTTP_QUERY_STATUS_CODE,
-            std::ptr::null(),
-            status_buf.as_mut_ptr().cast(),
-            &mut status_len,
-            std::ptr::null_mut(),
-        ) != 0;
-        let status_code = status_ok
-            .then(|| {
-                let units = (status_len as usize / 2).min(status_buf.len());
-                String::from_utf16_lossy(&status_buf[..units])
-                    .trim_matches('\0')
-                    .trim()
-                    .parse::<u16>()
-                    .ok()
-            })
-            .flatten();
-        if status_code != Some(200) {
-            WinHttpCloseHandle(req);
-            WinHttpCloseHandle(conn);
-            WinHttpCloseHandle(session);
-            return Err(format!("PlayOnline RSS returned HTTP {:?}", status_code));
-        }
-
-        let mut eff_buf = vec![0u16; 2048];
-        let mut eff_len = (eff_buf.len() * 2) as u32;
-        if WinHttpQueryOption(
-            req,
-            WINHTTP_OPTION_URL,
-            eff_buf.as_mut_ptr().cast(),
-            &mut eff_len,
-        ) != 0
-        {
-            let units = (eff_len as usize / 2).min(eff_buf.len());
-            let eff_url = String::from_utf16_lossy(&eff_buf[..units])
-                .trim_matches('\0')
-                .trim()
-                .to_string();
-            if !is_allowed_pol_news_https_url(&eff_url) {
-                WinHttpCloseHandle(req);
-                WinHttpCloseHandle(conn);
-                WinHttpCloseHandle(session);
-                return Err("Refused cross-domain redirect on PlayOnline RSS feed".into());
-            }
-        }
-
-        let mut bytes = Vec::with_capacity(16 * 1024);
-        let mut too_large = false;
-        loop {
-            let mut avail = 0u32;
-            if WinHttpQueryDataAvailable(req, &mut avail) == 0 || avail == 0 {
-                break;
-            }
-            let chunk_len = (avail as usize).min(16 * 1024);
-            let mut buf = vec![0u8; chunk_len];
-            let mut read = 0u32;
-            if WinHttpReadData(req, buf.as_mut_ptr() as _, chunk_len as u32, &mut read) == 0
-                || read == 0
-            {
-                break;
-            }
-            bytes.extend_from_slice(&buf[..read as usize]);
-            if bytes.len() as u64 > MAX_NEWS_FEED_BYTES {
-                too_large = true;
-                break;
-            }
-        }
-
-        WinHttpCloseHandle(req);
-        WinHttpCloseHandle(conn);
-        WinHttpCloseHandle(session);
-
-        if too_large {
-            return Err("PlayOnline RSS feed exceeded size limit".into());
-        }
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
-    }
-}
-
-#[cfg(not(windows))]
-fn https_get_text(host: &str, path: &str) -> Result<String, String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    let url = format!("https://{host}{path}");
-    if !is_allowed_pol_news_https_url(&url) {
-        return Err("Refused untrusted RSS URL".into());
-    }
-    let curl = crate::release::system_curl()
-        .ok_or_else(|| "System curl is required to fetch PlayOnline news".to_string())?;
-    let mut child = Command::new(curl)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .args([
-            "-q",
-            "-fsSL",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "3",
-            "--connect-timeout",
-            "6",
-            "--max-time",
-            "8",
-            "--max-filesize",
-            &MAX_NEWS_FEED_BYTES.to_string(),
-            "--write-out",
-            "\n%{url_effective}",
-            "--",
-            &url,
-        ])
-        .spawn()
-        .map_err(|e| format!("curl failed: {e}"))?;
-
-    let cap = (MAX_NEWS_FEED_BYTES + 4096) as usize;
-    let mut buf = Vec::with_capacity(16 * 1024);
-    if let Some(stdout) = child.stdout.take() {
-        let _ = stdout.take(cap as u64 + 1).read_to_end(&mut buf);
-    }
-    if buf.len() > cap {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err("PlayOnline RSS response exceeded safety bound".into());
-    }
-    let status = child.wait().map_err(|e| format!("curl wait failed: {e}"))?;
-    if !status.success() {
-        return Err(format!("curl exited with {status}"));
-    }
-
-    let full = String::from_utf8_lossy(&buf);
-    let (body, eff_url) = full.rsplit_once('\n').unwrap_or((&full, ""));
-    if !eff_url.trim().is_empty() && !is_allowed_pol_news_https_url(eff_url.trim()) {
-        return Err("Refused redirected PlayOnline RSS host".into());
-    }
-    Ok(body.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::locale::with_test_japanese;
 
     #[test]
     fn parses_playonline_rss_xml_cleanly() {
-        let xml = r#"
-        <rss><channel>
-          <item>
-            <title>November Version Update Details &amp; Notes</title>
-            <link>http://www.playonline.com/ff11us/polnews/news28000.shtml</link>
-            <pubDate>Tue, 18 Nov 2026 08:00:00 GMT</pubDate>
-            <description><![CDATA[<p>New Ambuscade foes and balance adjustments.</p>]]></description>
-          </item>
-          <item>
-            <title>Emergency Server Maintenance</title>
-            <link>http://www.playonline.com/ff11us/polnews/news28001.shtml</link>
-            <pubDate>Wed, 19 Nov 2026 04:00:00 GMT</pubDate>
-            <description>All Worlds maintenance notice.</description>
-          </item>
-        </channel></rss>
-        "#;
+        with_test_japanese(false, || {
+            let xml = r#"
+            <rss><channel>
+              <item>
+                <title>November Version Update Details &amp; Notes</title>
+                <link>http://www.playonline.com/ff11us/polnews/news28000.shtml</link>
+                <pubDate>Tue, 18 Nov 2026 08:00:00 GMT</pubDate>
+                <description><![CDATA[<p>New Ambuscade foes and balance adjustments.</p>]]></description>
+              </item>
+              <item>
+                <title>Emergency Server Maintenance</title>
+                <link>http://www.playonline.com/ff11us/polnews/news28001.shtml</link>
+                <pubDate>Wed, 19 Nov 2026 04:00:00 GMT</pubDate>
+                <description>All Worlds maintenance notice.</description>
+              </item>
+            </channel></rss>
+            "#;
 
-        let items = parse_rss_items(xml);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].kind, NewsKind::Update);
-        assert_eq!(items[0].date, "Nov 18");
-        assert_eq!(items[0].title, "November Version Update Details & Notes");
-        assert!(items[0].teaser.contains("New Ambuscade foes"));
-        assert_eq!(items[1].kind, NewsKind::Maintenance);
+            let items = parse_rss_items(xml);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].kind, NewsKind::Update);
+            assert_eq!(items[0].date, "Nov 18");
+            assert_eq!(items[0].title, "November Version Update Details & Notes");
+            assert!(items[0].teaser.contains("New Ambuscade foes"));
+            assert_eq!(items[1].kind, NewsKind::Maintenance);
 
-        // Live Square Enix PlayOnline RSS 1.0 (RDF) shape with `<items>` wrapper + `<item rdf:about=...>` + `<dc:date>`
-        let rdf = r#"
-        <rdf:RDF>
-          <channel><items><rdf:Seq><rdf:li resource="x" /></rdf:Seq></items></channel>
-          <item rdf:about="http://www.playonline.com/ff11us/polnews/news27827.shtml">
-            <title>FINAL FANTASY XI Updated (Nov. 18)</title>
-            <link>http://www.playonline.com/ff11us/polnews/news27827.shtml</link>
-            <description><![CDATA[A FINAL FANTASY XI version update was performed.<br><br>Details inside.]]></description>
-            <dc:date>2026-11-18T08:00:00Z</dc:date>
-          </item>
-        </rdf:RDF>
-        "#;
-        let rdf_items = parse_rss_items(rdf);
-        assert_eq!(rdf_items.len(), 1);
-        assert_eq!(rdf_items[0].date, "Nov 18");
-        assert_eq!(rdf_items[0].kind, NewsKind::Update);
-        assert_eq!(
-            rdf_items[0].url,
-            "https://www.playonline.com/ff11us/polnews/news27827.shtml"
-        );
+            let rdf = r#"
+            <rdf:RDF>
+              <channel><items><rdf:Seq><rdf:li resource="x" /></rdf:Seq></items></channel>
+              <item rdf:about="http://www.playonline.com/ff11us/polnews/news27827.shtml">
+                <title>FINAL FANTASY XI Updated (Nov. 18)</title>
+                <link>http://www.playonline.com/ff11us/polnews/news27827.shtml</link>
+                <description><![CDATA[A FINAL FANTASY XI version update was performed.<br><br>Details inside.]]></description>
+                <dc:date>2026-11-18T08:00:00Z</dc:date>
+              </item>
+            </rdf:RDF>
+            "#;
+            let rdf_items = parse_rss_items(rdf);
+            assert_eq!(rdf_items.len(), 1);
+            assert_eq!(rdf_items[0].date, "Nov 18");
+            assert_eq!(rdf_items[0].kind, NewsKind::Update);
+            assert_eq!(
+                rdf_items[0].url,
+                "https://www.playonline.com/ff11us/polnews/news27827.shtml"
+            );
+        });
+    }
+
+    #[test]
+    fn parses_japanese_rdf_feeds_classifies_keywords_and_formats_dates() {
+        with_test_japanese(true, || {
+            assert_eq!(NewsKind::Update.label(), "アップデート");
+            assert_eq!(NewsKind::Event.label(), "キャンペーン");
+            assert_eq!(NewsKind::Maintenance.label(), "メンテナンス");
+            assert_eq!(NewsKind::Topic.label(), "トピックス");
+            assert_eq!(shorten_pub_date("2026-12-11T17:00:00+09:00"), "12月11日");
+            assert_eq!(shorten_pub_date("Fri, 04 Dec 2026 08:00:00 GMT"), "12月4日");
+            assert_eq!(shorten_pub_date(""), "最新");
+
+            let jp_news_rdf = r#"
+            <rdf:RDF>
+              <item rdf:about="http://www.playonline.com/ff11/polnews/news28100.shtml">
+                <title>全ワールド メンテナンス作業のお知らせ(12/11)</title>
+                <link>http://www.playonline.com/ff11/polnews/news28100.shtml</link>
+                <description><![CDATA[下記日時におきまして、ファイナルファンタジーXIのメンテナンス作業を実施いたします。]]></description>
+                <dc:date>2026-12-11T14:00+09:00</dc:date>
+              </item>
+              <item rdf:about="http://www.playonline.com/ff11/polnews/news28101.shtml">
+                <title>12月バージョンアップのお知らせ</title>
+                <link>http://www.playonline.com/ff11/polnews/news28101.shtml</link>
+                <description>アンバスケードの更新を実施しました。</description>
+                <dc:date>2026-12-10T17:00+09:00</dc:date>
+              </item>
+            </rdf:RDF>
+            "#;
+            let jp_topics_rdf = r#"
+            <rdf:RDF>
+              <item rdf:about="http://www.playonline.com/pcd/topics/ff11/detail/22000/detail.html">
+                <title>2026年12月ログインキャンペーン開催！</title>
+                <link>http://www.playonline.com/pcd/topics/ff11/detail/22000/detail.html</link>
+                <description>ポイントを集めて豪華アイテムと交換しよう！</description>
+                <dc:date>2026-12-09T17:00+09:00</dc:date>
+              </item>
+              <item rdf:about="http://www.playonline.com/ff11/polnews/news28101.shtml">
+                <title>12月バージョンアップのお知らせ</title>
+                <link>javascript:alert(1)</link>
+                <description>重複アイテム</description>
+                <dc:date>2026-12-10T17:00+09:00</dc:date>
+              </item>
+            </rdf:RDF>
+            "#;
+
+            let pol_items = parse_rss_items(jp_news_rdf);
+            let topic_items = parse_rss_items(jp_topics_rdf);
+            assert_eq!(pol_items[0].kind, NewsKind::Maintenance);
+            assert_eq!(pol_items[0].date, "12月11日");
+            assert_eq!(pol_items[1].kind, NewsKind::Update);
+            assert_eq!(topic_items[0].kind, NewsKind::Event);
+            assert_eq!(topic_items[1].url, DEFAULT_POL_NEWS_URL_JA);
+
+            let merged = merge_and_dedup_news(pol_items, topic_items, 12);
+            assert_eq!(merged.len(), 3, "duplicate title/url across feeds must be deduplicated");
+            assert_eq!(merged[0].kind, NewsKind::Maintenance);
+            assert_eq!(merged[1].kind, NewsKind::Event);
+            assert_eq!(merged[2].kind, NewsKind::Update);
+        });
     }
 
     #[test]
     fn strips_bidi_overrides_control_chars_and_blocks_malicious_rss_links() {
-        let malicious = "\
-        <rss><channel>\
-          <item>\
-            <title>Urgent \u{202E}txt.exe&#x202D;\x07\u{2066}Notice\u{2069}</title>\
-            <link>javascript:alert(1)</link>\
-            <description>Click \u{202E}here\x1b[31m now</description>\
-          </item>\
-          <item>\
-            <title>Phish Link</title>\
-            <link>https://playonline.com.evil.example/login</link>\
-            <description>Bad host</description>\
-          </item>\
-        </channel></rss>";
-        let items = parse_rss_items(malicious);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].title, "Urgent txt.exeNotice");
-        assert!(!items[0].title.chars().any(is_forbidden_bidi_or_control));
-        assert!(!items[0].teaser.chars().any(is_forbidden_bidi_or_control));
-        assert_eq!(items[0].url, DEFAULT_POL_NEWS_URL);
-        assert_eq!(items[1].url, DEFAULT_POL_NEWS_URL);
+        with_test_japanese(false, || {
+            let malicious = "\
+            <rss><channel>\
+              <item>\
+                <title>Urgent \u{202E}txt.exe&#x202D;\x07\u{2066}Notice\u{2069}</title>\
+                <link>javascript:alert(1)</link>\
+                <description>Click \u{202E}here\x1b[31m now</description>\
+              </item>\
+              <item>\
+                <title>Phish Link</title>\
+                <link>https://playonline.com.evil.example/login</link>\
+                <description>Bad host</description>\
+              </item>\
+            </channel></rss>";
+            let items = parse_rss_items(malicious);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].title, "Urgent txt.exeNotice");
+            assert!(!items[0].title.chars().any(is_forbidden_bidi_or_control));
+            assert!(!items[0].teaser.chars().any(is_forbidden_bidi_or_control));
+            assert_eq!(items[0].url, DEFAULT_POL_NEWS_URL_EN);
+            assert_eq!(items[1].url, DEFAULT_POL_NEWS_URL_EN);
+        });
     }
 }

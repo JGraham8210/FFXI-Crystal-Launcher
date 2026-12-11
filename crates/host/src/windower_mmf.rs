@@ -3,6 +3,7 @@
 //! Layout (`0xA4C4` = 42,180 bytes, UTF-16LE `ByValTStr` fields) matches Windower 4's
 //! public `Launcher.Injector+Settings` binary contract read by `Hook.dll` on attachment.
 
+use crate::win32_util::ensure_trailing_backslash;
 use crystal_ipc::{LaunchSpec, Region, ServerTarget};
 use std::path::Path;
 
@@ -39,6 +40,41 @@ pub struct WindowerSettingsMmf {
 
 #[cfg(test)]
 pub const WINDOWER_MMF_SIZE: usize = 0xA4C4;
+
+/// Global Windower 4 settings mapping name queried by `Hook.dll!OpenFileMappingA`.
+pub const WINDOWER_MMF_GLOBAL_NAME: &str = "WindowerMMFSettingsHandler";
+/// Global Windower 4 injection-complete event name opened by `Hook.dll!CreateEventA`.
+pub const WINDOWER_SIGNAL_GLOBAL_NAME: &str = "windower.signal-injection";
+
+/// Per-PID Windower settings MMF name used during lock-free parallel `Hook.dll` attach.
+pub fn per_pid_mmf_name(pid: u32) -> String {
+    format!("Local\\CrystalWindowerMmf::{pid}")
+}
+
+/// Per-PID Windower injection signal event name used during lock-free parallel `Hook.dll` attach.
+pub fn per_pid_signal_name(pid: u32) -> String {
+    format!("Local\\CrystalWindowerSig::{pid}")
+}
+
+/// Narrow `OpenFileMappingA` name redirect: rewrites ONLY exact `"WindowerMMFSettingsHandler"`
+/// to this process's isolated `Local\CrystalWindowerMmf::{pid}` mapping.
+pub fn open_file_mapping_a_redirect(raw_name: &str, pid: u32) -> Option<String> {
+    (raw_name == WINDOWER_MMF_GLOBAL_NAME).then(|| per_pid_mmf_name(pid))
+}
+
+/// Narrow `CreateEventA` name redirect: rewrites ONLY exact `"windower.signal-injection"`
+/// to this process's isolated `Local\CrystalWindowerSig::{pid}` event.
+pub fn create_event_a_redirect(raw_name: &str, pid: u32) -> Option<String> {
+    (raw_name == WINDOWER_SIGNAL_GLOBAL_NAME).then(|| per_pid_signal_name(pid))
+}
+
+/// Verify Microsoft's standard x86 hot-patch prologue (`5 × 0x90` or `5 × 0xCC` sled immediately
+/// preceding `8B FF` = `mov edi, edi`).
+pub(crate) fn can_hotpatch_prologue(sled_and_entry: &[u8; 7]) -> bool {
+    let sled = &sled_and_entry[..5];
+    let sled_ok = sled.iter().all(|&b| b == 0x90) || sled.iter().all(|&b| b == 0xCC);
+    sled_ok && sled_and_entry[5] == 0x8B && sled_and_entry[6] == 0xFF
+}
 
 /// Explicit window mode parsed from Windower 4's `settings.xml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,18 +116,6 @@ fn write_utf16_field(dst: &mut [u16], value: &str) {
     let max_chars = dst.len() - 1;
     for (slot, code_unit) in dst.iter_mut().take(max_chars).zip(value.encode_utf16()) {
         *slot = code_unit;
-    }
-}
-
-fn ensure_trailing_backslash(path: &str) -> String {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    if trimmed.ends_with('\\') || trimmed.ends_with('/') {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}\\")
     }
 }
 
@@ -227,37 +251,24 @@ fn extract_profile_blocks<'a>(
 /// Overlay all tags present inside one `<profile>` XML body onto `out`, preserving inherited
 /// fields from `<profile name="">` whenever a tag is omitted.
 fn apply_profile_block(out: &mut ParsedWindowerSettings, body: &str) {
-    if let Some(v) = extract_tag_value(body, "consolekey")
-        && !v.is_empty()
-    {
+    let tag_num = |name: &str| extract_tag_value(body, name).and_then(|s| s.parse().ok());
+    let tag_bool = |name: &str| extract_tag_value(body, name).map(|v| v.eq_ignore_ascii_case("true"));
+
+    if let Some(v) = extract_tag_value(body, "consolekey").filter(|v| !v.is_empty()) {
         out.console_key = v;
     }
-    if let Some(v) = extract_tag_value(body, "initcommand")
-        && !v.is_empty()
-    {
+    if let Some(v) = extract_tag_value(body, "initcommand").filter(|v| !v.is_empty()) {
         out.init_command = v;
     }
-    if let Some(v) = extract_tag_value(body, "width").and_then(|s| s.parse().ok()) {
-        out.width = Some(v);
-    }
-    if let Some(v) = extract_tag_value(body, "height").and_then(|s| s.parse().ok()) {
-        out.height = Some(v);
-    }
-    if let Some(v) = extract_tag_value(body, "uiwidth").and_then(|s| s.parse().ok()) {
-        out.ui_width = Some(v);
-    }
-    if let Some(v) = extract_tag_value(body, "uiheight").and_then(|s| s.parse().ok()) {
-        out.ui_height = Some(v);
-    }
+    if let Some(v) = tag_num("width") { out.width = Some(v); }
+    if let Some(v) = tag_num("height") { out.height = Some(v); }
+    if let Some(v) = tag_num("uiwidth") { out.ui_width = Some(v); }
+    if let Some(v) = tag_num("uiheight") { out.ui_height = Some(v); }
     if let Some(v) = extract_tag_value(body, "uiscale").and_then(|s| s.parse().ok()) {
         out.ui_scale = Some(v);
     }
-    if let Some(v) = extract_tag_value(body, "x").and_then(|s| s.parse().ok()) {
-        out.x_position = Some(v);
-    }
-    if let Some(v) = extract_tag_value(body, "y").and_then(|s| s.parse().ok()) {
-        out.y_position = Some(v);
-    }
+    if let Some(v) = tag_num("x") { out.x_position = Some(v); }
+    if let Some(v) = tag_num("y") { out.y_position = Some(v); }
 
     if let Some(mode) = extract_tag_value(body, "windowmode") {
         out.window_mode = Some(match mode.to_ascii_lowercase().as_str() {
@@ -266,21 +277,11 @@ fn apply_profile_block(out: &mut ParsedWindowerSettings, body: &str) {
             _ => WindowerWindowMode::Windowed,
         });
     }
-    if let Some(v) = extract_tag_value(body, "alwaysenablegamepad") {
-        out.always_enable_gamepad = v.eq_ignore_ascii_case("true");
-    }
-    if let Some(v) = extract_tag_value(body, "allowwinkey") {
-        out.allow_win_key = v.eq_ignore_ascii_case("true");
-    }
-    if let Some(v) = extract_tag_value(body, "increaseaccountlimit") {
-        out.increase_account_limit = v.eq_ignore_ascii_case("true");
-    }
-    if let Some(v) = extract_tag_value(body, "enablefastlogin") {
-        out.enable_fast_login = v.eq_ignore_ascii_case("true");
-    }
-    if let Some(v) = extract_tag_value(body, "preventbackgroundthrottling") {
-        out.enable_background_activity = v.eq_ignore_ascii_case("true");
-    }
+    if let Some(v) = tag_bool("alwaysenablegamepad") { out.always_enable_gamepad = v; }
+    if let Some(v) = tag_bool("allowwinkey") { out.allow_win_key = v; }
+    if let Some(v) = tag_bool("increaseaccountlimit") { out.increase_account_limit = v; }
+    if let Some(v) = tag_bool("enablefastlogin") { out.enable_fast_login = v; }
+    if let Some(v) = tag_bool("preventbackgroundthrottling") { out.enable_background_activity = v; }
 }
 
 /// Parse Windower 4's `settings.xml` into structured values with sensible defaults,
@@ -409,43 +410,27 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
         .ok()
         .filter(|m| m.len() <= 4 * 1024 * 1024)
         .and_then(|_| std::fs::read_to_string(&xml_path).ok())
-        .map(|xml| parse_windower_settings_xml(&xml, spec.windower_profile.as_deref()))
-        .unwrap_or_else(|| ParsedWindowerSettings {
-            branch: "stable".into(),
-            profile_name: spec.windower_profile.clone().unwrap_or_default(),
-            console_key: "Insert".into(),
-            increase_account_limit: true,
-            enable_fast_login: true,
-            enable_background_activity: true,
-            ..Default::default()
-        });
+        .map_or_else(
+            || parse_windower_settings_xml("", spec.windower_profile.as_deref()),
+            |xml| parse_windower_settings_xml(&xml, spec.windower_profile.as_deref()),
+        );
 
     let region = match &spec.target {
         ServerTarget::Retail { region } => *region,
         _ => Region::Us,
     };
 
-    let cfg_w = spec
-        .virtual_config
-        .dwords
-        .get("0001")
-        .copied()
-        .or_else(|| read_hklm_ffxi_dword(region, "0001"))
-        .unwrap_or(1280) as i32;
-    let cfg_h = spec
-        .virtual_config
-        .dwords
-        .get("0002")
-        .copied()
-        .or_else(|| read_hklm_ffxi_dword(region, "0002"))
-        .unwrap_or(720) as i32;
-    let cfg_win_mode = spec
-        .virtual_config
-        .dwords
-        .get("0034")
-        .copied()
-        .or_else(|| read_hklm_ffxi_dword(region, "0034"))
-        .unwrap_or(1);
+    let cfg_dw = |key: &str, default: u32| {
+        spec.virtual_config
+            .dwords
+            .get(key)
+            .copied()
+            .or_else(|| read_hklm_ffxi_dword(region, key))
+            .unwrap_or(default)
+    };
+    let cfg_w = cfg_dw("0001", 1280) as i32;
+    let cfg_h = cfg_dw("0002", 720) as i32;
+    let cfg_win_mode = cfg_dw("0034", 1);
 
     let width = spec
         .virtual_config
@@ -550,134 +535,257 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod win32 {
     use super::*;
+    use crate::win32_util::x86::{load_dll_altered_search, OwnerOnlySecurity};
     use crystal_ipc::zeroize_byte_slice;
-    use std::ffi::{c_void, OsStr};
-    use std::os::windows::ffi::OsStrExt;
+    use std::ffi::{c_void, CStr, CString};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, GENERIC_ALL, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
     };
-    use windows_sys::Win32::Security::{
-        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
-        InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser, ACL,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{
-        LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
-    };
+    use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualQuery, FILE_MAP_ALL_ACCESS,
-        MEMORY_BASIC_INFORMATION, PAGE_READWRITE,
+        CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualProtect, VirtualQuery,
+        FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+        PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateMutexA, GetCurrentProcess, OpenProcessToken, ReleaseMutex, WaitForSingleObject,
+        CreateEventA, CreateMutexA, GetCurrentProcess, GetCurrentProcessId, ReleaseMutex,
+        ResetEvent, WaitForSingleObject,
     };
 
-    const ACL_REVISION: u32 = 2;
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
-
     const MMF_NAME: &[u8] = b"WindowerMMFSettingsHandler\0";
+    const SIGNAL_EVENT_NAME: &[u8] = b"windower.signal-injection\0";
     const LOCK_NAME: &[u8] = b"Local\\CrystalWindowerMmfLock\0";
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
 
-    /// Self-contained current-user-SID-only `SECURITY_ATTRIBUTES` builder for Win32 named objects
-    /// (`CreateMutex*`, `CreateFileMapping*`), preventing cross-user or untrusted SID squatting.
-    pub struct OwnerOnlySecurity {
-        _token_buf: Vec<u8>,
-        _acl_buf: Vec<u8>,
-        _sd: Box<SECURITY_DESCRIPTOR>,
-        pub attrs: SECURITY_ATTRIBUTES,
+    type FnOpenFileMappingA = unsafe extern "system" fn(u32, i32, *const u8) -> HANDLE;
+    type FnCreateEventA =
+        unsafe extern "system" fn(*const c_void, i32, i32, *const u8) -> HANDLE;
+
+    static WINDOWER_REDIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
+    static ORIG_OPEN_FILE_MAPPING_A_CONT: AtomicUsize = AtomicUsize::new(0);
+    static ORIG_CREATE_EVENT_A_CONT: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe fn maybe_redirect_ansi_name(
+        name: *const u8,
+        mapper: fn(&str, u32) -> Option<String>,
+    ) -> Option<CString> {
+        if !WINDOWER_REDIRECT_ACTIVE.load(Ordering::Acquire) || name.is_null() {
+            return None;
+        }
+        let raw = unsafe { CStr::from_ptr(name as *const i8).to_string_lossy() };
+        mapper(&raw, unsafe { GetCurrentProcessId() }).and_then(|s| CString::new(s).ok())
     }
 
-    impl OwnerOnlySecurity {
-        pub unsafe fn current_user() -> Option<Self> {
+    unsafe extern "system" fn hook_open_file_mapping_a(
+        desired_access: u32,
+        inherit_handle: i32,
+        name: *const u8,
+    ) -> HANDLE {
+        let orig = ORIG_OPEN_FILE_MAPPING_A_CONT.load(Ordering::Acquire);
+        if orig == 0 {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let f: FnOpenFileMappingA = std::mem::transmute(orig);
+            let redir = maybe_redirect_ansi_name(name, open_file_mapping_a_redirect);
+            let eff = redir.as_ref().map_or(name, |c| c.as_ptr().cast::<u8>());
+            f(desired_access, inherit_handle, eff)
+        }
+    }
+
+    unsafe extern "system" fn hook_create_event_a(
+        attrs: *const c_void,
+        manual_reset: i32,
+        initial_state: i32,
+        name: *const u8,
+    ) -> HANDLE {
+        let orig = ORIG_CREATE_EVENT_A_CONT.load(Ordering::Acquire);
+        if orig == 0 {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let f: FnCreateEventA = std::mem::transmute(orig);
+            let redir = maybe_redirect_ansi_name(name, create_event_a_redirect);
+            let eff = redir.as_ref().map_or(name, |c| c.as_ptr().cast::<u8>());
+            f(attrs, manual_reset, initial_state, eff)
+        }
+    }
+
+    /// Resolve a `KERNEL32.dll` export, following one `FF 25 <imm32>` indirect-JMP forwarder stub
+    /// into `KERNELBASE.dll` when present, and verify the Microsoft 2-byte `mov edi, edi` hot-patch
+    /// prologue before installing a narrow atomic detour.
+    unsafe fn resolve_hotpatch_target(proc_name: &CStr) -> Option<*mut u8> {
+        unsafe {
+            let k32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+            if k32.is_null() {
+                return None;
+            }
+            let mut ptr = GetProcAddress(k32, proc_name.as_ptr().cast())? as *mut u8;
+            // Follow a single `FF 25 <ptr>` IAT forwarder stub if `kernel32` forwards directly.
+            if crate::iat::is_readable_range(ptr, 6) && *ptr == 0xFF && *ptr.add(1) == 0x25 {
+                let slot_va = (ptr.add(2) as *const u32).read_unaligned() as usize;
+                if crate::iat::is_readable_range(slot_va as *const u8, 4) {
+                    let target = (slot_va as *const usize).read_unaligned();
+                    if target >= 0x0001_0000 {
+                        ptr = target as *mut u8;
+                    }
+                }
+            }
+            if (ptr as usize) < 0x0001_0005 || ((ptr as usize) & 1) != 0 {
+                return None;
+            }
+            if !crate::iat::is_readable_range(ptr.sub(5), 7) {
+                return None;
+            }
+            let mut probe = [0u8; 7];
+            std::ptr::copy_nonoverlapping(ptr.sub(5), probe.as_mut_ptr(), 7);
+            can_hotpatch_prologue(&probe).then_some(ptr)
+        }
+    }
+
+    struct HotPatchSlot {
+        target: *mut u8,
+    }
+
+    impl HotPatchSlot {
+        unsafe fn install(
+            target: *mut u8,
+            detour: *const c_void,
+            cont_slot: &AtomicUsize,
+        ) -> Option<Self> {
             unsafe {
-                let mut token: HANDLE = std::ptr::null_mut();
-                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
-                    || token.is_null()
+                let sled = target.sub(5);
+                let rel_isize = (detour as isize).wrapping_sub(target as isize);
+                let rel = i32::try_from(rel_isize).ok()?;
+                let mut old_prot = 0u32;
+                if VirtualProtect(sled.cast(), 7, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
+                    return None;
+                }
+                // Publish continuation (`target + 2`, right past `mov edi, edi`) BEFORE arming JMP.
+                cont_slot.store(target.add(2) as usize, Ordering::Release);
+
+                // Write 5-byte `E9 rel32` into the unused sled first, then atomically flip `8B FF`
+                // -> `EB F9` (`jmp short -7`) in a single aligned 16-bit atomic store.
+                let mut jmp5 = [0u8; 5];
+                jmp5[0] = 0xE9;
+                jmp5[1..5].copy_from_slice(&rel.to_le_bytes());
+                std::ptr::copy_nonoverlapping(jmp5.as_ptr(), sled, 5);
+                let entry_atomic = AtomicU16::from_ptr(target.cast::<u16>());
+                entry_atomic.store(u16::from_le_bytes([0xEB, 0xF9]), Ordering::SeqCst);
+
+                let _ = FlushInstructionCache(GetCurrentProcess(), sled.cast(), 7);
+                let _ = VirtualProtect(sled.cast(), 7, old_prot, &mut old_prot);
+                Some(Self { target })
+            }
+        }
+    }
+
+    impl Drop for HotPatchSlot {
+        fn drop(&mut self) {
+            unsafe {
+                let mut old_prot = 0u32;
+                if VirtualProtect(self.target.cast(), 2, PAGE_EXECUTE_READWRITE, &mut old_prot) != 0
                 {
-                    return None;
+                    // Atomically restore `8B FF` (`mov edi, edi`). Leave the 5-byte sled intact so
+                    // any hypothetical thread already at `target - 5` reaches the static detour,
+                    // observes `WINDOWER_REDIRECT_ACTIVE == false`, and tail-calls `target + 2`.
+                    let entry_atomic = AtomicU16::from_ptr(self.target.cast::<u16>());
+                    entry_atomic.store(u16::from_le_bytes([0x8B, 0xFF]), Ordering::SeqCst);
+                    let _ = FlushInstructionCache(GetCurrentProcess(), self.target.cast(), 2);
+                    let _ = VirtualProtect(self.target.cast(), 2, old_prot, &mut old_prot);
                 }
-                let mut needed = 0u32;
-                let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-                if needed == 0 || needed > 4096 {
-                    CloseHandle(token);
-                    return None;
-                }
-                let mut token_buf = vec![0u8; needed as usize];
-                let ok = GetTokenInformation(
-                    token,
-                    TokenUser,
-                    token_buf.as_mut_ptr() as *mut c_void,
-                    needed,
-                    &mut needed,
-                );
-                CloseHandle(token);
-                if ok == 0 {
-                    return None;
-                }
-                let tu = &*(token_buf.as_ptr() as *const TOKEN_USER);
-                let sid = tu.User.Sid;
-                if sid.is_null() || IsValidSid(sid) == 0 {
-                    return None;
-                }
-                let sid_len = GetLengthSid(sid) as usize;
-                let acl_len = (std::mem::size_of::<ACL>() + 16 + sid_len + 7) & !7;
-                let mut acl_buf = vec![0u8; acl_len];
-                let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
-                if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0 {
-                    return None;
-                }
-                if AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sid) == 0 {
-                    return None;
-                }
-                let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(std::mem::zeroed());
-                if InitializeSecurityDescriptor(
-                    (&mut *sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>(),
-                    SECURITY_DESCRIPTOR_REVISION,
-                ) == 0
-                {
-                    return None;
-                }
-                if SetSecurityDescriptorDacl(
-                    (&mut *sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>(),
-                    1,
-                    acl_ptr,
-                    0,
-                ) == 0
-                {
-                    return None;
-                }
-                let attrs = SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: (&mut *sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>(),
-                    bInheritHandle: 0,
-                };
+            }
+        }
+    }
+
+    struct WindowerRedirectGuard {
+        _open_mmf: HotPatchSlot,
+        _create_evt: HotPatchSlot,
+    }
+
+    impl WindowerRedirectGuard {
+        unsafe fn try_install() -> Option<Self> {
+            unsafe {
+                let open_target = resolve_hotpatch_target(c"OpenFileMappingA")?;
+                let event_target = resolve_hotpatch_target(c"CreateEventA")?;
+                let open_mmf = HotPatchSlot::install(
+                    open_target,
+                    hook_open_file_mapping_a as *const c_void,
+                    &ORIG_OPEN_FILE_MAPPING_A_CONT,
+                )?;
+                let create_evt = HotPatchSlot::install(
+                    event_target,
+                    hook_create_event_a as *const c_void,
+                    &ORIG_CREATE_EVENT_A_CONT,
+                )?;
                 Some(Self {
-                    _token_buf: token_buf,
-                    _acl_buf: acl_buf,
-                    _sd: sd,
-                    attrs,
+                    _open_mmf: open_mmf,
+                    _create_evt: create_evt,
                 })
             }
         }
+    }
 
-        pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
-            &self.attrs as *const SECURITY_ATTRIBUTES
+    impl Drop for WindowerRedirectGuard {
+        fn drop(&mut self) {
+            WINDOWER_REDIRECT_ACTIVE.store(false, Ordering::Release);
         }
     }
 
     /// Marker guard retained by `com.rs` after Windower `Hook.dll` attaches.
-    /// (`Hook.dll` copies all `0xA4C4` bytes synchronously inside `DllMain` and closes its handle,
-    /// so we scrub and close `"WindowerMMFSettingsHandler"` immediately inside the mutex critical
-    /// section to eliminate session-long shared-memory exposure.)
+    /// (`Hook.dll`'s init thread copies all `0xA4C4` bytes asynchronously after `DllMain` returns,
+    /// closes its handle, installs its detours, and signals `"windower.signal-injection"`. We wait
+    /// for that event before scrubbing and closing `"WindowerMMFSettingsHandler"` inside the mutex
+    /// critical section so zero race or session-long shared-memory exposure can occur.)
     pub struct WindowerMmfGuard {
         _attached: (),
     }
 
+    struct MmfCleanupGuard {
+        lock: HANDLE,
+        mapping: HANDLE,
+        view: MEMORY_MAPPED_VIEW_ADDRESS,
+        zeroize_len: usize,
+        signal_evt: HANDLE,
+    }
+
+    impl Drop for MmfCleanupGuard {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.signal_evt.is_null() {
+                    CloseHandle(self.signal_evt);
+                }
+                if !self.view.Value.is_null() {
+                    if self.zeroize_len > 0 {
+                        zeroize_byte_slice(std::slice::from_raw_parts_mut(
+                            self.view.Value as *mut u8,
+                            self.zeroize_len,
+                        ));
+                    }
+                    UnmapViewOfFile(self.view);
+                }
+                if !self.mapping.is_null() {
+                    CloseHandle(self.mapping);
+                }
+                if !self.lock.is_null() {
+                    ReleaseMutex(self.lock);
+                    CloseHandle(self.lock);
+                }
+            }
+        }
+    }
+
     impl WindowerMmfGuard {
-        /// Publish `WindowerSettingsMmf` into `"WindowerMMFSettingsHandler"`, load `Hook.dll`,
-        /// and immediately scrub + close the shared mapping while holding `Local\CrystalWindowerMmfLock`.
+        /// Publish `WindowerSettingsMmf` and load `Hook.dll` in parallel across multibox windows.
+        ///
+        /// First attempts a narrow pre-`LoadLibraryExW` `OpenFileMappingA`/`CreateEventA` redirect
+        /// rewriting ONLY `"WindowerMMFSettingsHandler"` and `"windower.signal-injection"` to
+        /// per-PID `Local\CrystalWindowerMmf::{pid}` / `Local\CrystalWindowerSig::{pid}` objects
+        /// (zero global lock serialization!). If the OS prologue cannot be hot-patched cleanly,
+        /// falls back to the serialized `Local\CrystalWindowerMmfLock` path automatically.
         pub unsafe fn publish_and_load_hook(
             hook_dll: &Path,
             mmf: &WindowerSettingsMmf,
@@ -689,21 +797,39 @@ pub mod win32 {
                     .as_ref()
                     .map_or(std::ptr::null(), |s| s.as_ptr() as *const _);
 
-                let lock = CreateMutexA(sec_ptr, 0, LOCK_NAME.as_ptr());
-                if lock.is_null() {
-                    return Err("CreateMutexA(Local\\CrystalWindowerMmfLock) failed".into());
-                }
-                let wait_rc = WaitForSingleObject(lock, 5_000);
-                if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
-                    CloseHandle(lock);
-                    return Err(format!(
-                        "Timed out acquiring Local\\CrystalWindowerMmfLock (rc=0x{wait_rc:08X})"
-                    ));
-                }
-
-                let release_lock = |l: HANDLE| {
-                    ReleaseMutex(l);
-                    CloseHandle(l);
+                let mut cleanup = MmfCleanupGuard {
+                    lock: std::ptr::null_mut(),
+                    mapping: std::ptr::null_mut(),
+                    view: MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() },
+                    zeroize_len: 0,
+                    signal_evt: std::ptr::null_mut(),
+                };
+                let redirect_guard = WindowerRedirectGuard::try_install();
+                let (mmf_name_cstr, signal_name_cstr) = if redirect_guard.is_some() {
+                    let pid = GetCurrentProcessId();
+                    (
+                        CString::new(per_pid_mmf_name(pid))
+                            .map_err(|_| "Invalid per-PID Windower MMF name".to_string())?,
+                        CString::new(per_pid_signal_name(pid))
+                            .map_err(|_| "Invalid per-PID Windower signal name".to_string())?,
+                    )
+                } else {
+                    let lock = CreateMutexA(sec_ptr, 0, LOCK_NAME.as_ptr());
+                    if lock.is_null() {
+                        return Err("CreateMutexA(Local\\CrystalWindowerMmfLock) failed".into());
+                    }
+                    let wait_rc = WaitForSingleObject(lock, 30_000);
+                    if wait_rc != WAIT_OBJECT_0 && wait_rc != WAIT_ABANDONED {
+                        CloseHandle(lock);
+                        return Err(format!(
+                            "Timed out acquiring Local\\CrystalWindowerMmfLock (rc=0x{wait_rc:08X})"
+                        ));
+                    }
+                    cleanup.lock = lock;
+                    (
+                        CString::from_vec_with_nul(MMF_NAME.to_vec()).expect("static MMF name"),
+                        CString::from_vec_with_nul(SIGNAL_EVENT_NAME.to_vec()).expect("static sig name"),
+                    )
                 };
 
                 let mapping = CreateFileMappingA(
@@ -712,70 +838,70 @@ pub mod win32 {
                     PAGE_READWRITE,
                     0,
                     mmf_size as u32,
-                    MMF_NAME.as_ptr(),
+                    mmf_name_cstr.as_ptr().cast::<u8>(),
                 );
                 let mapping_err = GetLastError();
                 if mapping.is_null() {
-                    release_lock(lock);
-                    return Err("CreateFileMappingA(WindowerMMFSettingsHandler) failed".into());
+                    return Err(format!("CreateFileMappingA({}) failed", mmf_name_cstr.to_string_lossy()));
                 }
+                cleanup.mapping = mapping;
                 if mapping_err == ERROR_ALREADY_EXISTS {
-                    CloseHandle(mapping);
-                    release_lock(lock);
-                    return Err(
-                        "WindowerMMFSettingsHandler already exists (refusing untrusted/concurrent shared-memory collision)"
-                            .into(),
-                    );
+                    return Err(format!(
+                        "{} already exists (refusing untrusted/concurrent shared-memory collision)",
+                        mmf_name_cstr.to_string_lossy()
+                    ));
                 }
 
                 let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, mmf_size);
                 if view.Value.is_null() {
-                    CloseHandle(mapping);
-                    release_lock(lock);
-                    return Err("MapViewOfFile(WindowerMMFSettingsHandler) failed".into());
+                    return Err(format!("MapViewOfFile({}) failed", mmf_name_cstr.to_string_lossy()));
                 }
+                cleanup.view = view;
 
                 let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
-                let queried = VirtualQuery(
-                    view.Value,
-                    &mut mbi,
-                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-                );
-                if queried == 0 || mbi.RegionSize < mmf_size {
-                    UnmapViewOfFile(view);
-                    CloseHandle(mapping);
-                    release_lock(lock);
+                if VirtualQuery(view.Value, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) == 0
+                    || mbi.RegionSize < mmf_size
+                {
                     return Err("WindowerMMFSettingsHandler region smaller than expected 0xA4C4 bytes".into());
                 }
 
-                std::ptr::copy_nonoverlapping(
-                    mmf as *const WindowerSettingsMmf as *const u8,
-                    view.Value as *mut u8,
-                    mmf_size,
-                );
+                std::ptr::copy_nonoverlapping(mmf as *const WindowerSettingsMmf as *const u8, view.Value as *mut u8, mmf_size);
+                cleanup.zeroize_len = mmf_size;
 
-                // Keep `view` live across `LoadLibraryExW` (`Hook.dll` copies all `0xA4C4` bytes in `DllMain`),
-                // then volatile-zeroize and close `mapping` BEFORE releasing `Local\CrystalWindowerMmfLock`.
-                let wide_hook: Vec<u16> = OsStr::new(hook_dll)
-                    .encode_wide()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let h_hook = LoadLibraryExW(
-                    wide_hook.as_ptr(),
-                    std::ptr::null_mut(),
-                    LOAD_WITH_ALTERED_SEARCH_PATH,
-                );
+                // Arm the handshake event BEFORE enabling redirect and loading `Hook.dll`.
+                // `Hook.dll`'s `DllMain` spawns an init thread that reads the MMF asynchronously
+                // AFTER `LoadLibraryExW` returns, installs its detours, and signals the event.
+                cleanup.signal_evt = CreateEventA(sec_ptr, 0, 0, signal_name_cstr.as_ptr().cast::<u8>());
+                if !cleanup.signal_evt.is_null() {
+                    let _ = ResetEvent(cleanup.signal_evt);
+                }
+                if redirect_guard.is_some() {
+                    WINDOWER_REDIRECT_ACTIVE.store(true, Ordering::Release);
+                }
 
-                let mapped_slice = std::slice::from_raw_parts_mut(view.Value as *mut u8, mmf_size);
-                zeroize_byte_slice(mapped_slice);
-                UnmapViewOfFile(view);
-                CloseHandle(mapping);
-                release_lock(lock);
+                let h_hook = load_dll_altered_search(hook_dll);
+                let mut signal_timed_out = false;
+                if !h_hook.is_null() {
+                    if !cleanup.signal_evt.is_null() {
+                        signal_timed_out = WaitForSingleObject(cleanup.signal_evt, 10_000) != WAIT_OBJECT_0;
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                }
+
+                // Disable redirect first, then scrub/unmap MMF and release lock via RAII drop.
+                drop(redirect_guard);
+                drop(cleanup);
 
                 if h_hook.is_null() {
                     return Err(format!("LoadLibraryExW('{}') failed", hook_dll.display()));
                 }
-
+                if signal_timed_out {
+                    return Err(
+                        "Timed out waiting for Windower Hook.dll (windower.signal-injection) to finish reading settings"
+                            .into(),
+                    );
+                }
                 Ok((Self { _attached: () }, h_hook))
             }
         }
@@ -946,8 +1072,17 @@ mod tests {
                 ashita_ini: None,
                 wrapper: crystal_ipc::GraphicsWrapper::Native,
                 eco: crystal_ipc::EcoMode::Full,
+                eco_policy: crystal_ipc::EcoPolicy::default(),
+                asset_pool: crystal_ipc::AssetPoolSize::Stock,
+                native_fps: crystal_ipc::NativeFpsMode::Off,
+                anisotropic_filtering: crystal_ipc::AnisoMode::Off,
+                ultrawide_aspect: false,
+                zero_dsp_mute: true,
+                crash_minidumps: true,
+                crash_dir: None,
                 virtual_config: crystal_ipc::VirtualGameConfig::default(),
                 retail_auth: None,
+                private_session: None,
                 auto_login_slot: None,
                 block_unfocused_pad: false,
                 mute_in_background: false,
@@ -978,5 +1113,49 @@ mod tests {
         assert_eq!(mmf.borderless, 0);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_pid_windower_redirect_rewrites_only_exact_hook_names() {
+        assert_eq!(per_pid_mmf_name(1234), "Local\\CrystalWindowerMmf::1234");
+        assert_eq!(per_pid_signal_name(1234), "Local\\CrystalWindowerSig::1234");
+
+        assert_eq!(
+            open_file_mapping_a_redirect("WindowerMMFSettingsHandler", 9001),
+            Some("Local\\CrystalWindowerMmf::9001".into())
+        );
+        assert_eq!(
+            open_file_mapping_a_redirect("windowermmfsettingshandler", 9001),
+            None
+        );
+        assert_eq!(
+            open_file_mapping_a_redirect("Local\\CrystalWindowerMmf::9001", 9001),
+            None
+        );
+        assert_eq!(open_file_mapping_a_redirect("OtherMapping", 9001), None);
+
+        assert_eq!(
+            create_event_a_redirect("windower.signal-injection", 9001),
+            Some("Local\\CrystalWindowerSig::9001".into())
+        );
+        assert_eq!(
+            create_event_a_redirect("Windower.Signal-Injection", 9001),
+            None
+        );
+        assert_eq!(
+            create_event_a_redirect("Local\\CrystalWindowerSig::9001", 9001),
+            None
+        );
+        assert_eq!(create_event_a_redirect("SomeOtherEvent", 9001), None);
+    }
+
+    #[test]
+    fn hotpatch_prologue_detector_accepts_nop_and_int3_sleds_only() {
+        assert!(can_hotpatch_prologue(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x8B, 0xFF]));
+        assert!(can_hotpatch_prologue(&[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0x8B, 0xFF]));
+        // Already hooked or non-hotpatchable function -> falls back safely to mutex lock.
+        assert!(!can_hotpatch_prologue(&[0xE9, 0x11, 0x22, 0x33, 0x44, 0xEB, 0xF9]));
+        assert!(!can_hotpatch_prologue(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x55, 0x8B]));
+        assert!(!can_hotpatch_prologue(&[0x90, 0xCC, 0x90, 0x90, 0x90, 0x8B, 0xFF]));
     }
 }

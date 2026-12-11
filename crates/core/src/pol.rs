@@ -102,15 +102,15 @@ impl PolHeader {
             return Err(PolError::TruncatedHeader);
         }
         Ok(Self {
-            magic: u32::from_le_bytes(src[0..4].try_into().unwrap()),
+            magic: u32::from_le_bytes([src[0], src[1], src[2], src[3]]),
             version: src[4],
             proto: src[5],
-            opcode: u16::from_le_bytes(src[6..8].try_into().unwrap()),
-            total_len: u16::from_le_bytes(src[8..10].try_into().unwrap()),
-            sub_id: u16::from_le_bytes(src[10..12].try_into().unwrap()),
-            session_id: u32::from_le_bytes(src[12..16].try_into().unwrap()),
-            reserved: u32::from_le_bytes(src[16..20].try_into().unwrap()),
-            checksum: u32::from_le_bytes(src[20..24].try_into().unwrap()),
+            opcode: u16::from_le_bytes([src[6], src[7]]),
+            total_len: u16::from_le_bytes([src[8], src[9]]),
+            sub_id: u16::from_le_bytes([src[10], src[11]]),
+            session_id: u32::from_le_bytes([src[12], src[13], src[14], src[15]]),
+            reserved: u32::from_le_bytes([src[16], src[17], src[18], src[19]]),
+            checksum: u32::from_le_bytes([src[20], src[21], src[22], src[23]]),
         })
     }
 }
@@ -160,8 +160,10 @@ fn additive_dword_sum(buf: &[u8]) -> u32 {
 
 /// Stretch a 16-byte key identically to `polcore!sub_100082F0`.
 pub fn stretch_pol_key(key: [u8; 16]) -> [u8; 16] {
-    let v9_0 = u32::from_le_bytes(key[0..4].try_into().unwrap());
-    let v10 = u64::from_le_bytes(key[8..16].try_into().unwrap());
+    let v9_0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+    let v10 = u64::from_le_bytes([
+        key[8], key[9], key[10], key[11], key[12], key[13], key[14], key[15],
+    ]);
 
     let hi = (v9_0.wrapping_shl(18)) as u64;
     let v6 = (v10 >> 14) | (hi << 32);
@@ -202,10 +204,10 @@ impl PolCipher {
     ) -> Self {
         let stretched = stretch_pol_key(key);
         let kw = [
-            u32::from_le_bytes(stretched[0..4].try_into().unwrap()),
-            u32::from_le_bytes(stretched[4..8].try_into().unwrap()),
-            u32::from_le_bytes(stretched[8..12].try_into().unwrap()),
-            u32::from_le_bytes(stretched[12..16].try_into().unwrap()),
+            u32::from_le_bytes([stretched[0], stretched[1], stretched[2], stretched[3]]),
+            u32::from_le_bytes([stretched[4], stretched[5], stretched[6], stretched[7]]),
+            u32::from_le_bytes([stretched[8], stretched[9], stretched[10], stretched[11]]),
+            u32::from_le_bytes([stretched[12], stretched[13], stretched[14], stretched[15]]),
         ];
 
         let mut p = [0u32; 32];
@@ -310,8 +312,8 @@ impl PolCipher {
         }
         let (mut iv_l, mut iv_r) = POL_CBC_IV;
         for chunk in buf.as_chunks_mut::<8>().0 {
-            let p_l = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let p_r = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let p_l = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let p_r = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let (ks_l, ks_r) = self.encrypt_block(iv_l, iv_r);
             let c_l = p_l ^ ks_l;
             let c_r = p_r ^ ks_r;
@@ -329,8 +331,8 @@ impl PolCipher {
         }
         let (mut iv_l, mut iv_r) = POL_CBC_IV;
         for chunk in buf.as_chunks_mut::<8>().0 {
-            let c_l = u32::from_le_bytes(chunk[0..4].try_into().unwrap());
-            let c_r = u32::from_le_bytes(chunk[4..8].try_into().unwrap());
+            let c_l = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            let c_r = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
             let (ks_l, ks_r) = self.encrypt_block(iv_l, iv_r);
             let p_l = c_l ^ ks_l;
             let p_r = c_r ^ ks_r;

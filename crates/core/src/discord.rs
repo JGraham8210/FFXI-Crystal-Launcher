@@ -43,6 +43,8 @@ pub struct PresenceSnapshot {
     pub running_accounts: usize,
     pub active_label: Option<String>,
     pub privacy_mode: bool,
+    /// Unix timestamp (seconds) when the current active play session began (`None` when idle).
+    pub session_start_unix: Option<u64>,
 }
 
 impl PresenceSnapshot {
@@ -82,8 +84,8 @@ pub fn decode_ipc_frame<R: Read + ?Sized>(
 ) -> std::io::Result<(u32, serde_json::Value)> {
     let mut hdr = [0u8; 8];
     reader.read_exact(&mut hdr)?;
-    let op = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-    let len = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
+    let op = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+    let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
     if len > 256 * 1024 {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -100,20 +102,26 @@ pub fn decode_ipc_frame<R: Read + ?Sized>(
 /// Build the `SET_ACTIVITY` JSON payload for Discord IPC.
 pub fn build_set_activity_payload(pid: u32, snap: &PresenceSnapshot) -> serde_json::Value {
     let (details, state) = snap.format_lines();
+    let mut activity = json!({
+        "details": details,
+        "state": state,
+        "assets": {
+            "large_image": "crystal",
+            "large_text": "Crystal Launcher",
+            "small_image": "ffxi",
+            "small_text": "FINAL FANTASY XI"
+        }
+    });
+    if snap.running_accounts > 0
+        && let Some(start) = snap.session_start_unix
+    {
+        activity["timestamps"] = json!({ "start": start });
+    }
     json!({
         "cmd": "SET_ACTIVITY",
         "args": {
             "pid": pid,
-            "activity": {
-                "details": details,
-                "state": state,
-                "assets": {
-                    "large_image": "crystal",
-                    "large_text": "Crystal Launcher",
-                    "small_image": "ffxi",
-                    "small_text": "FINAL FANTASY XI"
-                }
-            }
+            "activity": activity
         },
         "nonce": format!("crystal-{pid}")
     })
@@ -222,14 +230,6 @@ fn send_activity_on_stream(stream: &mut dyn IpcStream, snap: &PresenceSnapshot) 
     }
 }
 
-/// Best-effort single-shot presence probe/publish (verifies `READY` before reporting success).
-pub fn try_publish_presence(app_id: &str, snap: &PresenceSnapshot) -> bool {
-    let Some(mut stream) = connect_authenticated_ipc(app_id) else {
-        return false;
-    };
-    send_activity_on_stream(&mut *stream, snap)
-}
-
 enum DiscordWorkerCmd {
     Update(PresenceSnapshot),
     Disable,
@@ -268,10 +268,14 @@ impl DiscordRpcWorker {
 
                     match cmd_rx.recv_timeout(timeout) {
                         Ok(DiscordWorkerCmd::Update(mut snap)) => {
+                            let mut disabled = false;
                             // Coalesce bursty state updates to the newest snapshot.
                             while let Ok(next) = cmd_rx.try_recv() {
                                 match next {
-                                    DiscordWorkerCmd::Update(newer) => snap = newer,
+                                    DiscordWorkerCmd::Update(newer) => {
+                                        snap = newer;
+                                        disabled = false;
+                                    }
                                     DiscordWorkerCmd::Disable => {
                                         conn = None;
                                         desired = None;
@@ -279,15 +283,11 @@ impl DiscordRpcWorker {
                                             last_status = DiscordStatus::Disabled;
                                             let _ = status_tx.send(DiscordStatus::Disabled);
                                         }
-                                        snap = PresenceSnapshot {
-                                            running_accounts: usize::MAX,
-                                            active_label: None,
-                                            privacy_mode: true,
-                                        };
+                                        disabled = true;
                                     }
                                 }
                             }
-                            if snap.running_accounts == usize::MAX {
+                            if disabled {
                                 continue;
                             }
                             desired = Some(snap);
@@ -361,17 +361,46 @@ mod tests {
             running_accounts: 2,
             active_label: Some("MainCharacter - Asura".into()),
             privacy_mode: true,
+            session_start_unix: Some(1_700_000_000),
         };
         let payload = build_set_activity_payload(1234, &snap);
         let serialized = payload.to_string();
         assert!(!serialized.contains("MainCharacter"));
         assert!(serialized.contains("Exploring Vana'diel"));
+        assert_eq!(
+            payload["args"]["activity"]["timestamps"]["start"],
+            json!(1_700_000_000u64)
+        );
 
         let wire = encode_ipc_frame(DISCORD_OP_FRAME, &payload);
         let mut cursor = Cursor::new(wire);
         let (op, decoded) = decode_ipc_frame(&mut cursor).unwrap();
         assert_eq!(op, DISCORD_OP_FRAME);
         assert_eq!(decoded["cmd"], "SET_ACTIVITY");
+        assert_eq!(
+            decoded["args"]["activity"]["timestamps"]["start"],
+            json!(1_700_000_000u64)
+        );
+
+        // Idle presence (0 running accounts) must omit timestamps even if a stale value was passed.
+        let idle = PresenceSnapshot {
+            running_accounts: 0,
+            active_label: None,
+            privacy_mode: false,
+            session_start_unix: Some(1_700_000_000),
+        };
+        let idle_payload = build_set_activity_payload(1234, &idle);
+        assert!(idle_payload["args"]["activity"].get("timestamps").is_none());
+
+        // Active session with `session_start_unix: None` omits timestamps cleanly.
+        let active_no_ts = PresenceSnapshot {
+            running_accounts: 1,
+            active_label: Some("Main".into()),
+            privacy_mode: false,
+            session_start_unix: None,
+        };
+        let no_ts_payload = build_set_activity_payload(1234, &active_no_ts);
+        assert!(no_ts_payload["args"]["activity"].get("timestamps").is_none());
 
         // Verify READY check rejects DISCORD_OP_CLOSE / error payloads
         assert!(is_ready_handshake_response(

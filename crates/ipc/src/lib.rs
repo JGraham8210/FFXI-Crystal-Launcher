@@ -1,3 +1,5 @@
+pub mod events;
+pub mod private_types;
 pub mod types;
 pub mod wire;
 
@@ -37,6 +39,7 @@ mod tests {
                 &mut stream,
                 &HostEvent::Hello {
                     supports_friend_roster: true,
+                    supports_eco_policy: true,
                     pid: 4242,
                     wine_version: None,
                     reattach_port: Some(55123),
@@ -59,6 +62,7 @@ mod tests {
             evt,
             HostEvent::Hello {
                 supports_friend_roster: true,
+                supports_eco_policy: true,
                 pid: 4242,
                 wine_version: None,
                 reattach_port: Some(55123),
@@ -111,6 +115,14 @@ mod tests {
             ashita_ini: None,
             wrapper: GraphicsWrapper::DxvkD3d8,
             eco: EcoMode::default_ghost(),
+            eco_policy: EcoPolicy::default(),
+            asset_pool: AssetPoolSize::Gb1,
+            native_fps: NativeFpsMode::Fps60SafeCutscenes,
+            anisotropic_filtering: AnisoMode::X16,
+            ultrawide_aspect: true,
+            zero_dsp_mute: true,
+            crash_minidumps: true,
+            crash_dir: Some(r"C:\Crystal\crashes".into()),
             auto_login_slot: Some(1),
             prevent_idle_priority: true,
             block_unfocused_pad: false,
@@ -119,19 +131,76 @@ mod tests {
             keep_signed_in: false,
             virtual_config: VirtualGameConfig::default(),
             retail_auth: None,
+            private_session: None,
         };
+        let mut sample_private_launch = sample_launch.clone();
+        sample_private_launch.target = ServerTarget::LandSandBoat {
+            name: "LocalLSB".into(),
+            host: "127.0.0.1".into(),
+            auth_port: 54231,
+            data_port: 54230,
+            view_port: 54001,
+            tls: true,
+            hairpin: true,
+            fingerprint_sha256: None,
+        };
+        sample_private_launch.private_session = Some(PrivateSessionSpec {
+            account_id: 1001,
+            session_hash: [0x7E; 16],
+            resolved_server_ip: [127, 0, 0, 1],
+            local_view_port: 54111,
+            hairpin: true,
+        });
         let cmds = vec![
             HostCommand::Park(Box::new(sample_park)),
             HostCommand::Launch(Box::new(sample_launch.clone())),
+            HostCommand::Launch(Box::new(sample_private_launch)),
             HostCommand::StartGame(Box::new(sample_launch)),
+            HostCommand::SpawnSibling {
+                request_id: 42,
+                exe: r"C:\POL\pol.exe".into(),
+                args: vec!["--flag".into()],
+                cwd: r"C:\POL".into(),
+                env: vec![("CRYSTAL_IPC_ADDR".into(), "127.0.0.1:41234".into())],
+            },
             HostCommand::ReadFriendRoster,
             HostCommand::SignOut,
             HostCommand::SetKeepSignedIn { enabled: true },
             HostCommand::SubmitOtp { code: "123456".into() },
+            HostCommand::SubmitDeferredSqexAuth {
+                se_id: "adventurer".into(),
+                se_password: "SePassword".into(),
+                otp: Some("654321".into()),
+            },
+            HostCommand::SubmitDeferredSqexAuth {
+                se_id: "adventurer".into(),
+                se_password: "SePassword".into(),
+                otp: None,
+            },
             HostCommand::SetEcoMode(EcoMode::Full),
             HostCommand::SetEcoMode(EcoMode::default_eco()),
             HostCommand::SetEcoMode(EcoMode::default_zero_gpu()),
             HostCommand::SetEcoMode(EcoMode::default_ghost()),
+            HostCommand::SetEcoPolicy(EcoPolicy {
+                foreground_fps_cap: Some(144),
+                zero_gpu_peek_x10: 10,
+                uncap_cutscenes: true,
+                zone_fps_cap: Some(60),
+                hover_to_peek: true,
+                cpu_render_skip: true,
+                trim_ghost_memory: true,
+            }),
+            HostCommand::SetNativeFps {
+                mode: NativeFpsMode::Off,
+            },
+            HostCommand::SetNativeFps {
+                mode: NativeFpsMode::Fps60SafeCutscenes,
+            },
+            HostCommand::SetNativeFps {
+                mode: NativeFpsMode::Fps60All,
+            },
+            HostCommand::ReconnectController,
+            HostCommand::SetMuteInBackground { enabled: true },
             HostCommand::SetExternalFocus { focused: None },
             HostCommand::SetExternalFocus { focused: Some(false) },
             HostCommand::SetExternalFocus { focused: Some(true) },
@@ -167,15 +236,30 @@ mod tests {
         let events = vec![
             HostEvent::Hello {
                 supports_friend_roster: true,
+                supports_eco_policy: true,
                 pid: 1234,
                 wine_version: Some("10.0".into()),
                 reattach_port: Some(45000),
                 reattach_token: None,
                 start_time: 99,
             },
+            HostEvent::Stage(RuntimeStage::WaitingTotpWindow),
             HostEvent::Stage(RuntimeStage::InGame { zone: None }),
             HostEvent::Stage(RuntimeStage::Characters { slot: 1, total: 3 }),
             HostEvent::NeedOtp,
+            HostEvent::ReadyForSqexAuth,
+            HostEvent::SiblingSpawnResult {
+                request_id: 42,
+                ok: true,
+                pid: Some(9001),
+                error: None,
+            },
+            HostEvent::SiblingSpawnResult {
+                request_id: 43,
+                ok: false,
+                pid: None,
+                error: Some("CreateProcessW failed (2)".into()),
+            },
             HostEvent::FriendRoster {
                 entries: Some(vec![RosterEntry {
                     slot: 0,
@@ -194,6 +278,14 @@ mod tests {
                 frame_count: 99,
                 window_rect: Some((0, 0, 1920, 1080)),
                 window_title: Some("Kupofriend".into()),
+                draw_fps: 1.0,
+                cpu_percent: 1.4,
+                ram_mb: 312,
+                eco_state: EcoRuntimeState::ZeroGpuPeek,
+                cpu_skip_active: true,
+                audio_muted: true,
+                asset_pool_mib: 1024,
+                asset_pool_verified: true,
             }),
             HostEvent::Log {
                 level: LogLevel::Info,
@@ -226,9 +318,21 @@ mod tests {
             se_password: "SecretSePassword".into(),
             initial_otp: Some("999999".into()),
             requires_otp: true,
+            defer_sqex_auth: true,
         };
         let dbg = format!("{auth:?}");
         assert!(!dbg.contains("SecretPolPassword") && !dbg.contains("SecretSePassword") && !dbg.contains("999999"));
+
+        // Verify PrivateSessionSpec debug output never leaks session_hash bytes
+        let priv_spec = PrivateSessionSpec {
+            account_id: 500,
+            session_hash: [241; 16],
+            resolved_server_ip: [127, 0, 0, 1],
+            local_view_port: 54222,
+            hairpin: false,
+        };
+        let priv_dbg = format!("{priv_spec:?}");
+        assert!(priv_dbg.contains("<redacted>") && !priv_dbg.contains("241"));
     }
 
     #[test]
@@ -264,10 +368,37 @@ mod tests {
     fn hmac_sha256_matches_rfc4231_test_vector_2_and_retail_auth_zeroizes() {
         let mut key = [0u8; 32];
         key[..4].copy_from_slice(b"Jefe");
-        // Verify deterministic HMAC-SHA256 output & RetailAuthSpec Drop scrubbing
+        // RFC 4231 Test Vector 2: 4-byte "Jefe" zero-padded to 32 bytes has the exact same
+        // 64-byte HMAC key block, so digest must match the RFC vector verbatim.
         let mac1 = wire::hmac_sha256(&key, &[b"what do ya want ", b"for nothing?"]);
         let mac2 = wire::hmac_sha256(&key, &[b"what do ya want for nothing?"]);
         assert_eq!(mac1, mac2);
+        assert_eq!(
+            encode_token_hex(&mac1),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+
+        // FIPS 180-4 SHA-1 vector ("abc") and wire JSON compatibility for SetNativeFps.
+        let mut sha1 = Sha1::new();
+        sha1.update(b"abc");
+        assert_eq!(sha1.finalize_hex(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        let fps_json = serde_json::to_string(&HostCommand::SetNativeFps {
+            mode: NativeFpsMode::Fps60SafeCutscenes,
+        })
+        .unwrap();
+        assert_eq!(
+            fps_json,
+            r#"{"cmd":"set_native_fps","mode":"fps60_safe_cutscenes"}"#
+        );
+
+        // Verify spare-capacity scrubbing when a secret string shrinks before zeroization.
+        let mut secret = String::from("TopSecretPassword12345");
+        secret.truncate(3);
+        let cap = secret.capacity();
+        zeroize_string_in_place(&mut secret);
+        assert!(secret.is_empty());
+        let raw = unsafe { std::slice::from_raw_parts(secret.as_ptr(), cap) };
+        assert!(raw.iter().all(|&b| b == 0));
 
         let mut auth = RetailAuthSpec {
             pol_id: "ABCD1234".into(),
@@ -276,6 +407,7 @@ mod tests {
             se_password: "SeSecretPassword".into(),
             initial_otp: Some("654321".into()),
             requires_otp: true,
+            defer_sqex_auth: true,
         };
         auth.zeroize();
         assert!(auth.pol_id.is_empty());
@@ -283,6 +415,7 @@ mod tests {
         assert!(auth.se_id.is_empty());
         assert!(auth.se_password.is_empty());
         assert!(auth.initial_otp.is_none());
+        assert!(!auth.defer_sqex_auth);
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! Public FFXIAH market quote lookup (world-strict stock and price parsing).
 
-use std::process::Command;
+use crate::http::{
+    fetch_https as http_get, host_matches_domain, parse_https_host, strip_html_tags,
+    validate_redirect_location, RequestOpts,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MarketQuote {
@@ -22,6 +25,7 @@ pub struct MarketSearchResult {
 }
 
 const MAX_SEARCH_MATCHES: usize = 8;
+const MAX_FFXIAH_BYTES: u64 = 2 * 1024 * 1024;
 
 /// Format a gil amount with thousands separators (e.g. `1,250,000`).
 pub fn format_gil(amount: u64) -> String {
@@ -37,39 +41,33 @@ pub fn format_gil(amount: u64) -> String {
     out
 }
 
+fn is_allowed_ffxiah_url(url: &str) -> bool {
+    parse_https_host(url).is_some_and(|h| host_matches_domain(&h, "ffxiah.com"))
+}
+
 fn fetch_https(url: &str, world_id: u8) -> Result<String, String> {
-    let mut cmd = Command::new("curl");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+    if !is_allowed_ffxiah_url(url) {
+        return Err("Refused untrusted FFXIAH URL.".into());
     }
-    let out = cmd
-        .args([
-            "-q",
-            "--fail",
-            "--silent",
-            "--location",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-time",
-            "12",
-            "--max-filesize",
-            "2097152",
-            "-H",
-            "User-Agent: Crystal-Launcher/2",
-            "--cookie",
-            &format!("sid={world_id}"),
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("failed to run curl: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("FFXIAH request failed ({})", out.status));
-    }
-    String::from_utf8(out.stdout).map_err(|_| "FFXIAH returned non-UTF-8 response".into())
+    let cookie = format!("sid={world_id}");
+    let opts = RequestOpts {
+        headers: &["User-Agent: Crystal-Launcher/2"],
+        cookie: Some(&cookie),
+        connect_timeout_secs: 10,
+        max_time_secs: 12,
+        max_redirs: 5,
+        max_bytes: MAX_FFXIAH_BYTES,
+        http2: false,
+        head_only: false,
+    };
+    let check_redir = |loc: &str| {
+        validate_redirect_location(loc, is_allowed_ffxiah_url, |p| {
+            p.starts_with('/') && !p.starts_with("//")
+        })
+    };
+    let resp = http_get(url, &opts, Some(&check_redir), Some(&is_allowed_ffxiah_url))
+        .map_err(|e| format!("FFXIAH request failed: {e}"))?;
+    String::from_utf8(resp.body).map_err(|_| "FFXIAH returned non-UTF-8 response".into())
 }
 
 fn percent_encode(input: &str) -> String {
@@ -96,7 +94,6 @@ pub fn fetch_search_results(
         return Err("Enter an item name to look up.".into());
     }
 
-    // Numeric item ID skips search entirely.
     if let Ok(item_id) = trimmed.parse::<u32>() {
         let html = fetch_https(&item_page_url(item_id, stack), world_id)?;
         let name = extract_item_heading(&html).unwrap_or_else(|| format!("Item #{item_id}"));
@@ -110,8 +107,6 @@ pub fn fetch_search_results(
         });
     }
 
-    // FFXIAH `/search/item?q=...` either 302-redirects straight to `/item/<id>/...` on an exact
-    // match, or returns an HTML `<table class='stdtbl stdlist'>` of matching `/item/<id>/` rows.
     let search_url = format!(
         "https://www.ffxiah.com/search/item?q={}",
         percent_encode(trimmed)
@@ -174,16 +169,6 @@ pub fn fetch_search_results(
     })
 }
 
-/// Search FFXIAH for `query` (item name or numeric item ID) on `world_id` and return the top
-/// matched item's live price & stock.
-pub fn fetch_quote(query: &str, world_id: u8, stack: bool) -> Result<MarketQuote, String> {
-    let mut res = fetch_search_results(query, world_id, stack)?;
-    res.items
-        .drain(..)
-        .next()
-        .ok_or_else(|| format!("No FFXIAH match for '{}'.", query.trim()))
-}
-
 fn item_page_url(item_id: u32, stack: bool) -> String {
     if stack {
         format!("https://www.ffxiah.com/item/{item_id}/?stack=1")
@@ -211,19 +196,13 @@ fn extract_item_heading(html: &str) -> Option<String> {
 /// Extract up to `max_hits` unique `(item_id, item_name)` pairs from FFXIAH's HTML item search
 /// result table, deduplicating single/stack links per item ID and returning whether more matched.
 pub fn parse_search_hits(html: &str, max_hits: usize) -> (Vec<(u32, String)>, bool) {
-    let scope = html
-        .find("stdlist")
-        .map(|i| &html[i..])
-        .unwrap_or(html);
+    let scope = html.find("stdlist").map(|i| &html[i..]).unwrap_or(html);
     let mut cursor = scope;
     let mut hits: Vec<(u32, String, bool)> = Vec::new();
     let mut truncated = false;
     while let Some(pos) = cursor.find("/item/") {
         let after = &cursor[pos + 6..];
-        let id_end = after
-            .bytes()
-            .take_while(|b| b.is_ascii_digit())
-            .count();
+        let id_end = after.bytes().take_while(|b| b.is_ascii_digit()).count();
         if id_end == 0 {
             cursor = after;
             continue;
@@ -236,8 +215,7 @@ pub fn parse_search_hits(html: &str, max_hits: usize) -> (Vec<(u32, String)>, bo
         let Some(tag_close) = rest.find('>') else {
             break;
         };
-        let href_tail = &rest[..tag_close];
-        let is_stack_link = href_tail.contains("stack=1");
+        let is_stack_link = rest[..tag_close].contains("stack=1");
         let text_area = &rest[tag_close + 1..];
         let Some(a_end) = text_area.find("</a>") else {
             cursor = rest;
@@ -246,7 +224,6 @@ pub fn parse_search_hits(html: &str, max_hits: usize) -> (Vec<(u32, String)>, bo
         let name = strip_tags(&text_area[..a_end]).trim().to_string();
         if !name.is_empty() {
             if let Some(existing) = hits.iter_mut().find(|(eid, _, _)| *eid == id) {
-                // Prefer the single-item link name over a stack-only link entry.
                 if existing.2 && !is_stack_link {
                     existing.1 = name;
                     existing.2 = false;
@@ -269,17 +246,8 @@ pub fn parse_first_search_hit(html: &str) -> Option<(u32, String)> {
 }
 
 fn strip_tags(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.replace("&amp;", "&")
+    strip_html_tags(raw, false, None)
+        .replace("&amp;", "&")
         .replace("&#039;", "'")
         .replace("&quot;", "\"")
 }
@@ -360,7 +328,6 @@ mod tests {
 
     #[test]
     fn world_must_match_before_reporting_stock_and_price() {
-        // Matches real live FFXIAH markup (`Site.sid = "28";`, `<span class=stock>`, `<span class=number-format>`).
         let html = r#"
             <script>
                 Item.id = '2488';

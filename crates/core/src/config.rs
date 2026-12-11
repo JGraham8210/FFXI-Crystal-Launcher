@@ -1,7 +1,7 @@
 use crate::hotkeys::HotkeyBindings;
 use crystal_ipc::{
-    EcoMode, GraphicsWrapper, HookLayer, LaunchSpec, Region, RetailAuthSpec, ServerTarget,
-    VirtualGameConfig,
+    AnisoMode, AssetPoolSize, EcoMode, EcoPolicy, GraphicsWrapper, HookLayer, LaunchSpec,
+    NativeFpsMode, Region, RetailAuthSpec, ServerTarget, VirtualGameConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -74,24 +74,74 @@ pub struct AccountProfile {
     pub ashita_ini: Option<String>,
     #[serde(default)]
     pub portrait: Option<String>,
+    /// Optional per-account override for FFXI's internal Class-0 asset memory pool (`None` inherits `settings.asset_pool`).
+    #[serde(default)]
+    pub asset_pool: Option<AssetPoolSize>,
+}
+
+/// Verified FFXI virtual registry DWORD defaults applied when not explicitly overridden in
+/// `crystal.toml`, avoiding installer-seeded 640x480 fullscreen + WMV opening-movie defaults.
+pub const MANAGED_FFXI_DWORD_DEFAULTS: &[(&str, u32)] = &[
+    ("0000", 6),    // Mip mapping level (0=Off, 1..=6=Levels 1..6)
+    ("0001", 1920), // Overlay / window width
+    ("0002", 1080), // Overlay / window height
+    ("0003", 2048), // Background 3D width
+    ("0004", 2048), // Background 3D height
+    ("0007", 1),    // Sound enabled
+    ("0011", 2),    // Environment animation: Smooth
+    ("0017", 1),    // Bump mapping ON
+    ("0018", 2),    // Texture compression: Uncompressed
+    ("0019", 1),    // On-screen maps: Uncompressed
+    ("0021", 1),    // Hardware mouse cursor ON
+    ("0022", 0),    // Opening movie: Skip (1=Play, 0=Skip)
+    ("0023", 0),    // Simplified character creation: Off
+    ("0028", 0),    // Gamma base: 0.0f IEEE-754 bits
+    ("0029", 20),   // Maximum sounds (12..=20)
+    ("0034", 3),    // Window mode: Borderless fullscreen (0=Fullscreen, 1=Windowed, 3=Borderless)
+    ("0035", 1),    // Play sound in background: On
+    ("0036", 2),    // Font type: High quality
+    ("0037", 0),    // Menu resolution width: Auto (match overlay)
+    ("0038", 0),    // Menu resolution height: Auto (match overlay)
+    ("0040", 0),    // Graphics stabilization: Off
+    ("0043", 1),    // Screenshots: Save at display resolution
+    ("0044", 1),    // Keep aspect ratio: On
+];
+
+/// Returns `true` if `key` is one of Crystal's 23 managed FFXI DWORD registry keys.
+pub fn is_managed_ffxi_dword(key: &str) -> bool {
+    MANAGED_FFXI_DWORD_DEFAULTS.iter().any(|&(k, _)| k == key)
 }
 
 impl AccountProfile {
+    /// Reset per-account Display & Image Quality virtual registry settings back to Crystal's
+    /// recommended defaults without altering Sound & Interface settings.
+    pub fn reset_graphics_defaults(&mut self) {
+        const GRAPHICS_KEYS: &[&str] = &[
+            "0000", "0001", "0002", "0003", "0004", "0011", "0017", "0018", "0019", "0028",
+            "0034", "0040", "0044",
+        ];
+        for &(key, val) in MANAGED_FFXI_DWORD_DEFAULTS {
+            if GRAPHICS_KEYS.contains(&key) {
+                self.virtual_config.dwords.insert(key.into(), val);
+            }
+        }
+        // Clear custom menu res & legacy mis-mapped keys written by earlier builds.
+        for key in ["0037", "0038", "0020", "0030", "0031"] {
+            self.virtual_config.dwords.remove(key);
+        }
+    }
+
     /// Reset per-account Sound & Interface virtual registry settings back to Crystal's
     /// recommended defaults without altering Display / Image Quality graphics settings.
     pub fn reset_sound_and_interface_defaults(&mut self) {
+        const SOUND_KEYS: &[&str] = &[
+            "0007", "0021", "0022", "0023", "0029", "0035", "0036", "0043",
+        ];
         self.mute_in_background = false;
-        for &(key, val) in &[
-            ("0007", 1u32), // Sound: On
-            ("0021", 1),    // Hardware mouse cursor: On
-            ("0022", 0),    // Opening movie: Off (skip)
-            ("0023", 0),    // Simplified character creation: Off
-            ("0029", 20),   // Maximum sounds: 20
-            ("0035", 1),    // Play sound in background: On
-            ("0036", 2),    // Font type: Uncompressed (best)
-            ("0043", 1),    // Screenshots: Save at display resolution
-        ] {
-            self.virtual_config.dwords.insert(key.into(), val);
+        for &(key, val) in MANAGED_FFXI_DWORD_DEFAULTS {
+            if SOUND_KEYS.contains(&key) {
+                self.virtual_config.dwords.insert(key.into(), val);
+            }
         }
     }
 
@@ -100,12 +150,18 @@ impl AccountProfile {
         !self.target.is_private() && self.pre_sign_in.unwrap_or(global_default)
     }
 
+    /// Returns the effective FFXI Class-0 asset pool size for this account.
+    pub fn effective_asset_pool(&self, global_default: AssetPoolSize) -> AssetPoolSize {
+        self.asset_pool.unwrap_or(global_default)
+    }
+
     pub fn to_launch_spec(
         &self,
         install: &Installation,
         hook_dll_path: Option<String>,
         retail_auth: Option<RetailAuthSpec>,
-        global_mute_bg: bool,
+        settings: &AppSettings,
+        crash_dir: Option<String>,
     ) -> LaunchSpec {
         let mut virtual_config = self.virtual_config.clone();
         if virtual_config.ffxi_dir.is_empty() {
@@ -129,35 +185,7 @@ impl AccountProfile {
                 ((step as f32 - 5.0) * 0.2).to_bits()
             };
         }
-        // Apply verified Settings defaults for any managed FFXI DWORD not explicitly
-        // overridden in `crystal.toml`, avoiding installer-seeded HKLM defaults
-        // (640x480 exclusive fullscreen + WMV opening movie).
-        const MANAGED_DEFAULTS: &[(&str, u32)] = &[
-            ("0000", 6),    // Mip mapping level (0=Off, 1..=6=Levels 1..6)
-            ("0001", 1920), // Overlay / window width
-            ("0002", 1080), // Overlay / window height
-            ("0003", 2048), // Background 3D width
-            ("0004", 2048), // Background 3D height
-            ("0007", 1),    // Sound enabled
-            ("0011", 2),    // Environment animation: Smooth
-            ("0017", 1),    // Bump mapping ON
-            ("0018", 2),    // Texture compression: Uncompressed
-            ("0019", 1),    // On-screen maps: Uncompressed
-            ("0021", 1),    // Hardware mouse cursor ON
-            ("0022", 0),    // Opening movie: Skip (1=Play, 0=Skip)
-            ("0023", 0),    // Simplified character creation: Off
-            ("0028", 0),    // Gamma base: 0.0f IEEE-754 bits
-            ("0029", 20),   // Maximum sounds (12..=20)
-            ("0034", 3),    // Window mode: Borderless fullscreen (0=Fullscreen, 1=Windowed, 3=Borderless)
-            ("0035", 1),    // Play sound in background: On
-            ("0036", 2),    // Font type: High quality
-            ("0037", 0),    // Menu resolution width: Auto (match overlay)
-            ("0038", 0),    // Menu resolution height: Auto (match overlay)
-            ("0040", 0),    // Graphics stabilization: Off
-            ("0043", 1),    // Screenshots: Save at display resolution
-            ("0044", 1),    // Keep aspect ratio: On
-        ];
-        for &(key, default_val) in MANAGED_DEFAULTS {
+        for &(key, default_val) in MANAGED_FFXI_DWORD_DEFAULTS {
             virtual_config
                 .dwords
                 .entry(key.to_string())
@@ -179,11 +207,7 @@ impl AccountProfile {
             virtual_config.pad_sin =
                 Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR.to_string());
         }
-        let mute_bg = self.mute_in_background || global_mute_bg;
-        if mute_bg {
-            // `0035` = Play sound in background (`0` = mute when unfocused, `1` = play always)
-            virtual_config.dwords.insert("0035".into(), 0);
-        }
+        let mute_bg = self.mute_in_background || settings.mute_bg_boxes;
         LaunchSpec {
             account_id: self.id.clone(),
             display_name: self.name.clone(),
@@ -194,6 +218,14 @@ impl AccountProfile {
             ashita_ini: self.ashita_ini.clone(),
             wrapper: install.wrapper,
             eco: self.eco,
+            eco_policy: settings.eco_policy,
+            asset_pool: self.effective_asset_pool(settings.asset_pool),
+            native_fps: settings.native_fps,
+            anisotropic_filtering: settings.anisotropic_filtering,
+            ultrawide_aspect: settings.ultrawide_aspect,
+            zero_dsp_mute: settings.zero_dsp_mute,
+            crash_minidumps: settings.crash_minidumps,
+            crash_dir,
             auto_login_slot: self.auto_login_slot,
             prevent_idle_priority: self.prevent_idle_priority,
             block_unfocused_pad: self.block_unfocused_pad,
@@ -202,6 +234,7 @@ impl AccountProfile {
             keep_signed_in: false,
             virtual_config,
             retail_auth,
+            private_session: None,
         }
     }
 }
@@ -265,6 +298,27 @@ pub struct AppSettings {
     pub auto_relaunch_crashes: bool,
     #[serde(default)]
     pub mute_bg_boxes: bool,
+    /// Shared frame-pacing, 0-GPU redraw, cutscene/zone smart caps, hover-peek, and memory policy.
+    #[serde(default)]
+    pub eco_policy: EcoPolicy,
+    /// Default FFXI internal Class-0 asset memory pool (`Stock` = 192 MiB, `Mb512` = 512 MiB, `Gb1` = 1 GiB).
+    #[serde(default)]
+    pub asset_pool: AssetPoolSize,
+    /// Native 60 FPS frame-rate divisor and zero-spin pacing mode (`Off` leaves stock / addon FPS untouched).
+    #[serde(default)]
+    pub native_fps: NativeFpsMode,
+    /// 3D-only anisotropic texture filtering forced via D3D8 sampler states (`Off`, `X8`, `X16`).
+    #[serde(default)]
+    pub anisotropic_filtering: AnisoMode,
+    /// Automatically correct FFXI's 3D aspect ratio for ultrawide monitors (`> 16:9`).
+    #[serde(default)]
+    pub ultrawide_aspect: bool,
+    /// Pause DirectSound8 secondary buffers and sleep audio polling threads while muted in the background.
+    #[serde(default = "default_true")]
+    pub zero_dsp_mute: bool,
+    /// Write compact rolling crash minidumps on fatal unhandled exceptions.
+    #[serde(default = "default_true")]
+    pub crash_minidumps: bool,
     #[serde(default = "default_true")]
     pub record_playtime: bool,
     #[serde(default = "default_true")]
@@ -300,6 +354,12 @@ pub struct AppSettings {
     /// Automatically download and SHA-256 verify signed launcher updates in the background.
     #[serde(default)]
     pub auto_install_updates: bool,
+    /// Automatically check and apply Windower 4 and Ashita v4 updates while no FFXI session is running.
+    #[serde(default = "default_true")]
+    pub auto_update_hooks: bool,
+    /// Opt-in automatic updates for GitHub-installed addons when no game is running (pauses if new capabilities appear).
+    #[serde(default)]
+    pub auto_update_github_addons: bool,
     /// Enable staged ReShade overlay inside the managed dgVoodoo2 wrapper folder.
     #[serde(default)]
     pub reshade_enabled: bool,
@@ -329,6 +389,13 @@ impl Default for AppSettings {
             offer_relaunch: true,
             auto_relaunch_crashes: false,
             mute_bg_boxes: false,
+            eco_policy: EcoPolicy::default(),
+            asset_pool: AssetPoolSize::Stock,
+            native_fps: NativeFpsMode::Off,
+            anisotropic_filtering: AnisoMode::Off,
+            ultrawide_aspect: false,
+            zero_dsp_mute: true,
+            crash_minidumps: true,
             record_playtime: true,
             remember_windows: true,
             restore_windows_on_launch: true,
@@ -347,6 +414,8 @@ impl Default for AppSettings {
             install_prefix_dir: None,
             auto_check_updates: true,
             auto_install_updates: false,
+            auto_update_hooks: true,
+            auto_update_github_addons: false,
             reshade_enabled: false,
             reshade_preset_name: None,
         }
@@ -384,16 +453,22 @@ impl LauncherConfig {
     pub fn default_data_dir() -> PathBuf {
         #[cfg(target_os = "windows")]
         {
-            if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            if let Ok(local) = std::env::var("LOCALAPPDATA")
+                && !local.is_empty()
+            {
                 return PathBuf::from(local).join("Crystal Launcher");
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
                 return PathBuf::from(xdg).join("crystal-launcher");
             }
-            if let Ok(home) = std::env::var("HOME") {
+            if let Ok(home) = std::env::var("HOME")
+                && !home.is_empty()
+            {
                 return PathBuf::from(home).join(".config").join("crystal-launcher");
             }
         }
@@ -439,13 +514,36 @@ mod tests {
             windower_profile: None,
             ashita_ini: None,
             portrait: None,
+            asset_pool: None,
         };
         // Explicit user overrides + legacy raw gamma step + unpaired `0003`
         acc.virtual_config.dwords.insert("0003".into(), 4096);
         acc.virtual_config.dwords.insert("0028".into(), 5);
         acc.virtual_config.dwords.insert("0034".into(), 1);
 
-        let spec = acc.to_launch_spec(&inst, None, None, false);
+        let settings = AppSettings {
+            asset_pool: AssetPoolSize::Gb1,
+            native_fps: NativeFpsMode::Fps60SafeCutscenes,
+            anisotropic_filtering: AnisoMode::X16,
+            ultrawide_aspect: true,
+            zero_dsp_mute: true,
+            crash_minidumps: true,
+            ..AppSettings::default()
+        };
+        let spec = acc.to_launch_spec(
+            &inst,
+            None,
+            None,
+            &settings,
+            Some(r"C:\Crystal\crashes".into()),
+        );
+        assert_eq!(spec.asset_pool, AssetPoolSize::Gb1);
+        assert_eq!(spec.native_fps, NativeFpsMode::Fps60SafeCutscenes);
+        assert_eq!(spec.anisotropic_filtering, AnisoMode::X16);
+        assert!(spec.ultrawide_aspect);
+        assert!(spec.zero_dsp_mute);
+        assert!(spec.crash_minidumps);
+        assert_eq!(spec.crash_dir.as_deref(), Some(r"C:\Crystal\crashes"));
         let d = &spec.virtual_config.dwords;
         assert_eq!(d.get("0000"), Some(&6)); // Mip mapping Level 6 (0=Off, 1..=6)
         assert_eq!(d.get("0001"), Some(&1920));
@@ -461,7 +559,8 @@ mod tests {
         assert_eq!(d.get("0023"), Some(&0)); // Simplified char creation Off
         assert_eq!(d.get("0028"), Some(&0)); // Legacy step 5 -> 0.0f IEEE-754 bits
         assert_eq!(d.get("0034"), Some(&1)); // Preserves user's Windowed override (3=Borderless, 1=Windowed)
-        assert_eq!(d.get("0035"), Some(&0)); // mute_in_background sets `0035` (NOT `0036`!)
+        assert_eq!(d.get("0035"), Some(&1)); // Keeps DirectSound active for live Core Audio background mute
+        assert!(spec.mute_in_background);
         assert_eq!(d.get("0036"), Some(&2)); // Font type untouched (High quality)
         assert_eq!(d.get("0040"), Some(&0)); // Graphics stabilization Off
         assert_eq!(d.get("0043"), Some(&1)); // Screenshots at display resolution
@@ -480,6 +579,14 @@ ah_server = "Asura"
 "#;
         let parsed: AppSettings = toml::from_str(minimal).unwrap();
         assert!(!parsed.reshade_enabled);
+        assert_eq!(parsed.eco_policy, EcoPolicy::default());
+        assert_eq!(parsed.eco_policy.zero_gpu_peek_x10, 10);
+        assert_eq!(parsed.eco_policy.zone_fps_cap, Some(60));
+        assert!(parsed.eco_policy.uncap_cutscenes);
+        assert!(parsed.eco_policy.hover_to_peek);
+        assert!(parsed.eco_policy.cpu_render_skip);
+        assert!(parsed.eco_policy.trim_ghost_memory);
+        assert_eq!(parsed.asset_pool, AssetPoolSize::Stock);
     }
 
     #[test]
@@ -520,8 +627,9 @@ ah_server = "Asura"
             windower_profile: None,
             ashita_ini: None,
             portrait: None,
+            asset_pool: None,
         };
-        let spec = acc.to_launch_spec(&inst, None, None, false);
+        let spec = acc.to_launch_spec(&inst, None, None, &AppSettings::default(), None);
         assert_eq!(
             spec.virtual_config.pad_sin.as_deref(),
             Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR)
@@ -537,5 +645,60 @@ ah_server = "Asura"
         assert_eq!(acc.virtual_config.dwords.get("0007"), Some(&1));
         assert_eq!(acc.virtual_config.dwords.get("0029"), Some(&20));
         assert_eq!(acc.virtual_config.dwords.get("0001"), Some(&2560));
+    }
+
+    #[test]
+    fn eco_policy_zone_fps_cap_disabled_persists_across_toml_save_load() {
+        let mut cfg = LauncherConfig::default();
+        assert_eq!(cfg.settings.eco_policy.zone_fps_cap, Some(60));
+        assert!(cfg.settings.auto_update_hooks);
+
+        cfg.settings.eco_policy.zone_fps_cap = None;
+        let toml_text = toml::to_string_pretty(&cfg).unwrap();
+        let reloaded: LauncherConfig = toml::from_str(&toml_text).unwrap();
+        assert_eq!(
+            reloaded.settings.eco_policy.zone_fps_cap, None,
+            "zone_fps_cap = None must persist as 0 in TOML instead of reverting to Some(60)"
+        );
+    }
+
+    #[test]
+    fn app_settings_native_engine_defaults_and_toml_roundtrip() {
+        let defaults = AppSettings::default();
+        assert_eq!(defaults.native_fps, NativeFpsMode::Off);
+        assert_eq!(defaults.anisotropic_filtering, AnisoMode::Off);
+        assert!(!defaults.ultrawide_aspect);
+        assert!(defaults.zero_dsp_mute);
+        assert!(defaults.crash_minidumps);
+
+        let minimal = r#"
+light_theme = false
+privacy_mode = false
+discord_rpc = false
+ah_server = "Asura"
+"#;
+        let parsed: AppSettings = toml::from_str(minimal).unwrap();
+        assert_eq!(parsed.native_fps, NativeFpsMode::Off);
+        assert_eq!(parsed.anisotropic_filtering, AnisoMode::Off);
+        assert!(!parsed.ultrawide_aspect);
+        assert!(parsed.zero_dsp_mute);
+        assert!(parsed.crash_minidumps);
+
+        let mut cfg = LauncherConfig::default();
+        cfg.settings.native_fps = NativeFpsMode::Fps60SafeCutscenes;
+        cfg.settings.anisotropic_filtering = AnisoMode::X8;
+        cfg.settings.ultrawide_aspect = true;
+        cfg.settings.zero_dsp_mute = false;
+        cfg.settings.crash_minidumps = false;
+        let toml_text = toml::to_string_pretty(&cfg).unwrap();
+        let reloaded: LauncherConfig = toml::from_str(&toml_text).unwrap();
+        assert_eq!(
+            reloaded.settings.native_fps,
+            NativeFpsMode::Fps60SafeCutscenes
+        );
+        assert_eq!(reloaded.settings.anisotropic_filtering, AnisoMode::X8);
+        assert!(reloaded.settings.ultrawide_aspect);
+        assert!(!reloaded.settings.zero_dsp_mute);
+        assert!(!reloaded.settings.crash_minidumps);
     }
 }

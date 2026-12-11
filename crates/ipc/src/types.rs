@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub use crate::events::*;
+pub use crate::private_types::*;
+
 /// PlayOnline / FFXI client territory (matches `POL_UCS_AREA_KBN`: 0=JP, 1=US, 2=EU).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -58,28 +61,16 @@ impl HookLayer {
 }
 
 /// D3D8 graphics translation layer for modern Windows & Linux/SteamOS.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsWrapper {
     Native,
+    #[cfg_attr(not(target_os = "windows"), default)]
     DxvkD3d8,
+    #[cfg_attr(target_os = "windows", default)]
     DgVoodoo2,
     #[serde(rename = "xiris")]
     XIris,
-}
-
-#[allow(clippy::derivable_impls)]
-impl Default for GraphicsWrapper {
-    fn default() -> Self {
-        #[cfg(target_os = "windows")]
-        {
-            Self::DgVoodoo2
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            Self::DxvkD3d8
-        }
-    }
 }
 
 impl GraphicsWrapper {
@@ -89,6 +80,134 @@ impl GraphicsWrapper {
             Self::DxvkD3d8 => "DXVK D3D8",
             Self::DgVoodoo2 => "dgVoodoo2",
             Self::XIris => "XIris (D3D12)",
+        }
+    }
+}
+
+/// FFXI internal Class-0 asset-pool arena size (`GnN::MemManager::Init` inside `FFXiMain.dll`).
+///
+/// Retail `FFXiMain.dll` caps physical RAM detection at 256 MiB, limiting its main texture/model/zone
+/// arena to 192 MiB. Expanding this pool (requires Crystal's `/LARGEADDRESSAWARE` 32-bit host) prevents
+/// out-of-memory crashes when using HD texture packs, XIPivot overlays, or XIris.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetPoolSize {
+    /// Untouched retail allocator (192 MiB Class-0 asset pool, zero `.text` writes).
+    #[default]
+    Stock,
+    /// 512 MiB Class-0 asset pool (good balance for HD packs across multiple boxes).
+    Mb512,
+    /// 1 GiB (1024 MiB) Class-0 asset pool (recommended for large HD texture packs and XIris).
+    Gb1,
+}
+
+impl AssetPoolSize {
+    pub const ALL: [Self; 3] = [Self::Stock, Self::Mb512, Self::Gb1];
+
+    /// Target Class-0 asset pool size in MiB.
+    pub const fn target_mib(self) -> u32 {
+        match self {
+            Self::Stock => 192,
+            Self::Mb512 => 512,
+            Self::Gb1 => 1024,
+        }
+    }
+
+    /// Expected usable Class-0 arena span in bytes (`target_mib * 1 MiB - 128`).
+    pub const fn expected_arena_bytes(self) -> u32 {
+        self.target_mib() * 1024 * 1024 - 128
+    }
+
+    /// True when the allocator should be expanded beyond the retail 192 MiB ceiling.
+    pub const fn is_extended(self) -> bool {
+        !matches!(self, Self::Stock)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stock => "Stock (192 MiB)",
+            Self::Mb512 => "512 MiB",
+            Self::Gb1 => "1 GiB",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Stock => "192 MiB",
+            Self::Mb512 => "512 MiB",
+            Self::Gb1 => "1 GiB",
+        }
+    }
+}
+
+/// Native 60 FPS frame-rate divisor and zero-spin frame-pacing mode applied inside `crystal-host`.
+///
+/// Defaults to `Off` so stock 30 FPS timing or Windower/Ashita FPS plugins remain untouched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeFpsMode {
+    /// Leave `FFXiMain.dll` frame-rate divisor untouched (stock 30 FPS or controlled by addons).
+    #[default]
+    Off,
+    /// Run gameplay at 60 FPS and automatically drop to 30 FPS during cutscenes/events.
+    Fps60SafeCutscenes,
+    /// Run at 60 FPS everywhere, including cutscenes.
+    Fps60All,
+}
+
+impl NativeFpsMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::Fps60SafeCutscenes, Self::Fps60All];
+
+    /// True when `crystal-host` actively manages `FFXiMain`'s frame-rate divisor.
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Stock)",
+            Self::Fps60SafeCutscenes => "60 FPS (Safe Cutscenes)",
+            Self::Fps60All => "60 FPS (Always)",
+        }
+    }
+
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Fps60SafeCutscenes => "60 Safe",
+            Self::Fps60All => "60 All",
+        }
+    }
+}
+
+/// 3D-only anisotropic texture filtering level enforced via D3D8 sampler states
+/// (strictly excludes 2D UI and font draws).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnisoMode {
+    #[default]
+    Off,
+    X8,
+    X16,
+}
+
+impl AnisoMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::X8, Self::X16];
+
+    /// Numeric anisotropy factor passed to `D3DSAMP_MAXANISOTROPY` (`0` = disabled).
+    pub const fn level(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::X8 => 8,
+            Self::X16 => 16,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::X8 => "8x",
+            Self::X16 => "16x",
         }
     }
 }
@@ -119,6 +238,31 @@ impl EcoMode {
         }
     }
 
+    pub const fn target_fps(self) -> Option<u8> {
+        match self {
+            Self::Full => None,
+            Self::EcoFps { target_fps }
+            | Self::ZeroGpu { target_fps }
+            | Self::Ghost { target_fps } => Some(target_fps),
+        }
+    }
+
+    pub const fn with_target_fps(self, fps: u8) -> Self {
+        let clamped = if fps < 5 {
+            5
+        } else if fps > 60 {
+            60
+        } else {
+            fps
+        };
+        match self {
+            Self::Full => Self::Full,
+            Self::EcoFps { .. } => Self::EcoFps { target_fps: clamped },
+            Self::ZeroGpu { .. } => Self::ZeroGpu { target_fps: clamped },
+            Self::Ghost { .. } => Self::Ghost { target_fps: clamped },
+        }
+    }
+
     pub const fn default_eco() -> Self {
         Self::EcoFps { target_fps: 15 }
     }
@@ -132,47 +276,87 @@ impl EcoMode {
     }
 }
 
-/// Retail PlayOnline vs. Private Server connection target.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ServerTarget {
-    Retail {
-        region: Region,
-    },
-    LandSandBoat {
-        name: String,
-        host: String,
-        auth_port: u16,
-        data_port: u16,
-        view_port: u16,
-        tls: bool,
-        hairpin: bool,
-        fingerprint_sha256: Option<String>,
-    },
-    ExternalBootloader {
-        name: String,
-        exe_path: String,
-        args: Vec<String>,
-    },
+fn default_peek_draw_x10() -> u8 {
+    10
 }
 
-impl Default for ServerTarget {
+fn default_zone_fps_cap() -> Option<u16> {
+    Some(60)
+}
+
+fn serialize_zone_fps_cap<S: serde::Serializer>(
+    val: &Option<u16>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_u16(val.unwrap_or(0))
+}
+
+fn deserialize_zone_fps_cap<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    let raw = Option::<u16>::deserialize(deserializer)?;
+    Ok(raw.filter(|&v| v > 0))
+}
+
+/// Fine-grained frame-pacing, background redraw, and power policy applied live inside `pol.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct EcoPolicy {
+    /// Optional foreground FPS cap (`None` = uncapped; e.g. `60`, `120`, `144`, `180`, `240`).
+    #[serde(default)]
+    pub foreground_fps_cap: Option<u16>,
+    /// Periodic live redraw rate in `0-GPU` mode in tenths of Hz (`0` = pure black, `5` = 0.5 fps,
+    /// `10` = 1 fps, `20` = 2 fps, `50` = 5 fps).
+    #[serde(default = "default_peek_draw_x10")]
+    pub zero_gpu_peek_x10: u8,
+    /// Automatically lift background FPS caps during cutscenes and NPC event dialogs.
+    #[serde(default = "default_true")]
+    pub uncap_cutscenes: bool,
+    /// Safe FPS ceiling during zone loading (`Some(60)` default, `None` = disabled).
+    /// Serialized as `0` when `None` so TOML configs persist the disabled state across restarts.
+    #[serde(
+        default = "default_zone_fps_cap",
+        serialize_with = "serialize_zone_fps_cap",
+        deserialize_with = "deserialize_zone_fps_cap"
+    )]
+    pub zone_fps_cap: Option<u16>,
+    /// Temporarily draw live frames while the cursor hovers over an unfocused `0-GPU` window
+    /// without stealing focus from the active box.
+    #[serde(default = "default_true")]
+    pub hover_to_peek: bool,
+    /// Bypass `FFXiMain.dll`'s 3D scene submission pass on skipped frames when verified, falling
+    /// back automatically to D3D8-only skipping if a future patch changes the signature.
+    #[serde(default = "default_true")]
+    pub cpu_render_skip: bool,
+    /// Trim process working-set RAM once when hiding a window into `Ghost` mode (rate-limited).
+    #[serde(default = "default_true")]
+    pub trim_ghost_memory: bool,
+}
+
+impl Default for EcoPolicy {
     fn default() -> Self {
-        Self::Retail { region: Region::Us }
-    }
-}
-
-impl ServerTarget {
-    pub fn short_name(&self) -> &str {
-        match self {
-            Self::Retail { .. } => "Retail",
-            Self::LandSandBoat { name, .. } => name.as_str(),
-            Self::ExternalBootloader { name, .. } => name.as_str(),
+        Self {
+            foreground_fps_cap: None,
+            zero_gpu_peek_x10: default_peek_draw_x10(),
+            uncap_cutscenes: true,
+            zone_fps_cap: default_zone_fps_cap(),
+            hover_to_peek: true,
+            cpu_render_skip: true,
+            trim_ghost_memory: true,
         }
     }
+}
 
-    pub const fn is_private(&self) -> bool {
-        !matches!(self, Self::Retail { .. })
+impl EcoPolicy {
+    /// Human-readable label for `zero_gpu_peek_x10`.
+    pub fn peek_label(x10: u8) -> &'static str {
+        match x10 {
+            0 => "Off (Black)",
+            5 => "0.5 fps",
+            10 => "1 fps",
+            20 => "2 fps",
+            50 => "5 fps",
+            _ => "1 fps",
+        }
     }
 }
 
@@ -203,20 +387,31 @@ pub struct VirtualGameConfig {
 /// so dead-store elimination never strips credential scrubbing before deallocation.
 pub fn zeroize_byte_slice(buf: &mut [u8]) {
     for slot in buf.iter_mut() {
+        // SAFETY: `slot` is a valid, uniquely borrowed `u8` reference.
         unsafe {
             std::ptr::write_volatile(slot, 0);
         }
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::hint::black_box(buf);
 }
 
-/// Scrub a `String`'s backing UTF-8 buffer in place with volatile zeros and clear its length.
+/// Scrub the entire heap allocation of `s` (including spare capacity) with volatile zero writes
+/// before clearing its length.
 pub fn zeroize_string_in_place(s: &mut String) {
-    // SAFETY: Overwriting UTF-8 bytes with `0x00` (valid ASCII NUL UTF-8) preserves UTF-8 validity.
-    unsafe {
-        zeroize_byte_slice(s.as_bytes_mut());
+    let cap = s.capacity();
+    if cap > 0 {
+        let ptr = s.as_mut_ptr();
+        for i in 0..cap {
+            // SAFETY: `0..cap` lies within `String`'s owned heap allocation.
+            unsafe {
+                std::ptr::write_volatile(ptr.add(i), 0u8);
+            }
+        }
     }
     s.clear();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::hint::black_box(s);
 }
 
 /// Ephemeral retail PlayOnline + Square Enix credentials sent ONLY over the
@@ -233,6 +428,11 @@ pub struct RetailAuthSpec {
     /// Hint that this account expects a 6-digit One-Time Password if `initial_otp` is absent.
     #[serde(default)]
     pub requires_otp: bool,
+    /// When `true`, `crystal-host` pauses at `PumpLogin` state 27 after IRC auth and emits
+    /// `HostEvent::ReadyForSqexAuth`, waiting for `HostCommand::SubmitDeferredSqexAuth` before
+    /// submitting Square Enix credentials and a fresh TOTP code.
+    #[serde(default)]
+    pub defer_sqex_auth: bool,
 }
 
 impl RetailAuthSpec {
@@ -246,6 +446,7 @@ impl RetailAuthSpec {
             zeroize_string_in_place(otp);
         }
         self.initial_otp = None;
+        self.defer_sqex_auth = false;
     }
 }
 
@@ -294,6 +495,30 @@ pub struct LaunchSpec {
     pub ashita_ini: Option<String>,
     pub wrapper: GraphicsWrapper,
     pub eco: EcoMode,
+    /// Shared frame-pacing, 0-GPU redraw, cutscene/zone smart caps, hover-peek, and memory policy.
+    #[serde(default)]
+    pub eco_policy: EcoPolicy,
+    /// FFXI internal Class-0 asset-pool arena size (`Stock` = untouched 192 MiB, `Mb512` = 512 MiB, `Gb1` = 1024 MiB).
+    #[serde(default)]
+    pub asset_pool: AssetPoolSize,
+    /// Native 60 FPS frame-rate divisor and zero-spin pacing mode (`Off` leaves stock / addon FPS untouched).
+    #[serde(default)]
+    pub native_fps: NativeFpsMode,
+    /// 3D-only anisotropic texture filtering forced via D3D8 sampler states (`Off`, `X8`, `X16`).
+    #[serde(default)]
+    pub anisotropic_filtering: AnisoMode,
+    /// Automatically correct FFXI's 3D aspect ratio for ultrawide viewports (`> 16:9`).
+    #[serde(default)]
+    pub ultrawide_aspect: bool,
+    /// Pause DirectSound8 secondary buffers and sleep audio polling threads while muted in the background.
+    #[serde(default = "default_true")]
+    pub zero_dsp_mute: bool,
+    /// Write compact rolling crash minidumps on fatal unhandled exceptions.
+    #[serde(default = "default_true")]
+    pub crash_minidumps: bool,
+    /// Optional crash minidump destination directory (Win32 path on the 32-bit host).
+    #[serde(default)]
+    pub crash_dir: Option<String>,
     /// 1-based character slot for frame-counted auto-login (`None` = manual select).
     pub auto_login_slot: Option<u8>,
     /// Block `FFXiMain`'s `WM_KILLFOCUS -> SetPriorityClass(IDLE_PRIORITY_CLASS)` downgrade.
@@ -313,177 +538,21 @@ pub struct LaunchSpec {
     /// Retail PlayOnline headless credentials (populated from DPAPI Vault at launch time).
     #[serde(default)]
     pub retail_auth: Option<RetailAuthSpec>,
+    /// Pre-authenticated LandSandBoat (`xi_connect`) session token and local loopback proxy endpoint.
+    #[serde(default)]
+    pub private_session: Option<PrivateSessionSpec>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LogLevel {
-    Trace,
-    Debug,
-    Info,
-    Warn,
-    Error,
-}
-
-/// Live stage reported by `GameRuntime` inside `crystal-host`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "stage", rename_all = "snake_case")]
-pub enum RuntimeStage {
-    Spawning,
-    Parked,
-    Authenticating,
-    SignedIn,
-    HostingPol,
-    LoadingGame,
-    Lobby,
-    Characters { slot: u8, total: u8 },
-    Confirm,
-    StillLoggedInRetry { attempt: u32 },
-    InGame { zone: Option<String> },
-    Disconnected,
-    SigningOut,
-    Exited { code: i32 },
-}
-
-impl RuntimeStage {
-    pub fn label(&self) -> String {
-        match self {
-            Self::Spawning => "Starting".into(),
-            Self::Parked => "Ready".into(),
-            Self::Authenticating => "Signing in".into(),
-            Self::SignedIn => "Signed in".into(),
-            Self::HostingPol => "PlayOnline".into(),
-            Self::LoadingGame => "Loading FFXI".into(),
-            Self::Lobby => "Lobby".into(),
-            Self::Characters { slot, .. } => format!("Character slot {slot}"),
-            Self::Confirm => "Confirming".into(),
-            Self::StillLoggedInRetry { attempt } => format!("Retrying ({attempt})"),
-            Self::InGame { zone: Some(z) } => z.clone(),
-            Self::InGame { zone: None } => "In game".into(),
-            Self::Disconnected => "Disconnected".into(),
-            Self::SigningOut => "Signing out".into(),
-            Self::Exited { .. } => "Stopped".into(),
+impl LaunchSpec {
+    /// Scrub any ephemeral retail credentials or private-server session tokens in place.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut auth) = self.retail_auth {
+            auth.zeroize();
+        }
+        if let Some(ref mut ps) = self.private_session {
+            ps.zeroize();
         }
     }
-}
-
-/// Periodic live metrics pushed from `crystal-host` to `crystal-core`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct Telemetry {
-    pub fps: f32,
-    pub gpu_draw_skipped: bool,
-    pub window_hidden: bool,
-    pub focused: bool,
-    pub frame_count: u64,
-    /// Live visible non-minimized game window bounds `(x, y, width, height)` in virtual desktop pixels.
-    #[serde(default)]
-    pub window_rect: Option<(i32, i32, u32, u32)>,
-    /// Live game window title reported via `GetWindowTextW` (e.g. character name set by Windower/Ashita).
-    #[serde(default)]
-    pub window_title: Option<String>,
-}
-
-/// Commands sent from 64-bit `crystal` supervisor -> 32-bit `pol.exe` host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "cmd", rename_all = "snake_case")]
-pub enum HostCommand {
-    /// Warm-spawn `pol.exe` and preload `polcore.dll` with zero credentials or network traffic.
-    Park(Box<ParkSpec>),
-    /// Authenticate (and launch FFXI unless `start_game_immediately == false`).
-    Launch(Box<LaunchSpec>),
-    /// Immediately launch FFXI on an already `SignedIn` host using refreshed runtime settings.
-    StartGame(Box<LaunchSpec>),
-    /// Read the signed-in host's retained PlayOnline friend/blocked catalog and own availability.
-    ReadFriendRoster,
-    /// Sign out of PlayOnline and exit an idle `SignedIn` or `Parked` host.
-    SignOut,
-    /// Update whether this host stays signed into PlayOnline after FFXI exits.
-    SetKeepSignedIn { enabled: bool },
-    SubmitOtp { code: String },
-    SetEcoMode(EcoMode),
-    /// Authoritative OS/compositor focus override for environments (e.g. Linux Wayland under
-    /// Wine/XWayland) where Win32 `GetForegroundWindow()` cannot observe native desktop windows.
-    /// `Some(bool)` overrides focus; `None` restores pure Win32 focus detection.
-    SetExternalFocus { focused: Option<bool> },
-    FocusWindow,
-    /// Capture current Win32 `WINDOWPLACEMENT` (and restore maximized state) before applying a layout.
-    CaptureWindowPlacement,
-    /// Undo the last layout move by restoring the previously captured Win32 `WINDOWPLACEMENT`.
-    RestoreWindowPlacement,
-    MoveWindow {
-        x: i32,
-        y: i32,
-        #[serde(default)]
-        width: Option<u32>,
-        #[serde(default)]
-        height: Option<u32>,
-    },
-    /// Resize the game window in physical pixels without changing its `(x, y)` origin (`SWP_NOMOVE`).
-    /// Keeps Wine's `WM_NORMAL_HINTS` in sync with Wayland compositors without XWayland move unmaps.
-    ResizeWindow {
-        width: u32,
-        height: u32,
-    },
-    SetWindowVisible { visible: bool },
-    SetPreventIdlePriority { prevent: bool },
-    /// Suppress controller buttons consumed by a global launcher hotkey until physically released.
-    ConsumePadButtons { mask: u32 },
-    Shutdown,
-    ForceTerminate,
-}
-
-/// A PlayOnline friend or blocked entry copied from the signed-in 32-bit `polcore.dll` catalog.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RosterEntry {
-    pub slot: u16,
-    pub handle: String,
-    pub blocked: bool,
-    pub online: Option<bool>,
-    pub application: Option<u16>,
-}
-
-/// Events sent from 32-bit `pol.exe` host -> 64-bit `crystal` supervisor.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "evt", rename_all = "snake_case")]
-pub enum HostEvent {
-    Hello {
-        #[serde(default)]
-        supports_friend_roster: bool,
-        pid: u32,
-        wine_version: Option<String>,
-        /// Ephemeral loopback port on `127.0.0.1` where this live `pol.exe` accepts authenticated
-        /// Crystal Launcher reattachment if the UI closes and reopens while FFXI stays in game.
-        #[serde(default)]
-        reattach_port: Option<u16>,
-        /// Distinct 256-bit hex token generated in-process by `pol.exe` exclusively for
-        /// `reattach_port` (never passed via environment variables or inherited by child processes).
-        #[serde(default)]
-        reattach_token: Option<String>,
-        /// Process creation timestamp (`GetProcessTimes` 64-bit `FILETIME` on Windows) used to
-        /// prevent PID/port-reuse impersonation before reattaching.
-        #[serde(default)]
-        start_time: u64,
-    },
-    Stage(RuntimeStage),
-    NeedOtp,
-    FriendRoster {
-        entries: Option<Vec<RosterEntry>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        own_status: Option<u8>,
-    },
-    Telemetry(Telemetry),
-    Log {
-        level: LogLevel,
-        target: String,
-        message: String,
-    },
-    CrashNotice {
-        dump_path: Option<String>,
-        summary: String,
-    },
-    FatalError {
-        message: String,
-    },
 }
 
 #[cfg(test)]
@@ -496,5 +565,130 @@ mod tests {
         assert_eq!(GraphicsWrapper::default(), GraphicsWrapper::DgVoodoo2);
         #[cfg(not(target_os = "windows"))]
         assert_eq!(GraphicsWrapper::default(), GraphicsWrapper::DxvkD3d8);
+    }
+
+    #[test]
+    fn asset_pool_size_constants_match_ffxi_arena_math() {
+        assert_eq!(AssetPoolSize::default(), AssetPoolSize::Stock);
+        assert_eq!(AssetPoolSize::Stock.target_mib(), 192);
+        assert_eq!(AssetPoolSize::Stock.expected_arena_bytes(), 201_326_464);
+        assert!(!AssetPoolSize::Stock.is_extended());
+        assert_eq!(AssetPoolSize::Mb512.target_mib(), 512);
+        assert_eq!(AssetPoolSize::Mb512.expected_arena_bytes(), 536_870_784);
+        assert!(AssetPoolSize::Mb512.is_extended());
+        assert_eq!(AssetPoolSize::Gb1.target_mib(), 1024);
+        assert_eq!(AssetPoolSize::Gb1.expected_arena_bytes(), 1_073_741_696);
+        assert!(AssetPoolSize::Gb1.is_extended());
+    }
+
+    #[test]
+    fn native_fps_mode_defaults_off_and_helpers_work() {
+        assert_eq!(NativeFpsMode::default(), NativeFpsMode::Off);
+        assert_eq!(
+            NativeFpsMode::ALL,
+            [
+                NativeFpsMode::Off,
+                NativeFpsMode::Fps60SafeCutscenes,
+                NativeFpsMode::Fps60All,
+            ]
+        );
+        assert!(!NativeFpsMode::Off.is_enabled());
+        assert!(NativeFpsMode::Fps60SafeCutscenes.is_enabled());
+        assert!(NativeFpsMode::Fps60All.is_enabled());
+        assert_eq!(NativeFpsMode::Off.label(), "Off (Stock)");
+        assert_eq!(NativeFpsMode::Off.short_label(), "Off");
+        assert_eq!(
+            NativeFpsMode::Fps60SafeCutscenes.label(),
+            "60 FPS (Safe Cutscenes)"
+        );
+        assert_eq!(NativeFpsMode::Fps60SafeCutscenes.short_label(), "60 Safe");
+        assert_eq!(NativeFpsMode::Fps60All.label(), "60 FPS (Always)");
+        assert_eq!(NativeFpsMode::Fps60All.short_label(), "60 All");
+
+        for mode in NativeFpsMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            let decoded: NativeFpsMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
+    fn aniso_mode_defaults_off_and_levels_match() {
+        assert_eq!(AnisoMode::default(), AnisoMode::Off);
+        assert_eq!(AnisoMode::ALL, [AnisoMode::Off, AnisoMode::X8, AnisoMode::X16]);
+        assert_eq!(AnisoMode::Off.level(), 0);
+        assert_eq!(AnisoMode::X8.level(), 8);
+        assert_eq!(AnisoMode::X16.level(), 16);
+        assert_eq!(AnisoMode::Off.label(), "Off");
+        assert_eq!(AnisoMode::X8.label(), "8x");
+        assert_eq!(AnisoMode::X16.label(), "16x");
+
+        for mode in AnisoMode::ALL {
+            let json = serde_json::to_string(&mode).unwrap();
+            let decoded: AnisoMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(decoded, mode);
+        }
+    }
+
+    #[test]
+    fn launch_spec_and_retail_auth_backward_compatible_json_defaults() {
+        let legacy_launch_json = r#"{
+            "account_id": "acct-legacy",
+            "display_name": "Legacy",
+            "target": { "kind": "retail", "region": "us" },
+            "hook": "vanilla",
+            "wrapper": "dxvk_d3d8",
+            "eco": { "kind": "full" },
+            "auto_login_slot": null,
+            "prevent_idle_priority": true,
+            "block_unfocused_pad": false,
+            "virtual_config": {
+                "ffxi_dir": "C:\\FFXI",
+                "pol_dir": "C:\\POL",
+                "dwords": {},
+                "pad_mode": null,
+                "pad_sin": null,
+                "pad_ex_sin": null,
+                "pad_guid_hex": null
+            },
+            "retail_auth": {
+                "pol_id": "ABCD1234",
+                "pol_password": "pw",
+                "se_id": "se",
+                "se_password": "sepw"
+            }
+        }"#;
+        let mut spec: LaunchSpec = serde_json::from_str(legacy_launch_json).unwrap();
+        assert_eq!(spec.native_fps, NativeFpsMode::Off);
+        assert_eq!(spec.anisotropic_filtering, AnisoMode::Off);
+        assert!(!spec.ultrawide_aspect);
+        assert!(spec.zero_dsp_mute);
+        assert!(spec.crash_minidumps);
+        assert_eq!(spec.crash_dir, None);
+        assert!(spec.start_game_immediately);
+        assert!(!spec.keep_signed_in);
+        assert_eq!(spec.private_session, None);
+        let auth = spec.retail_auth.as_ref().unwrap();
+        assert!(!auth.defer_sqex_auth);
+        assert!(!auth.requires_otp);
+        assert_eq!(auth.initial_otp, None);
+
+        // Verify LaunchSpec round-trips with Some(PrivateSessionSpec) and zeroize_secrets scrubs both.
+        spec.private_session = Some(PrivateSessionSpec {
+            account_id: 31337,
+            session_hash: [0x5C; 16],
+            resolved_server_ip: [203, 0, 113, 10],
+            local_view_port: 54901,
+            hairpin: true,
+        });
+        let encoded = serde_json::to_string(&spec).unwrap();
+        let mut decoded: LaunchSpec = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, spec);
+        decoded.zeroize_secrets();
+        assert!(decoded.retail_auth.as_ref().unwrap().pol_password.is_empty());
+        assert_eq!(
+            decoded.private_session.as_ref().unwrap().session_hash,
+            [0u8; 16]
+        );
     }
 }

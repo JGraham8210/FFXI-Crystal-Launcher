@@ -6,7 +6,7 @@
 //!   with only a 24-byte `CRV2KEY1` reference marker on disk (`0600`), automatically migrating any
 //!   legacy `CRV2VLT1` file atomically.
 
-use crate::util::{zeroize_bytes, zeroize_string};
+use crate::util::{hex_nibble, unix_now_secs, zeroize_bytes, zeroize_string, Sha1};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -121,6 +121,9 @@ impl CredentialVault {
 
     #[cfg(not(target_os = "linux"))]
     pub fn save(&self, data_dir: &Path) -> Result<(), VaultError> {
+        if let Some(ref err) = self.access_error {
+            return Err(VaultError::Keyring(err.clone()));
+        }
         let mut plaintext = serde_json::to_vec(self)?;
         let sealed = protect_bytes(&plaintext);
         zeroize_bytes(&mut plaintext);
@@ -138,13 +141,15 @@ impl CredentialVault {
             .or_else(|| self.entries.get(account_id))
     }
 
-    pub fn set(&mut self, account_id: impl Into<String>, creds: AccountCredentials) {
+    pub fn set(&mut self, account_id: impl Into<String>, mut creds: AccountCredentials) {
         let id = account_id.into();
+        normalize_creds_totp(&mut creds);
         self.temporary.remove(&id);
         self.entries.insert(id, creds);
     }
 
-    pub fn set_temporary(&mut self, account_id: impl Into<String>, creds: AccountCredentials) {
+    pub fn set_temporary(&mut self, account_id: impl Into<String>, mut creds: AccountCredentials) {
+        normalize_creds_totp(&mut creds);
         self.temporary.insert(account_id.into(), creds);
     }
 
@@ -152,38 +157,21 @@ impl CredentialVault {
         std::mem::take(&mut self.temporary)
     }
 
-    pub fn merge(&mut self, account_id: impl Into<String>, mut creds: AccountCredentials) {
+    pub fn merge(&mut self, account_id: impl Into<String>, creds: AccountCredentials) {
         let id = account_id.into();
         self.temporary.remove(&id);
         let dst = self.entries.entry(id).or_default();
-        if !creds.se_id.is_empty() {
-            zeroize_string(&mut dst.se_id);
-            dst.se_id = std::mem::take(&mut creds.se_id);
+        merge_creds_into(dst, creds);
+    }
+
+    pub fn merge_temporary(&mut self, account_id: impl Into<String>, creds: AccountCredentials) {
+        let id = account_id.into();
+        if !self.temporary.contains_key(&id) {
+            let base = self.entries.get(&id).cloned().unwrap_or_default();
+            self.temporary.insert(id.clone(), base);
         }
-        if !creds.se_password.is_empty() {
-            zeroize_string(&mut dst.se_password);
-            dst.se_password = std::mem::take(&mut creds.se_password);
-        }
-        if !creds.pol_password.is_empty() {
-            zeroize_string(&mut dst.pol_password);
-            dst.pol_password = std::mem::take(&mut creds.pol_password);
-        }
-        if !creds.lsb_username.is_empty() {
-            zeroize_string(&mut dst.lsb_username);
-            dst.lsb_username = std::mem::take(&mut creds.lsb_username);
-        }
-        if !creds.lsb_password.is_empty() {
-            zeroize_string(&mut dst.lsb_password);
-            dst.lsb_password = std::mem::take(&mut creds.lsb_password);
-        }
-        if let Some(mut secret) = creds.totp_secret.take() {
-            if let Some(ref mut old) = dst.totp_secret {
-                zeroize_string(old);
-            }
-            let trimmed = secret.trim().to_string();
-            zeroize_string(&mut secret);
-            dst.totp_secret = (!trimmed.is_empty()).then_some(trimmed);
-        }
+        let dst = self.temporary.entry(id).or_default();
+        merge_creds_into(dst, creds);
     }
 
     pub fn remove(&mut self, account_id: &str) {
@@ -218,7 +206,41 @@ pub(crate) fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, VaultError> 
     }
     #[cfg(not(windows))]
     {
-        unprotect_bytes(ciphertext)
+        let _ = ciphertext;
+        Err(VaultError::Crypto(
+            "DPAPI decryption is only supported on Windows".into(),
+        ))
+    }
+}
+
+fn merge_creds_into(dst: &mut AccountCredentials, mut creds: AccountCredentials) {
+    if !creds.se_id.is_empty() {
+        zeroize_string(&mut dst.se_id);
+        dst.se_id = std::mem::take(&mut creds.se_id);
+    }
+    if !creds.se_password.is_empty() {
+        zeroize_string(&mut dst.se_password);
+        dst.se_password = std::mem::take(&mut creds.se_password);
+    }
+    if !creds.pol_password.is_empty() {
+        zeroize_string(&mut dst.pol_password);
+        dst.pol_password = std::mem::take(&mut creds.pol_password);
+    }
+    if !creds.lsb_username.is_empty() {
+        zeroize_string(&mut dst.lsb_username);
+        dst.lsb_username = std::mem::take(&mut creds.lsb_username);
+    }
+    if !creds.lsb_password.is_empty() {
+        zeroize_string(&mut dst.lsb_password);
+        dst.lsb_password = std::mem::take(&mut creds.lsb_password);
+    }
+    if let Some(mut secret) = creds.totp_secret.take() {
+        if let Some(ref mut old) = dst.totp_secret {
+            zeroize_string(old);
+        }
+        let normalized = normalize_totp_secret(&secret);
+        zeroize_string(&mut secret);
+        dst.totp_secret = normalized;
     }
 }
 
@@ -228,23 +250,19 @@ pub(crate) fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
 }
 
 #[cfg(windows)]
-fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
-    protect_bytes_with_entropy(plaintext, Some(VAULT_DPAPI_ENTROPY))
-}
-
-#[cfg(windows)]
-fn protect_bytes_with_entropy(
-    plaintext: &[u8],
+fn dpapi_transform(
+    input_bytes: &[u8],
     entropy: Option<&[u8]>,
+    protect: bool,
 ) -> Result<Vec<u8>, VaultError> {
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Cryptography::{
-        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+        CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
     let input = CRYPT_INTEGER_BLOB {
-        cbData: plaintext.len() as u32,
-        pbData: plaintext.as_ptr() as *mut u8,
+        cbData: input_bytes.len() as u32,
+        pbData: input_bytes.as_ptr() as *mut u8,
     };
     let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
         cbData: e.len() as u32,
@@ -252,25 +270,41 @@ fn protect_bytes_with_entropy(
     });
     let entropy_ptr = entropy_blob
         .as_ref()
-        .map(|b| b as *const CRYPT_INTEGER_BLOB)
-        .unwrap_or(std::ptr::null());
+        .map_or(std::ptr::null(), |b| b as *const CRYPT_INTEGER_BLOB);
     let mut output = CRYPT_INTEGER_BLOB {
         cbData: 0,
         pbData: std::ptr::null_mut(),
     };
     let ok = unsafe {
-        CryptProtectData(
-            &input,
-            std::ptr::null(),
-            entropy_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
+        if protect {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                entropy_ptr,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                entropy_ptr,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output,
+            )
+        }
     };
     if ok == 0 || output.pbData.is_null() {
-        return Err(VaultError::Crypto("DPAPI CryptProtectData failed".into()));
+        let op = if protect {
+            "CryptProtectData"
+        } else {
+            "CryptUnprotectData"
+        };
+        return Err(VaultError::Crypto(format!("DPAPI {op} failed")));
     }
     let out = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
     unsafe {
@@ -281,6 +315,19 @@ fn protect_bytes_with_entropy(
         LocalFree(output.pbData as _);
     }
     Ok(out)
+}
+
+#[cfg(windows)]
+fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
+    dpapi_transform(plaintext, Some(VAULT_DPAPI_ENTROPY), true)
+}
+
+#[cfg(all(windows, test))]
+fn protect_bytes_with_entropy(
+    plaintext: &[u8],
+    entropy: Option<&[u8]>,
+) -> Result<Vec<u8>, VaultError> {
+    dpapi_transform(plaintext, entropy, true)
 }
 
 #[cfg(windows)]
@@ -294,50 +341,7 @@ fn unprotect_bytes_with_entropy(
     ciphertext: &[u8],
     entropy: Option<&[u8]>,
 ) -> Result<Vec<u8>, VaultError> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
-    };
-
-    let input = CRYPT_INTEGER_BLOB {
-        cbData: ciphertext.len() as u32,
-        pbData: ciphertext.as_ptr() as *mut u8,
-    };
-    let entropy_blob = entropy.map(|e| CRYPT_INTEGER_BLOB {
-        cbData: e.len() as u32,
-        pbData: e.as_ptr() as *mut u8,
-    });
-    let entropy_ptr = entropy_blob
-        .as_ref()
-        .map(|b| b as *const CRYPT_INTEGER_BLOB)
-        .unwrap_or(std::ptr::null());
-    let mut output = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-    let ok = unsafe {
-        CryptUnprotectData(
-            &input,
-            std::ptr::null_mut(),
-            entropy_ptr,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut output,
-        )
-    };
-    if ok == 0 || output.pbData.is_null() {
-        return Err(VaultError::Crypto("DPAPI CryptUnprotectData failed".into()));
-    }
-    let out = unsafe { std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec() };
-    unsafe {
-        zeroize_bytes(std::slice::from_raw_parts_mut(
-            output.pbData,
-            output.cbData as usize,
-        ));
-        LocalFree(output.pbData as _);
-    }
-    Ok(out)
+    dpapi_transform(ciphertext, entropy, false)
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
@@ -345,7 +349,7 @@ fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(plaintext.to_vec())
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, VaultError> {
     Ok(ciphertext.to_vec())
 }
@@ -769,8 +773,154 @@ mod linux_keyring {
 
 // RFC 6238 TOTP (SHA-1, 6 digits, 30-second step)
 
+fn normalize_creds_totp(creds: &mut AccountCredentials) {
+    if let Some(mut raw) = creds.totp_secret.take() {
+        let normalized = normalize_totp_secret(&raw);
+        zeroize_string(&mut raw);
+        creds.totp_secret = normalized;
+    }
+}
+
+fn percent_decode_query_value(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                if i + 2 >= bytes.len() {
+                    zeroize_bytes(&mut out);
+                    return None;
+                }
+                let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+                else {
+                    zeroize_bytes(&mut out);
+                    return None;
+                };
+                out.push((hi << 4) | lo);
+                i += 3;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    match String::from_utf8(out) {
+        Ok(s) => Some(s),
+        Err(err) => {
+            let mut invalid = err.into_bytes();
+            zeroize_bytes(&mut invalid);
+            None
+        }
+    }
+}
+
+fn canonicalize_base32(raw: &str) -> Option<String> {
+    let mut canonical = String::with_capacity(raw.len());
+    let mut saw_padding = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_whitespace() || ch == '-' {
+            continue;
+        }
+        if ch == '=' {
+            saw_padding = true;
+            continue;
+        }
+        if saw_padding {
+            zeroize_string(&mut canonical);
+            return None;
+        }
+        let upper = ch.to_ascii_uppercase();
+        if matches!(upper, 'A'..='Z' | '2'..='7') {
+            canonical.push(upper);
+        } else {
+            zeroize_string(&mut canonical);
+            return None;
+        }
+    }
+    if canonical.is_empty() {
+        return None;
+    }
+    let Some(mut decoded) = decode_base32(&canonical) else {
+        zeroize_string(&mut canonical);
+        return None;
+    };
+    let valid = !decoded.is_empty();
+    zeroize_bytes(&mut decoded);
+    if valid {
+        Some(canonical)
+    } else {
+        zeroize_string(&mut canonical);
+        None
+    }
+}
+
+/// Normalize a user-supplied TOTP secret into canonical uppercase Base32 (no whitespace,
+/// hyphens, or `=` padding).
+///
+/// Accepts both raw Base32 keys (case-insensitive, ignoring whitespace/hyphens/trailing `=`)
+/// and `otpauth://totp/...?...&secret=...` authenticator URIs with percent-decoding.
+pub fn normalize_totp_secret(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("otpauth://"))
+    {
+        let rest = &trimmed[10..];
+        let (otp_type, after_type) = rest.split_once('/')?;
+        if !otp_type.eq_ignore_ascii_case("totp") {
+            return None;
+        }
+        let (_, query_and_frag) = after_type.split_once('?')?;
+        let query = query_and_frag
+            .split_once('#')
+            .map_or(query_and_frag, |(q, _)| q);
+        for pair in query.split('&') {
+            if let Some((k, v)) = pair.split_once('=')
+                && k.trim().eq_ignore_ascii_case("secret")
+            {
+                let mut decoded = percent_decode_query_value(v)?;
+                let norm = canonicalize_base32(&decoded);
+                zeroize_string(&mut decoded);
+                return norm;
+            }
+        }
+        return None;
+    }
+    canonicalize_base32(trimmed)
+}
+
+/// Compute a live 6-digit RFC 6238 TOTP preview and seconds remaining (`1..=30`) in the current
+/// 30-second step for a raw Base32 secret or `otpauth://totp/...` URI.
+pub fn preview_totp(input: &str) -> Option<(String, u64)> {
+    preview_totp_at(input, unix_now_secs())
+}
+
+/// Deterministic helper for [`preview_totp`] at an explicit Unix timestamp.
+pub fn preview_totp_at(input: &str, unix_secs: u64) -> Option<(String, u64)> {
+    let code = generate_totp(input, unix_secs)?;
+    let remaining = 30 - (unix_secs % 30);
+    Some((code, remaining))
+}
+
 pub fn generate_totp(base32_secret: &str, unix_secs: u64) -> Option<String> {
-    let mut key = decode_base32(base32_secret)?;
+    let mut normalized = normalize_totp_secret(base32_secret)?;
+    let mut key = match decode_base32(&normalized) {
+        Some(k) => k,
+        None => {
+            zeroize_string(&mut normalized);
+            return None;
+        }
+    };
+    zeroize_string(&mut normalized);
     if key.is_empty() {
         return None;
     }
@@ -812,7 +962,9 @@ fn decode_base32(input: &str) -> Option<Vec<u8>> {
 fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
     let mut k_block = [0u8; 64];
     if key.len() > 64 {
-        let mut hashed = sha1(key);
+        let mut h = Sha1::new();
+        h.update(key);
+        let mut hashed = h.finalize();
         k_block[..20].copy_from_slice(&hashed);
         zeroize_bytes(&mut hashed);
     } else {
@@ -825,80 +977,19 @@ fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
         opad[i] ^= k_block[i];
     }
     zeroize_bytes(&mut k_block);
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    inner.extend_from_slice(&ipad);
-    inner.extend_from_slice(msg);
-    zeroize_bytes(&mut ipad);
-    let mut inner_hash = sha1(&inner);
-    zeroize_bytes(&mut inner);
 
-    let mut outer = Vec::with_capacity(64 + 20);
-    outer.extend_from_slice(&opad);
-    outer.extend_from_slice(&inner_hash);
+    let mut inner = Sha1::new();
+    inner.update(&ipad);
+    inner.update(msg);
+    zeroize_bytes(&mut ipad);
+    let mut inner_hash = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(&opad);
+    outer.update(&inner_hash);
     zeroize_bytes(&mut opad);
     zeroize_bytes(&mut inner_hash);
-    let out = sha1(&outer);
-    zeroize_bytes(&mut outer);
-    out
-}
-
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h: [u32; 5] = [
-        0x6745_2301,
-        0xEFCD_AB89,
-        0x98BA_DCFE,
-        0x1032_5476,
-        0xC3D2_E1F0,
-    ];
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes(chunk[i * 4..(i + 1) * 4].try_into().unwrap());
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    }
-
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-    }
-    zeroize_bytes(&mut msg);
-    out
+    outer.finalize()
 }
 
 #[cfg(test)]
@@ -1004,5 +1095,210 @@ mod tests {
         // RFC 6238 / RFC 4226 SHA-1 test secret "12345678901234567890" in Base32 at T=59s -> 287082
         let code = generate_totp("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", 59).unwrap();
         assert_eq!(code, "287082");
+    }
+
+    #[test]
+    fn normalize_and_preview_totp_handles_raw_base32_and_otpauth_uris() {
+        // Raw Base32 with spaces, hyphens, lowercase, and trailing padding
+        assert_eq!(
+            normalize_totp_secret("  gezd-gnbv gy3t-qojq gezd-gnbv gy3t-qojq====  ").as_deref(),
+            Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+
+        // Standard otpauth://totp URI with issuer, percent-encoded secret padding, and fragment
+        let uri = "otpauth://totp/Square%20Enix:adventurer?issuer=Square%20Enix&secret=gezd%2Dgnbv%20gy3tqojqgezdgnbvgy3tqojq%3D%3D&digits=6&period=30#frag";
+        assert_eq!(
+            normalize_totp_secret(uri).as_deref(),
+            Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+        assert_eq!(generate_totp(uri, 59).as_deref(), Some("287082"));
+
+        // Case-insensitive scheme and query key + '+' decoded as space
+        let uri_upper = "OTPAUTH://TOTP/FFXI?SECRET=GEZD+GNBV+GY3T+QOJQ+GEZD+GNBV+GY3T+QOJQ";
+        assert_eq!(
+            normalize_totp_secret(uri_upper).as_deref(),
+            Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+
+        // preview_totp_at reports exact code and remaining seconds in 1..=30
+        assert_eq!(preview_totp_at(uri, 59), Some(("287082".into(), 1)));
+        assert_eq!(preview_totp_at(uri, 30), Some(("287082".into(), 30)));
+        assert_eq!(preview_totp_at(uri, 45), Some(("287082".into(), 15)));
+
+        // Live preview_totp returns 6 ASCII digits and remaining in 1..=30
+        let (live_code, live_rem) = preview_totp(uri).expect("live preview");
+        assert_eq!(live_code.len(), 6);
+        assert!(live_code.bytes().all(|b| b.is_ascii_digit()));
+        assert!((1..=30).contains(&live_rem));
+
+        // Reject invalid inputs: empty, too short (<1 byte), bad Base32 chars, mid padding,
+        // HOTP URIs, missing secret param, malformed percent encoding
+        assert_eq!(normalize_totp_secret(""), None);
+        assert_eq!(normalize_totp_secret("   "), None);
+        assert_eq!(normalize_totp_secret("A"), None);
+        assert_eq!(normalize_totp_secret("JBSW=Y3DP"), None);
+        assert_eq!(normalize_totp_secret("0189INVALID"), None);
+        assert_eq!(
+            normalize_totp_secret("otpauth://hotp/Test?secret=GEZDGNBVGY3TQOJQ"),
+            None
+        );
+        assert_eq!(
+            normalize_totp_secret("otpauth://totp/Test?issuer=SquareEnix"),
+            None
+        );
+        assert_eq!(
+            normalize_totp_secret("otpauth://totp/Test?secret=GEZD%ZZGNBV"),
+            None
+        );
+        assert_eq!(preview_totp("not-valid-0189"), None);
+
+        // Vault set / set_temporary / merge all persist normalized Base32
+        let mut vault = CredentialVault::default();
+        vault.set(
+            "acct-uri",
+            AccountCredentials {
+                se_id: String::new(),
+                se_password: String::new(),
+                pol_password: String::new(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: Some(uri.into()),
+            },
+        );
+        assert_eq!(
+            vault.get("acct-uri").and_then(|c| c.totp_secret.as_deref()),
+            Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+        );
+
+        vault.merge(
+            "acct-uri",
+            AccountCredentials {
+                se_id: String::new(),
+                se_password: String::new(),
+                pol_password: String::new(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: Some("  jbsw-y3dp ehpk-3pxp ".into()),
+            },
+        );
+        assert_eq!(
+            vault.get("acct-uri").and_then(|c| c.totp_secret.as_deref()),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+
+        vault.set_temporary(
+            "acct-tmp",
+            AccountCredentials {
+                se_id: String::new(),
+                se_password: String::new(),
+                pol_password: String::new(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: Some("otpauth://totp/Tmp?secret=jbswy3dpehpk3pxp".into()),
+            },
+        );
+        assert_eq!(
+            vault.get("acct-tmp").and_then(|c| c.totp_secret.as_deref()),
+            Some("JBSWY3DPEHPK3PXP")
+        );
+    }
+
+    #[test]
+    fn vault_save_refuses_overwrite_when_access_error_set_and_preserves_existing_file() {
+        let dir = crate::util::TestDir::new("vault-access-err");
+        let sentinel = b"CRV2VLT1-CORRUPT-OR-UNREADABLE-SENTINEL";
+        let vault_path = dir.join("vault.bin");
+        std::fs::write(&vault_path, sentinel).unwrap();
+
+        let mut vault = CredentialVault {
+            access_error: Some("DPAPI decrypt failed".into()),
+            ..Default::default()
+        };
+        vault.set_temporary(
+            "acct-1",
+            AccountCredentials {
+                se_id: "hero".into(),
+                se_password: "secret".into(),
+                pol_password: String::new(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: None,
+            },
+        );
+        let err = vault.save(dir.path()).expect_err("save must fail when access_error is set");
+        assert!(matches!(err, VaultError::Keyring(_)));
+        assert_eq!(
+            std::fs::read(&vault_path).unwrap(),
+            sentinel,
+            "existing vault.bin must never be overwritten while access_error is set"
+        );
+    }
+
+    #[test]
+    fn merge_temporary_preserves_partial_fields_and_unlock_transfers_them() {
+        let mut vault = CredentialVault {
+            access_error: Some("locked".into()),
+            ..Default::default()
+        };
+        vault.set_temporary(
+            "acct-1",
+            AccountCredentials {
+                se_id: "hero".into(),
+                se_password: "SePass!".into(),
+                pol_password: String::new(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: None,
+            },
+        );
+        vault.merge_temporary(
+            "acct-1",
+            AccountCredentials {
+                se_id: String::new(),
+                se_password: String::new(),
+                pol_password: "PolPass!".into(),
+                lsb_username: String::new(),
+                lsb_password: String::new(),
+                totp_secret: None,
+            },
+        );
+        let cur = vault.get("acct-1").unwrap();
+        assert_eq!(cur.se_id, "hero");
+        assert_eq!(cur.se_password, "SePass!");
+        assert_eq!(cur.pol_password, "PolPass!");
+
+        let mut unlocked = CredentialVault::default();
+        for (id, creds) in vault.take_temporary() {
+            unlocked.merge(id, creds);
+        }
+        let merged = unlocked.get("acct-1").unwrap();
+        assert_eq!(merged.se_password, "SePass!");
+        assert_eq!(merged.pol_password, "PolPass!");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn dpapi_unprotect_returns_error_on_non_windows() {
+        assert!(dpapi_unprotect(b"not-plaintext-ciphertext").is_err());
+    }
+
+    #[test]
+    fn normalize_totp_secret_handles_multibyte_utf8_straddling_byte_10() {
+        // Multi-byte UTF-8 characters (2-byte 'é', 3-byte '€', 4-byte '🔑') straddling byte 10.
+        for sample in [
+            "123456789é",
+            "12345678€",
+            "1234567🔑",
+            "otpauth:/é?secret=JBSWY3DPEHPK3PXP",
+            "  123456789é  ",
+        ] {
+            assert!(!sample.trim().is_char_boundary(10));
+            assert_eq!(normalize_totp_secret(sample), None);
+            assert_eq!(preview_totp_at(sample, 1_700_000_000), None);
+        }
+        assert_eq!(
+            normalize_totp_secret("OTPAUTH://totp/SquareEnix:hero?secret=JBSWY3DPEHPK3PXP"),
+            Some("JBSWY3DPEHPK3PXP".into())
+        );
     }
 }

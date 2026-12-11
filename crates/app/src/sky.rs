@@ -1,5 +1,6 @@
 use crate::theme::SkylineTheme;
-use crystal_core::VanaClock;
+use crystal_core::{i18n_fmt as fmt, is_japanese, t, VanaClock};
+use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
 /// Renders the Home atmospheric wash, FFXI crowd silhouette, and bottom dissolve.
@@ -73,6 +74,11 @@ pub fn render_sky_hero(
         "ui/gold-rule-dark.png"
     };
     let earth_time = clock.earth_time_string();
+    let hero_greeting = if greeting == "Welcome back to Vana'diel." {
+        fmt::local_greeting()
+    } else {
+        greeting
+    };
 
     div()
         .flex()
@@ -88,11 +94,11 @@ pub fn render_sky_hero(
         .child(
             div()
                 .font_family(SkylineTheme::FONT_SERIF)
-                .italic()
+                .when(!is_japanese(), |el| el.italic())
                 .text_size(if small { px(28.0) } else { px(36.0) })
                 .line_height(if small { px(32.0) } else { px(41.0) })
                 .text_color(theme.ink)
-                .child(greeting.to_string()),
+                .child(hero_greeting.to_string()),
         )
         .child(
             div()
@@ -121,6 +127,7 @@ pub fn render_sky_hero(
                 .items_center()
                 .h(px(22.0))
                 .gap(px(8.0))
+                .whitespace_nowrap()
                 .child(
                     div()
                         .w(px(7.5))
@@ -132,7 +139,7 @@ pub fn render_sky_hero(
                     div()
                         .text_size(px(13.0))
                         .text_color(theme.sub)
-                        .child("Vana'diel"),
+                        .child(t("Vana'diel")),
                 )
                 .child(
                     div()
@@ -148,14 +155,14 @@ pub fn render_sky_hero(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(theme.ink2)
-                        .child(clock.weekday.name()),
+                        .child(fmt::vana_weekday(clock.weekday)),
                 )
                 .child(div().text_size(px(12.0)).text_color(theme.gold).child("·"))
                 .child(
                     div()
                         .text_size(px(13.0))
                         .text_color(theme.ink2)
-                        .child(clock.moon_string()),
+                        .child(fmt::vana_moon_phase(clock.moon_name, clock.moon_percent)),
                 )
                 .child(div().text_size(px(12.0)).text_color(theme.gold).child("·"))
                 .child(
@@ -167,7 +174,7 @@ pub fn render_sky_hero(
                             div()
                                 .text_size(px(12.5))
                                 .text_color(theme.sub)
-                                .child("Earth"),
+                                .child(t("Earth")),
                         )
                         .child(
                             div()

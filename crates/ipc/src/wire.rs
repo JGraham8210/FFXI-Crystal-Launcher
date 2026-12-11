@@ -94,16 +94,22 @@ const SHA256_K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
-/// Streaming FIPS 180-4 SHA-256 implementation with Drop zeroization.
-struct Sha256State {
+/// Streaming FIPS 180-4 / RFC 6234 SHA-256 hasher with Drop zeroization.
+pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
     buf_len: usize,
     total_bytes: u64,
 }
 
-impl Sha256State {
-    fn new() -> Self {
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha256 {
+    pub const fn new() -> Self {
         Self {
             h: [
                 0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
@@ -166,15 +172,10 @@ impl Sha256State {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
 
-        for word in &mut w {
-            unsafe {
-                std::ptr::write_volatile(word, 0);
-            }
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        zeroize_u32_slice(&mut w);
     }
 
-    fn update(&mut self, mut data: &[u8]) {
+    pub fn update(&mut self, mut data: &[u8]) {
         self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
         if self.buf_len > 0 {
             let take = (64 - self.buf_len).min(data.len());
@@ -187,8 +188,9 @@ impl Sha256State {
             }
         }
         while data.len() >= 64 {
-            let block: &[u8; 64] = data[..64].try_into().unwrap();
-            Self::compress(&mut self.h, block);
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.h, &block);
             data = &data[64..];
         }
         if !data.is_empty() {
@@ -197,7 +199,7 @@ impl Sha256State {
         }
     }
 
-    fn finalize(mut self) -> [u8; 32] {
+    pub fn finalize(mut self) -> [u8; 32] {
         let bit_len = self.total_bytes.wrapping_mul(8);
         self.buf[self.buf_len] = 0x80;
         self.buf_len += 1;
@@ -216,18 +218,154 @@ impl Sha256State {
         }
         out
     }
+
+    pub fn finalize_hex(self) -> String {
+        hex_lower(&self.finalize())
+    }
 }
 
-impl Drop for Sha256State {
+impl Drop for Sha256 {
     fn drop(&mut self) {
         zeroize_byte_slice(&mut self.buf);
-        for word in &mut self.h {
-            unsafe {
-                std::ptr::write_volatile(word, 0);
+        zeroize_u32_slice(&mut self.h);
+    }
+}
+
+/// Streaming RFC 3174 SHA-1 hasher with Drop zeroization (shared by TOTP, POL auth, and legacy import).
+pub struct Sha1 {
+    h: [u32; 5],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bytes: u64,
+}
+
+impl Default for Sha1 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Sha1 {
+    pub const fn new() -> Self {
+        Self {
+            h: [
+                0x6745_2301,
+                0xEFCD_AB89,
+                0x98BA_DCFE,
+                0x1032_5476,
+                0xC3D2_E1F0,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bytes: 0,
+        }
+    }
+
+    fn compress(h: &mut [u32; 5], block: &[u8; 64]) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e] = *h;
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a
+                .rotate_left(5)
+                .wrapping_add(f)
+                .wrapping_add(e)
+                .wrapping_add(k)
+                .wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        zeroize_u32_slice(&mut w);
+    }
+
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress(&mut self.h, &self.buf);
+                self.buf_len = 0;
             }
         }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.h, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
     }
+
+    pub fn finalize(mut self) -> [u8; 20] {
+        let bit_len = self.total_bytes.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress(&mut self.h, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress(&mut self.h, &self.buf);
+
+        let mut out = [0u8; 20];
+        for (i, &word) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    pub fn finalize_hex(self) -> String {
+        hex_lower(&self.finalize())
+    }
+}
+
+impl Drop for Sha1 {
+    fn drop(&mut self) {
+        zeroize_byte_slice(&mut self.buf);
+        zeroize_u32_slice(&mut self.h);
+    }
+}
+
+fn zeroize_u32_slice(words: &mut [u32]) {
+    for word in words.iter_mut() {
+        // SAFETY: `word` is a valid, uniquely borrowed `u32` reference.
+        unsafe {
+            std::ptr::write_volatile(word, 0);
+        }
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
 }
 
 /// RFC 2104 HMAC-SHA256 over `parts` keyed by a 32-byte token, volatile-zeroizing key pads.
@@ -239,14 +377,14 @@ pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
         opad[i] ^= key[i];
     }
 
-    let mut inner = Sha256State::new();
+    let mut inner = Sha256::new();
     inner.update(&ipad);
     for part in parts {
         inner.update(part);
     }
     let mut inner_digest = inner.finalize();
 
-    let mut outer = Sha256State::new();
+    let mut outer = Sha256::new();
     outer.update(&opad);
     outer.update(&inner_digest);
     let mac = outer.finalize();
@@ -257,15 +395,33 @@ pub(crate) fn hmac_sha256(key: &[u8; 32], parts: &[&[u8]]) -> [u8; 32] {
     mac
 }
 
-/// Encode a 32-byte session token as 64 lowercase hex characters.
-pub fn encode_token_hex(token: &[u8; 32]) -> String {
+/// Encode arbitrary bytes as lowercase hexadecimal characters.
+pub fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in token {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+/// Decode an even-length ASCII hex string into raw bytes, returning `None` on invalid length/digits.
+pub fn decode_hex(hex: &str) -> Option<Vec<u8>> {
+    let (pairs, rem) = hex.as_bytes().as_chunks::<2>();
+    if !rem.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for &[h, l] in pairs {
+        out.push((hex_nibble(h)? << 4) | hex_nibble(l)?);
+    }
+    Some(out)
+}
+
+/// Encode a 32-byte session token as 64 lowercase hex characters.
+pub fn encode_token_hex(token: &[u8; 32]) -> String {
+    hex_lower(token)
 }
 
 /// Decode a 64-char hex string into a 32-byte session token.
@@ -283,7 +439,7 @@ pub fn decode_token_hex(hex: &str) -> Result<[u8; 32], WireError> {
     Ok(out)
 }
 
-fn hex_nibble(b: u8) -> Option<u8> {
+pub fn hex_nibble(b: u8) -> Option<u8> {
     match b {
         b'0'..=b'9' => Some(b - b'0'),
         b'a'..=b'f' => Some(b - b'a' + 10),
@@ -292,11 +448,14 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// Constant-time 32-byte comparison guarded with `black_box` to prevent compiler short-circuiting.
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
+/// Constant-time byte-slice comparison guarded with `black_box` to prevent short-circuiting.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= std::hint::black_box(a[i] ^ b[i]);
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= std::hint::black_box(x ^ y);
     }
     std::hint::black_box(diff) == 0
 }
@@ -349,7 +508,7 @@ pub fn write_client_handshake<S: Read + Write>(
     zeroize_byte_slice(&mut rest);
 
     let mut expected_s2c = hmac_sha256(token, &[b"s2c", &client_nonce, &server_nonce]);
-    let server_ok = ct_eq_32(&got_s2c, &expected_s2c);
+    let server_ok = ct_eq(&got_s2c, &expected_s2c);
     zeroize_byte_slice(&mut got_s2c);
     zeroize_byte_slice(&mut expected_s2c);
 
@@ -437,7 +596,7 @@ pub fn accept_server_handshake<S: Read + Write>(
     zeroize_byte_slice(&mut client_nonce);
     zeroize_byte_slice(&mut server_nonce);
 
-    let client_ok = ct_eq_32(&got_c2s, &expected_c2s);
+    let client_ok = ct_eq(&got_c2s, &expected_c2s);
     zeroize_byte_slice(&mut got_c2s);
     zeroize_byte_slice(&mut expected_c2s);
 
