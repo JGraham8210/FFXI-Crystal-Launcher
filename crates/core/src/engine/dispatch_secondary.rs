@@ -445,6 +445,9 @@ impl Engine {
             }
             EngineAction::CheckXIrisUpdate => self.check_xiris_update(),
             EngineAction::InstallXIris => self.install_xiris_action(),
+            EngineAction::ImportManualXIris(dir) => {
+                self.import_manual_xiris_action(dir.as_deref())
+            }
             EngineAction::RemoveXIris => self.remove_xiris_action(),
             EngineAction::OpenXIrisFolder => {
                 ensure_and_open_dir(&graphics::xiris_dir(&self.data_dir));

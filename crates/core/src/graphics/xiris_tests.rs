@@ -225,7 +225,7 @@ use super::*;
         let rel_v13 = xiris_fallback_release();
         stage_xiris_files(&dir, &host_v2, &unpacked_v13, &rel_v13).unwrap();
         assert!(xiris_installed(&dir));
-        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.13"));
+        assert_eq!(xiris_installed_version(&data_dir).as_deref(), Some("v1.0.14"));
         assert!(dir.join("xiris/xiris-helper.exe").is_file());
         assert!(dir.join("xiris/amd_fidelityfx_denoiser_dx12.dll").is_file());
         assert!(dir.join("xiris/nvngx_dlss.dll").is_file());
@@ -338,4 +338,91 @@ use super::*;
             fs::read(dir.join("xiris/settings/Hero.ini")).unwrap(),
             b"[ToneMap]\nExposure=1.2\n"
         );
+    }
+
+    #[test]
+    fn detects_and_imports_manual_xiris_from_pol_dir_preserving_settings_and_shader_cache() {
+        let root = TestDir::new("xiris-manual-import");
+        let data_dir = root.join("data");
+        let pol_dir = root.join("PlayOnlineViewer");
+        let host_exe = root.join("host_pol.exe");
+        fs::write(&host_exe, b"crystal-host-bin").unwrap();
+
+        // Populate a realistic manual XIris install inside PlayOnlineViewer alongside POL binaries.
+        fs::create_dir_all(pol_dir.join("xiris/settings")).unwrap();
+        fs::create_dir_all(pol_dir.join("xiris/lang")).unwrap();
+        fs::create_dir_all(pol_dir.join("data/unrelated")).unwrap();
+        fs::write(pol_dir.join("pol.exe"), fake_pe_bytes_tagged(b"se-pol")).unwrap();
+        fs::write(pol_dir.join("polcore.dll"), fake_pe_bytes_tagged(b"se-polcore")).unwrap();
+        fs::write(pol_dir.join("d3d8.dll"), fake_pe_bytes_tagged(b"manual-d3d8")).unwrap();
+        fs::write(pol_dir.join("xiris/xiris-helper.exe"), fake_pe_bytes_tagged(b"manual-helper")).unwrap();
+        fs::write(pol_dir.join("xiris/nvngx_dlss.dll"), fake_pe_bytes_tagged(b"manual-dlss")).unwrap();
+        fs::write(pol_dir.join("xiris/lang/ja.txt"), b"ja").unwrap();
+        fs::write(pol_dir.join("xiris/settings/global.ini"), b"[RT]\nBounce=2\n").unwrap();
+        fs::write(pol_dir.join("shader-cache.bin"), b"compiled-shaders").unwrap();
+        fs::write(pol_dir.join("lamp-places.txt"), b"bastok 1 2 3\n").unwrap();
+        fs::write(pol_dir.join("crystal-pol.json"), b"{}").unwrap();
+        fs::write(pol_dir.join("data/unrelated/big.dat"), b"ignored").unwrap();
+
+        // Detection finds PlayOnlineViewer (and resolves nested `xiris/` too).
+        assert_eq!(
+            detect_manual_xiris_dir(&data_dir, &[root.join("empty"), pol_dir.clone()]),
+            Some(pol_dir.clone())
+        );
+        assert_eq!(resolve_manual_xiris_root(&pol_dir.join("xiris")), Some(pol_dir.clone()));
+
+        // Direct manual drop into managed `xiris_dir` WITHOUT `pol.exe` is also recognized.
+        let managed = xiris_dir(&data_dir);
+        assert!(!xiris_installed(&managed));
+        let outcome = import_xiris_from_dir(&pol_dir.join("xiris"), &data_dir, &host_exe, None, None).unwrap();
+        assert_eq!(outcome.dir, managed);
+        assert_eq!(outcome.version, "manual");
+        assert!(xiris_installed(&managed));
+        assert_eq!(fs::read(managed.join("d3d8.dll")).unwrap(), fake_pe_bytes_tagged(b"manual-d3d8"));
+        assert_eq!(fs::read(managed.join("pol.exe")).unwrap(), b"crystal-host-bin");
+        assert_eq!(fs::read(managed.join("shader-cache.bin")).unwrap(), b"compiled-shaders");
+        assert_eq!(fs::read(managed.join("lamp-places.txt")).unwrap(), b"bastok 1 2 3\n");
+        assert_eq!(fs::read(managed.join("xiris/settings/global.ini")).unwrap(), b"[RT]\nBounce=2\n");
+        assert!(!managed.join("polcore.dll").exists(), "POL DLLs must never be copied into managed XIris");
+        assert!(!managed.join("crystal-pol.json").exists());
+        assert!(pol_dir.join("d3d8.dll").is_file(), "source manual folder must remain untouched");
+
+        // Removing `pol.exe` alone still leaves manual XIris recognized and `sync_xiris_host` restores it.
+        fs::remove_file(managed.join("pol.exe")).unwrap();
+        assert!(xiris_installed(&managed));
+        let resynced = sync_xiris_host(&managed, &host_exe).unwrap();
+        assert_eq!(fs::read(resynced).unwrap(), b"crystal-host-bin");
+
+        // Mixed-case directories (e.g. `Xiris/`, `Licenses/`) must still import cleanly on Linux.
+        let mixed_src = root.join("MixedCaseXIris");
+        let mixed_data = root.join("mixed_data");
+        fs::create_dir_all(mixed_src.join("Xiris/Lang")).unwrap();
+        fs::create_dir_all(mixed_src.join("Licenses")).unwrap();
+        fs::write(mixed_src.join("D3D8.dll"), fake_pe_bytes_tagged(b"mixed-d3d8")).unwrap();
+        fs::write(mixed_src.join("Xiris/xiris-helper.exe"), fake_pe_bytes_tagged(b"mixed-helper")).unwrap();
+        fs::write(mixed_src.join("Xiris/Lang/ja.txt"), b"ja-mixed").unwrap();
+        fs::write(mixed_src.join("Licenses/XIris.txt"), b"GPL-3.0").unwrap();
+        let mixed_out = import_xiris_from_dir(&mixed_src, &mixed_data, &host_exe, None, None).unwrap();
+        assert!(xiris_installed(&mixed_out.dir));
+        assert!(mixed_out.dir.join("Licenses/XIris.txt").is_file() || mixed_out.dir.join("licenses/XIris.txt").is_file());
+
+        // Intermediate symlinked `xiris/` directory must be rejected (never followed).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = root.join("outside_xiris");
+            fs::create_dir_all(outside.join("settings")).unwrap();
+            fs::write(outside.join("xiris-helper.exe"), fake_pe_bytes()).unwrap();
+            fs::write(outside.join("settings/secret.ini"), b"secret").unwrap();
+            let evil_src = root.join("evil_symlink_src");
+            fs::create_dir_all(&evil_src).unwrap();
+            fs::write(evil_src.join("d3d8.dll"), fake_pe_bytes()).unwrap();
+            symlink(&outside, evil_src.join("xiris")).unwrap();
+            assert!(!xiris_installed(&evil_src), "symlinked xiris/ dir must not pass detection");
+            assert!(
+                import_xiris_from_dir(&evil_src, &root.join("evil_data"), &host_exe, None, None)
+                    .is_err(),
+                "import must reject symlinked intermediate xiris/ directory"
+            );
+        }
     }

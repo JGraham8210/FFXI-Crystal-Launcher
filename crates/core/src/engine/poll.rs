@@ -71,6 +71,7 @@ impl Engine {
             changed = true;
         }
         while let Ok((prog, installed_ver)) = self.xiris_job_rx.try_recv() {
+            let mut should_check_xiris = false;
             if !prog.active {
                 if let Some(ref err) = prog.error {
                     self.logs.error("graphics", err.clone());
@@ -78,11 +79,20 @@ impl Engine {
                     self.logs.info("graphics", prog.step.clone());
                     if let Some(version) = installed_ver {
                         self.xiris_update = XIrisUpdateState::UpToDate { version };
+                    } else {
+                        self.xiris_update = XIrisUpdateState::Idle;
+                        should_check_xiris = true;
                     }
                 }
                 self.refresh_fs_probe_cache();
             }
             self.xiris_job = (prog.active || prog.error.is_some()).then_some(prog);
+            #[cfg(not(test))]
+            if should_check_xiris && self.cached_xiris_installed {
+                self.check_xiris_update();
+            }
+            #[cfg(test)]
+            let _ = should_check_xiris;
             changed = true;
         }
         while let Ok(state) = self.xiris_update_rx.try_recv() {

@@ -371,6 +371,14 @@ pub fn xiris_status_idle(installed_ver: &str) -> String {
     }
 }
 
+pub fn xiris_status_manual_detected(path: &str) -> String {
+    if is_japanese() {
+        format!("既存の XIris を検出 ({path}) · 取り込むか最新版を導入できます。")
+    } else {
+        format!("Existing XIris found in {path} · Import it into Crystal or install latest.")
+    }
+}
+
 pub fn xiris_addons_joined(parts_joined: &str) -> String {
     if is_japanese() {
         format!("{parts_joined} · XIris と連動して自動更新")

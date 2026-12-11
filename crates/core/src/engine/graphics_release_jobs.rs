@@ -11,6 +11,14 @@ use std::sync::Arc;
 
 
 
+fn format_xiris_addon_note(refreshed: &[&str]) -> String {
+    if refreshed.is_empty() {
+        String::new()
+    } else {
+        format!(" (auto-updated /xiris addon for {})", refreshed.join(" & "))
+    }
+}
+
 impl Engine {
     pub(super) fn maybe_auto_install_dgvoodoo(&mut self) {
         #[cfg(not(test))]
@@ -53,6 +61,8 @@ impl Engine {
             self.save_config();
             if wrapper == GraphicsWrapper::DgVoodoo2 {
                 self.maybe_auto_install_dgvoodoo();
+            } else if wrapper == GraphicsWrapper::XIris {
+                self.refresh_fs_probe_cache();
             }
             #[cfg(not(test))]
             if wrapper == GraphicsWrapper::XIris
@@ -283,14 +293,7 @@ impl Engine {
                 );
                 match res {
                     Ok(outcome) => {
-                        let addon_note = if outcome.refreshed_addons.is_empty() {
-                            String::new()
-                        } else {
-                            format!(
-                                " (auto-updated /xiris addon for {})",
-                                outcome.refreshed_addons.join(" & ")
-                            )
-                        };
+                        let addon_note = format_xiris_addon_note(&outcome.refreshed_addons);
                         let _ = tx.send((
                             DgVoodooProgress {
                                 active: false,
@@ -310,6 +313,75 @@ impl Engine {
                             DgVoodooProgress {
                                 active: false,
                                 step: "XIris install failed".into(),
+                                percent: 0,
+                                error: Some(err.to_string()),
+                            },
+                            None,
+                        ));
+                    }
+                }
+            })
+            .ok();
+    }
+
+    pub(super) fn import_manual_xiris_action(&mut self, src_dir: Option<&Path>) {
+        if self.xiris_job.as_ref().is_some_and(|j| j.active) {
+            return;
+        }
+        let Some(src_dir) = src_dir
+            .map(Path::to_path_buf)
+            .or_else(|| self.cached_manual_xiris_dir.clone())
+        else {
+            self.logs
+                .warn("graphics", "No manual XIris folder detected to import");
+            return;
+        };
+        let data_dir = self.data_dir.clone();
+        let host_exe = self.supervisor.host_exe().to_path_buf();
+        let windower_dir = self.resolved_hook_dir(HookLayer::Windower4);
+        let ashita_dir = self.resolved_hook_dir(HookLayer::Ashita4);
+        let tx = self.xiris_job_tx.clone();
+        self.xiris_job = Some(DgVoodooProgress {
+            active: true,
+            step: "Importing existing XIris…".into(),
+            percent: 25,
+            error: None,
+        });
+        self.logs.info(
+            "graphics",
+            format!("Importing existing XIris from '{}'…", src_dir.display()),
+        );
+        std::thread::Builder::new()
+            .name("crystal-xiris-import".into())
+            .spawn(move || {
+                match graphics::import_xiris_from_dir(
+                    &src_dir,
+                    &data_dir,
+                    &host_exe,
+                    windower_dir.as_deref(),
+                    ashita_dir.as_deref(),
+                ) {
+                    Ok(outcome) => {
+                        let addon_note = format_xiris_addon_note(&outcome.refreshed_addons);
+                        let _ = tx.send((
+                            DgVoodooProgress {
+                                active: false,
+                                step: format!(
+                                    "Imported XIris ({}) into {}{addon_note}",
+                                    outcome.version,
+                                    outcome.dir.display()
+                                ),
+                                percent: 100,
+                                error: None,
+                            },
+                            None,
+                        ));
+                    }
+                    Err(err) => {
+                        let _ = tx.send((
+                            DgVoodooProgress {
+                                active: false,
+                                step: "XIris import failed".into(),
                                 percent: 0,
                                 error: Some(err.to_string()),
                             },

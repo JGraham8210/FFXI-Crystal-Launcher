@@ -164,33 +164,56 @@ pub fn open_url_in_browser(url: &str, cx: &App) {
     #[cfg(windows)]
     {
         let _ = cx;
-        #[link(name = "shell32")]
-        unsafe extern "system" {
-            fn ShellExecuteW(
-                hwnd: *mut core::ffi::c_void,
-                lp_operation: *const u16,
-                lp_file: *const u16,
-                lp_parameters: *const u16,
-                lp_directory: *const u16,
-                n_show_cmd: i32,
-            ) -> isize;
-        }
-        const SW_SHOWNORMAL: i32 = 1;
-        let op: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
-        let mut wide: Vec<u16> = clean.encode_utf16().collect();
-        wide.push(0);
-        // SAFETY: `op` and `wide` are NUL-terminated UTF-16 buffers valid for this synchronous
-        // ShellExecuteW call; zero `cmd.exe` shell metacharacter interpretation occurs.
-        unsafe {
-            let _ = ShellExecuteW(
-                core::ptr::null_mut(),
-                op.as_ptr(),
-                wide.as_ptr(),
-                core::ptr::null(),
-                core::ptr::null(),
-                SW_SHOWNORMAL,
-            );
-        }
+        let url_owned = clean.to_owned();
+        // Run ShellExecuteW on a dedicated STA worker thread so Windows never re-enters GPUI's
+        // WndProc (e.g. WM_ACTIVATE/WM_KILLFOCUS) while the UI thread holds an AppCell borrow.
+        let _ = std::thread::Builder::new()
+            .name("crystal-open-url".into())
+            .spawn(move || {
+                #[link(name = "ole32")]
+                unsafe extern "system" {
+                    fn CoInitializeEx(pv_reserved: *const core::ffi::c_void, dw_co_init: u32)
+                        -> i32;
+                    fn CoUninitialize();
+                }
+                #[link(name = "shell32")]
+                unsafe extern "system" {
+                    fn ShellExecuteW(
+                        hwnd: *mut core::ffi::c_void,
+                        lp_operation: *const u16,
+                        lp_file: *const u16,
+                        lp_parameters: *const u16,
+                        lp_directory: *const u16,
+                        n_show_cmd: i32,
+                    ) -> isize;
+                }
+                const COINIT_APARTMENTTHREADED: u32 = 0x2;
+                const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+                const SW_SHOWNORMAL: i32 = 1;
+                let op: [u16; 5] = [b'o' as u16, b'p' as u16, b'e' as u16, b'n' as u16, 0];
+                let mut wide: Vec<u16> = url_owned.encode_utf16().collect();
+                wide.push(0);
+                // SAFETY: `op` and `wide` are NUL-terminated UTF-16 buffers valid for this
+                // off-UI-thread COM-initialized ShellExecuteW call; zero `cmd.exe` shell
+                // metacharacter interpretation occurs.
+                unsafe {
+                    let hr = CoInitializeEx(
+                        core::ptr::null(),
+                        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+                    );
+                    let _ = ShellExecuteW(
+                        core::ptr::null_mut(),
+                        op.as_ptr(),
+                        wide.as_ptr(),
+                        core::ptr::null(),
+                        core::ptr::null(),
+                        SW_SHOWNORMAL,
+                    );
+                    if hr >= 0 {
+                        CoUninitialize();
+                    }
+                }
+            });
     }
     #[cfg(not(windows))]
     {

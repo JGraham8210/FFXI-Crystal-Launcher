@@ -267,6 +267,8 @@ pub fn translate_job_step(raw: &str) -> String {
         "dgVoodoo2 install failed" => Some("dgVoodoo2 の導入に失敗しました"),
         "Starting XIris download…" => Some("XIris のダウンロードを開始中…"),
         "XIris install failed" => Some("XIris の導入に失敗しました"),
+        "Importing existing XIris…" => Some("既存の XIris を取り込み中…"),
+        "XIris import failed" => Some("XIris の取り込みに失敗しました"),
         "Installed" => Some("導入完了"),
         "No patch.txt manifest found — run Update to sync from PlayOnline" => {
             Some("patch.txt が見つかりません —「今すぐ更新」で公式サーバーと同期してください")

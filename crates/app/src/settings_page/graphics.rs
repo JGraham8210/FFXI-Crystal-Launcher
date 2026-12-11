@@ -7,7 +7,8 @@ use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, asset_pool_badge, bold_txt, card, card_heading, hairline, hbetween, hstack,
     inline_confirm_bar, job_progress_box, left_toggle_row, menu_check_item, mono_txt, pane_title,
-    pill_badge, redact_sensitive_text, seg_options, spawn_path_picker, toggle_switch, txt, vstack,
+    pill_badge, redact_sensitive_text, redact_user_path, seg_options, spawn_path_picker,
+    toggle_switch, txt, vstack,
 };
 use crate::{open_url_in_browser, CrystalApp};
 use crystal_core::locale::{fmt, status};
@@ -290,8 +291,14 @@ pub(super) fn render_graphics_pane(
                             XIrisUpdateState::Available(rel) => (Some(rel.tag.clone()), Some(rel.html_url.clone())),
                             _ => (None, None),
                         };
+                        let manual_xiris_dir = snap.manual_xiris_dir.clone();
                         let (status_line, status_color) = if !snap.xiris_installed {
-                            (t("Not installed · downloads the latest official release from KraturLabs/XIris.").to_string(), theme.sub)
+                            if let Some(ref manual_dir) = manual_xiris_dir {
+                                let safe_dir = redact_user_path(manual_dir, snap.settings.privacy_mode);
+                                (fmt::xiris_status_manual_detected(&safe_dir), theme.ice)
+                            } else {
+                                (t("Not installed · downloads the latest official release from KraturLabs/XIris.").to_string(), theme.sub)
+                            }
                         } else {
                             match &snap.xiris_update {
                                 XIrisUpdateState::Available(rel) => (fmt::xiris_status_available(&installed_ver, &rel.tag), theme.ice),
@@ -310,7 +317,8 @@ pub(super) fn render_graphics_pane(
                         } else {
                             t("Install XIris (latest)").to_string()
                         };
-                        let primary_accent = !xi_busy && (!snap.xiris_installed || available_tag.is_some());
+                        let primary_accent = !xi_busy
+                            && ((!snap.xiris_installed && manual_xiris_dir.is_none()) || available_tag.is_some());
                         let addon_status_text = {
                             let mut parts = Vec::new();
                             if snap.windower_detected {
@@ -353,11 +361,32 @@ pub(super) fn render_graphics_pane(
                                 .child(
                                     hstack(8.0)
                                         .flex_wrap()
+                                        .when(!snap.xiris_installed && !xi_busy && manual_xiris_dir.is_some(), |r| {
+                                            r.child(action_btn(
+                                                "set-xiris-import-detected",
+                                                t("Import detected XIris"),
+                                                true,
+                                                theme,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dispatch(
+                                                        EngineAction::ImportManualXIris(None),
+                                                        cx,
+                                                    );
+                                                }),
+                                            ))
+                                        })
                                         .child(action_btn("set-xiris-install", &primary_label, primary_accent, theme, cx.listener(move |this, _, _, cx| {
                                             if !xi_busy {
                                                 this.dispatch(EngineAction::InstallXIris, cx);
                                             }
                                         })))
+                                        .when(!snap.xiris_installed && !xi_busy, |r| {
+                                            r.child(action_btn("set-xiris-import-folder", t("Import folder…"), false, theme, cx.listener(|_, _, _, cx| {
+                                                spawn_path_picker(false, true, t("Select existing XIris folder"), cx, |app, p, cx| {
+                                                    app.dispatch(EngineAction::ImportManualXIris(Some(p)), cx);
+                                                });
+                                            })))
+                                        })
                                         .when(snap.xiris_installed && !xi_busy, |r| {
                                             let r = r
                                                 .child(action_btn("set-xiris-check", t(if xi_checking { "Checking…" } else { "Check updates" }), false, theme, cx.listener(move |this, _, _, cx| {

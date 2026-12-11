@@ -24,8 +24,10 @@ pub(crate) use fs::{
 pub(crate) use tools_pe::{system_exe, system_powershell};
 pub(crate) use tools_pe::{
     find_on_path, inspect_pe32_file, is_valid_pe, parse_pe32_header, pe32_export_names,
-    pe32_imports_dll_symbol, system_curl, system_tar,
+    pe32_imports_dll_symbol, system_curl, system_curl_supports_http2, system_tar,
 };
+#[cfg(test)]
+pub(crate) use tools_pe::parse_curl_version_supports_http2;
 #[cfg(windows)]
 pub(crate) use win32::{
     open_locked_share_read, run_elevated_windows, sha256_open_file_hex, spawn_elevated_windows,

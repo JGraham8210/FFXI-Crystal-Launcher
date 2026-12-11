@@ -1,8 +1,9 @@
 //! Managed `XIris` (DirectX 12 path-tracing wrapper) release discovery, staging,
 //! Linux/Proton D3D12 shim synchronization, and Windower 4 / Ashita v4 addon sync.
 
-use super::MAX_COPY_DEPTH;
 use crate::http::{fetch_https, RequestOpts};
+use crate::util::{is_real_dir, is_real_file, join_case_insensitive};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -15,13 +16,13 @@ const XIRIS_API_LATEST_URL: &str =
 const XIRIS_ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/KraturLabs/XIris/releases/download/";
 const XIRIS_ALLOWED_HTML_PREFIX: &str = "https://github.com/KraturLabs/XIris/";
-const XIRIS_FALLBACK_TAG: &str = "v1.0.13";
-const XIRIS_FALLBACK_ASSET: &str = "XIris-1.0.13.zip";
+const XIRIS_FALLBACK_TAG: &str = "v1.0.14";
+const XIRIS_FALLBACK_ASSET: &str = "XIris-1.0.14.zip";
 const XIRIS_FALLBACK_URL: &str =
-    "https://github.com/KraturLabs/XIris/releases/download/v1.0.13/XIris-1.0.13.zip";
+    "https://github.com/KraturLabs/XIris/releases/download/v1.0.14/XIris-1.0.14.zip";
 const XIRIS_FALLBACK_SHA256: &str =
-    "88c70548cff8911fea63b3b34e435a472b73d528bb7448a744fa738be069bc02";
-const XIRIS_FALLBACK_BYTES: u64 = 120_207_409;
+    "25aea6fd07586b2f68edc671896ecedc57aa16703a9b01d244c649b7824ef0da";
+const XIRIS_FALLBACK_BYTES: u64 = 120_109_832;
 const MAX_XIRIS_RELEASE_JSON_BYTES: u64 = 512 * 1024;
 pub(super) const MAX_XIRIS_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -86,22 +87,93 @@ pub fn xiris_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("graphics").join("xiris")
 }
 
-/// Locate `xiris-helper.exe` in either the `v1.0.9+` nested `xiris/` layout or the legacy flat layout.
-pub(super) fn find_xiris_helper(root: &Path) -> Option<PathBuf> {
-    let nested = root.join("xiris").join("xiris-helper.exe");
-    if nested.is_file() {
-        return Some(nested);
+/// Walk `segments` below `root` case-insensitively, requiring every directory hop to be a real
+/// non-symlink directory (`is_real_dir`). Returns `(full_disk_path, relative_path_with_disk_names)`.
+pub(super) fn resolve_real_subdir_ci(root: &Path, segments: &[&str]) -> Option<(PathBuf, PathBuf)> {
+    if !is_real_dir(root) {
+        return None;
     }
-    let flat = root.join("xiris-helper.exe");
-    flat.is_file().then_some(flat)
+    let mut cur = root.to_path_buf();
+    let mut rel = PathBuf::new();
+    for &seg in segments {
+        let next = join_case_insensitive(&cur, OsStr::new(seg));
+        if !is_real_dir(&next) {
+            return None;
+        }
+        let disk_name = next.file_name()?;
+        rel.push(disk_name);
+        cur = next;
+    }
+    Some((cur, rel))
 }
 
-/// Returns `true` when core `XIris` runtime binaries (`d3d8.dll`, `xiris-helper.exe`) and
-/// our synchronized `pol.exe` host are staged inside `dir`.
+/// Locate `xiris-helper.exe` in either the `v1.0.9+` nested `xiris/` layout or the legacy flat layout,
+/// verifying every intermediate directory and the helper file itself are real non-symlinks.
+pub(super) fn find_xiris_helper(root: &Path) -> Option<PathBuf> {
+    if let Some((xiris_sub, _)) = resolve_real_subdir_ci(root, &["xiris"]) {
+        let nested = join_case_insensitive(&xiris_sub, OsStr::new("xiris-helper.exe"));
+        if is_real_file(&nested) {
+            return Some(nested);
+        }
+    }
+    let flat = join_case_insensitive(root, OsStr::new("xiris-helper.exe"));
+    is_real_file(&flat).then_some(flat)
+}
+
+/// Returns `true` when core `XIris` runtime binaries (`d3d8.dll` and `xiris-helper.exe` or
+/// `xiris/xiris-helper.exe`) are present as real non-symlink files inside `dir`. `pol.exe` is
+/// synced on demand at launch so users who manually extract `XIris` into Crystal's managed folder
+/// are recognized immediately.
 pub fn xiris_installed(dir: &Path) -> bool {
-    dir.join("d3d8.dll").is_file()
+    is_real_dir(dir)
+        && is_real_file(&join_case_insensitive(dir, OsStr::new("d3d8.dll")))
         && find_xiris_helper(dir).is_some()
-        && dir.join("pol.exe").is_file()
+}
+
+/// Resolve a user-supplied or discovered directory to the root folder holding `d3d8.dll` and
+/// `xiris-helper.exe` (handling users who pick the nested `xiris/` subfolder directly).
+pub fn resolve_manual_xiris_root(dir: &Path) -> Option<PathBuf> {
+    if xiris_installed(dir) {
+        return Some(dir.to_path_buf());
+    }
+    if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("xiris"))
+        && let Some(parent) = dir.parent()
+        && xiris_installed(parent)
+    {
+        return Some(parent.to_path_buf());
+    }
+    None
+}
+
+pub(super) fn paths_refer_to_same_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    match (fs::canonicalize(a), fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+/// Probe candidate directories (e.g. `PlayOnlineViewer`, `FINAL FANTASY XI`, launcher directory)
+/// for an existing manual `XIris` installation outside Crystal's managed `xiris_dir`.
+pub fn detect_manual_xiris_dir(data_dir: &Path, candidates: &[PathBuf]) -> Option<PathBuf> {
+    let managed = xiris_dir(data_dir);
+    for cand in candidates {
+        if cand.as_os_str().is_empty() || !cand.is_dir() {
+            continue;
+        }
+        let Some(root) = resolve_manual_xiris_root(cand) else {
+            continue;
+        };
+        if !paths_refer_to_same_dir(&root, &managed) {
+            return Some(root);
+        }
+    }
+    None
 }
 
 /// Return the installed `XIris` version tag recorded in `xiris-manifest.json` (e.g. `"v1.0.3"`).
@@ -381,46 +453,65 @@ pub fn fetch_latest_xiris_release() -> io::Result<XIrisReleaseInfo> {
 }
 
 pub(super) fn find_xiris_unpacked_root(unpacked: &Path) -> Option<PathBuf> {
-    if unpacked.join("d3d8.dll").is_file() && find_xiris_helper(unpacked).is_some() {
+    if xiris_installed(unpacked) {
         return Some(unpacked.to_path_buf());
     }
     for entry in fs::read_dir(unpacked).ok()?.flatten() {
         let path = entry.path();
-        if path.is_dir()
-            && path.join("d3d8.dll").is_file()
-            && find_xiris_helper(&path).is_some()
-        {
+        if is_real_dir(&path) && xiris_installed(&path) {
             return Some(path);
         }
     }
     None
 }
 
-pub(super) fn collect_relative_files(
-    root: &Path,
-    rel_prefix: &Path,
-    out: &mut Vec<PathBuf>,
-    depth: usize,
-) -> io::Result<()> {
-    if depth > MAX_COPY_DEPTH {
-        return Ok(());
-    }
-    let cur = if rel_prefix.as_os_str().is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel_prefix)
-    };
-    for entry in fs::read_dir(&cur)? {
-        let entry = entry?;
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+/// Collect regular non-symlink files from the root and the known `XIris` subdirectories only
+/// (verifying every intermediate directory is a real non-symlink directory and matching
+/// case-insensitively on Linux), avoiding deep recursion into unrelated game folders.
+pub(super) fn collect_xiris_candidate_files(root: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    const SUBDIRS: &[&[&str]] = &[
+        &[],
+        &["xiris"],
+        &["xiris", "lang"],
+        &["addons", "xiris"],
+        &["windower", "xiris"],
+        &["licenses"],
+        &["shaders"],
+    ];
+    for segments in SUBDIRS {
+        let (dir, rel_prefix) = if segments.is_empty() {
+            if !is_real_dir(root) {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Cannot read XIris directory '{}'", root.display()),
+                ));
+            }
+            (root.to_path_buf(), PathBuf::new())
+        } else {
+            let Some(found) = resolve_real_subdir_ci(root, segments) else {
+                continue;
+            };
+            found
+        };
+        let Ok(entries) = fs::read_dir(&dir) else {
+            if segments.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("Cannot read XIris directory '{}'", dir.display()),
+                ));
+            }
             continue;
-        }
-        let rel = rel_prefix.join(entry.file_name());
-        if meta.is_dir() {
-            collect_relative_files(root, &rel, out, depth + 1)?;
-        } else if meta.is_file() {
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !is_real_file(&path) {
+                continue;
+            }
+            let rel = if rel_prefix.as_os_str().is_empty() {
+                PathBuf::from(entry.file_name())
+            } else {
+                rel_prefix.join(entry.file_name())
+            };
             out.push(rel);
         }
     }

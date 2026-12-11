@@ -1,7 +1,7 @@
 //! Unified HTTPS transport (hardened system `curl` with `-q`, HTTPS-only redirects, streaming
 //! byte ceilings, effective-URL validation, and resumable file downloads) plus shared HTML helpers.
 
-use crate::util::{reject_if_symlink, system_curl};
+use crate::util::{reject_if_symlink, system_curl, system_curl_supports_http2};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -215,7 +215,7 @@ fn spawn_curl_base(opts: &RequestOpts<'_>, include_headers: bool) -> Result<Comm
     if opts.max_bytes > 0 && !opts.head_only {
         cmd.args(["--max-filesize", &opts.max_bytes.to_string()]);
     }
-    if opts.http2 {
+    if opts.http2 && system_curl_supports_http2() {
         cmd.arg("--http2");
     }
     if include_headers {
@@ -264,13 +264,7 @@ pub(crate) fn fetch_https(
     let effective_url = extract_effective_url_from_stderr(&output.stderr);
 
     if !output.status.success() {
-        let stderr_text = String::from_utf8_lossy(&output.stderr);
-        let clean_err = stderr_text
-            .lines()
-            .filter(|l| !l.trim().starts_with(EFFECTIVE_URL_MARKER))
-            .collect::<Vec<_>>()
-            .join(" ");
-        let trimmed = clean_err.trim();
+        let trimmed = clean_curl_stderr(&output.stderr);
         return Err(if output.status.code() == Some(63) {
             HttpError::TooLarge("Remote HTTPS response exceeded safety size limit.".into())
         } else if trimmed.is_empty() {
@@ -337,7 +331,7 @@ pub(crate) fn stream_https_to_writer(
     }
 }
 
-fn parse_included_http_headers(
+pub(crate) fn parse_included_http_headers(
     raw: &[u8],
     head_only: bool,
     check_redirect: Option<&dyn Fn(&str) -> bool>,
@@ -482,6 +476,25 @@ pub(crate) fn extract_effective_url_from_stderr(stderr_bytes: &[u8]) -> String {
         .unwrap_or_default()
 }
 
+pub(crate) fn clean_curl_stderr(stderr_bytes: &[u8]) -> String {
+    let text = String::from_utf8_lossy(stderr_bytes);
+    let cleaned = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(EFFECTIVE_URL_MARKER))
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.len() <= 240 {
+        cleaned
+    } else {
+        let mut end = 240;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &cleaned[..end])
+    }
+}
+
 /// Probe whether `url` supports HTTP byte ranges (`206 Partial Content`) with a 1-byte `0-0` GET.
 pub(crate) fn probe_single_byte_range(
     url: &str,
@@ -499,11 +512,14 @@ pub(crate) fn probe_single_byte_range(
         cmd.creation_flags(0x0800_0000);
     }
     cmd.args([
-        "-q", "-fsSL", "--http2",
+        "-q", "-fsSL",
         "--proto", "=https", "--proto-redir", "=https",
         "--max-redirs", "5", "--max-time", "8",
         "-r", "0-0", "-D", "-", "-o", null_dev,
     ]);
+    if system_curl_supports_http2() {
+        cmd.arg("--http2");
+    }
     for h in headers {
         cmd.args(["-H", h]);
     }
@@ -603,7 +619,7 @@ where
             "-D", "-",
             "--write-out", &format!("%{{stderr}}\n{EFFECTIVE_URL_MARKER}%{{url_effective}}\n"),
         ]);
-        if spec.http2 {
+        if spec.http2 && system_curl_supports_http2() {
             cmd.arg("--http2");
         }
         if let Some(mt) = spec.max_time_secs {
@@ -623,7 +639,8 @@ where
 
         let mut child = cmd.spawn()?;
         let redirect_violation = Arc::new(AtomicBool::new(false));
-        let meta_state: Arc<Mutex<(u16, String)>> = Arc::new(Mutex::new((0, String::new())));
+        let meta_state: Arc<Mutex<(u16, String, String)>> =
+            Arc::new(Mutex::new((0, String::new(), String::new())));
 
         let wait_result = std::thread::scope(|scope| {
             let stdout = child.stdout.take();
@@ -649,8 +666,10 @@ where
                 let mut raw_err = Vec::new();
                 let _ = pipe.take(16 * 1024).read_to_end(&mut raw_err);
                 let eff = extract_effective_url_from_stderr(&raw_err);
+                let detail = clean_curl_stderr(&raw_err);
                 if let Ok(mut st) = err_state.lock() {
                     st.1 = eff;
+                    st.2 = detail;
                 }
             });
 
@@ -709,7 +728,10 @@ where
             Err(e) => return Err(e),
         };
 
-        let (http_code, eff_url) = meta_state.lock().map(|g| (g.0, g.1.clone())).unwrap_or_default();
+        let (http_code, eff_url, err_detail) = meta_state
+            .lock()
+            .map(|g| (g.0, g.1.clone(), g.2.clone()))
+            .unwrap_or_default();
         if redirect_violation.load(Ordering::Acquire)
             || (status.success() && !check_effective(&eff_url))
         {
@@ -741,50 +763,15 @@ where
         if !spec.allow_resume {
             let _ = std::fs::remove_file(spec.dest);
         }
-        return Err(HttpError::Network(format!(
-            "download failed ({status}, HTTP {http_code}) for {}",
-            spec.url
-        )));
+        return Err(HttpError::Network(if err_detail.is_empty() {
+            format!("download failed ({status}, HTTP {http_code}) for {}", spec.url)
+        } else {
+            format!("download failed ({status}, HTTP {http_code}: {err_detail}) for {}", spec.url)
+        }));
     }
 
     Err(HttpError::Network(format!(
         "download failed after range-restart fallback for {}",
         spec.url
     )))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn included_headers_pick_earliest_separator_and_stop_before_http_prefixed_body() {
-        // 1. LF-only HTTP/2 headers followed by a body containing CRLF blank lines (`\r\n\r\n`).
-        let lf_raw = b"HTTP/2 200\ncontent-type: text/plain\nx-tag: crystal\n\nline1\r\n\r\nX-Fake: 1\r\n\r\nline2";
-        let (st, hdrs, cur) = parse_included_http_headers(lf_raw, false, None).unwrap();
-        assert_eq!(st, 200);
-        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/plain"));
-        assert_eq!(hdrs.get("x-tag").map(String::as_str), Some("crystal"));
-        assert!(!hdrs.contains_key("x-fake"));
-        assert_eq!(&lf_raw[cur..], b"line1\r\n\r\nX-Fake: 1\r\n\r\nline2");
-
-        // 2. Proxy CONNECT + 100 Continue + 302 redirect + final 200 whose body starts with "HTTP/".
-        let chain = concat!(
-            "HTTP/1.1 200 Connection established\r\n\r\n",
-            "HTTP/1.1 100 Continue\r\n\r\n",
-            "HTTP/1.1 302 Found\r\nLocation: https://www.playonline.com/ok\r\n\r\n",
-            "HTTP/2 200\nserver: pol\n\n",
-            "HTTP/1.1 503 BodyStartsWithHttp\r\nX-Body-Header: bad\r\n\r\npayload"
-        );
-        let allow_pol = |loc: &str| loc.starts_with("https://www.playonline.com/");
-        let (st2, hdrs2, cur2) =
-            parse_included_http_headers(chain.as_bytes(), false, Some(&allow_pol)).unwrap();
-        assert_eq!(st2, 200);
-        assert_eq!(hdrs2.get("server").map(String::as_str), Some("pol"));
-        assert!(!hdrs2.contains_key("x-body-header"));
-        assert_eq!(
-            &chain.as_bytes()[cur2..],
-            b"HTTP/1.1 503 BodyStartsWithHttp\r\nX-Body-Header: bad\r\n\r\npayload"
-        );
-    }
 }

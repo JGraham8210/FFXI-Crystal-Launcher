@@ -6,6 +6,8 @@ use std::fs;
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 #[cfg(windows)]
 pub(crate) fn system_exe(name: &str) -> PathBuf {
@@ -64,6 +66,46 @@ pub(crate) fn system_curl() -> Option<PathBuf> {
     {
         resolve_unix_system_tool("curl")
     }
+}
+
+/// Inspect `curl --version` output to determine whether the installed `libcurl` supports `--http2`.
+/// Windows `System32\curl.exe` (Schannel) is built without `nghttp2` and exits with code 2 if
+/// `--http2` is passed.
+pub(crate) fn parse_curl_version_supports_http2(version_stdout: &str) -> bool {
+    version_stdout.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("Features:")
+            .is_some_and(|rest| {
+                rest.split_whitespace()
+                    .any(|tok| tok.eq_ignore_ascii_case("HTTP2"))
+            })
+    })
+}
+
+/// Cached probe for whether `system_curl()` supports `--http2` (once per process).
+pub(crate) fn system_curl_supports_http2() -> bool {
+    static SUPPORTS_HTTP2: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS_HTTP2.get_or_init(|| {
+        let Some(curl) = system_curl() else {
+            return false;
+        };
+        let mut cmd = Command::new(curl);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.args(["-q", "--version"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| {
+                parse_curl_version_supports_http2(&String::from_utf8_lossy(&out.stdout))
+            })
+    })
 }
 
 pub(crate) fn system_tar() -> Option<PathBuf> {

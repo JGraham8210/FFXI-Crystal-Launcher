@@ -499,3 +499,60 @@ use std::fs;
         let mut probe_reader = BufReader::new(proxy_hdrs.as_bytes());
         assert!(parse_probe_range_headers(&mut probe_reader, &check_redir));
     }
+
+    #[test]
+    fn included_headers_pick_earliest_separator_and_stop_before_http_prefixed_body() {
+        use crate::http::{clean_curl_stderr, parse_included_http_headers};
+
+        let lf_raw = b"HTTP/2 200\ncontent-type: text/plain\nx-tag: crystal\n\nline1\r\n\r\nX-Fake: 1\r\n\r\nline2";
+        let (st, hdrs, cur) = parse_included_http_headers(lf_raw, false, None).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(hdrs.get("content-type").map(String::as_str), Some("text/plain"));
+        assert_eq!(hdrs.get("x-tag").map(String::as_str), Some("crystal"));
+        assert!(!hdrs.contains_key("x-fake"));
+        assert_eq!(&lf_raw[cur..], b"line1\r\n\r\nX-Fake: 1\r\n\r\nline2");
+
+        let chain = concat!(
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.1 100 Continue\r\n\r\n",
+            "HTTP/1.1 302 Found\r\nLocation: https://www.playonline.com/ok\r\n\r\n",
+            "HTTP/2 200\nserver: pol\n\n",
+            "HTTP/1.1 503 BodyStartsWithHttp\r\nX-Body-Header: bad\r\n\r\npayload"
+        );
+        let allow_pol = |loc: &str| loc.starts_with("https://www.playonline.com/");
+        let (st2, hdrs2, cur2) =
+            parse_included_http_headers(chain.as_bytes(), false, Some(&allow_pol)).unwrap();
+        assert_eq!(st2, 200);
+        assert_eq!(hdrs2.get("server").map(String::as_str), Some("pol"));
+        assert!(!hdrs2.contains_key("x-body-header"));
+        assert_eq!(
+            &chain.as_bytes()[cur2..],
+            b"HTTP/1.1 503 BodyStartsWithHttp\r\nX-Body-Header: bad\r\n\r\npayload"
+        );
+
+        let err_bytes = b"curl: (2) option --http2 unsupported\nCRYSTAL_EFFECTIVE_URL:https://example.com/\n";
+        assert_eq!(clean_curl_stderr(err_bytes), "curl: (2) option --http2 unsupported");
+    }
+
+    #[test]
+    fn parse_curl_version_detects_windows_schannel_without_http2_vs_linux_with_http2() {
+        let win11_curl = concat!(
+            "curl 8.22.0 (Windows) libcurl/8.22.0 Schannel zlib/1.3.2 WinIDN WinLDAP\r\n",
+            "Release-Date: 2026-09-03\r\n",
+            "Protocols: dict file ftp ftps http https\r\n",
+            "Features: alt-svc AsynchDNS HSTS HTTPS-proxy IDN IPv6 Kerberos Largefile libz SPNEGO SSL SSPI threadsafe Unicode UnixSockets\r\n",
+        );
+        assert!(
+            !parse_curl_version_supports_http2(win11_curl),
+            "Windows Schannel curl.exe lacks nghttp2 and must not receive --http2"
+        );
+
+        let linux_curl = concat!(
+            "curl 8.12.1 (x86_64-pc-linux-gnu) libcurl/8.12.1 OpenSSL/3.4.1 nghttp2/1.64.0\n",
+            "Features: alt-svc AsynchDNS brotli HSTS HTTP2 HTTP3 HTTPS-proxy IPv6 Largefile SSL zstd\n",
+        );
+        assert!(parse_curl_version_supports_http2(linux_curl));
+
+        // Do not false-match HTTP200 or substring inside a non-Features line.
+        assert!(!parse_curl_version_supports_http2("Protocols: HTTP2\nFeatures: SSL HTTP3\n"));
+    }

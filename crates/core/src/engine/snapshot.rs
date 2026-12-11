@@ -442,6 +442,10 @@ impl Engine {
             }),
             xiris_installed: self.cached_xiris_installed,
             xiris_version: self.cached_xiris_version.clone(),
+            manual_xiris_dir: self.cached_manual_xiris_dir.as_ref().map(|p| {
+                let s = p.display().to_string();
+                if masked { scrub(&s) } else { s }
+            }),
             xiris_job: self.xiris_job.clone().map(|mut j| {
                 if masked || ja {
                     j.step = loc_step(&j.step);
@@ -513,6 +517,28 @@ impl Engine {
         self.cached_xiris_installed =
             graphics::xiris_installed(&graphics::xiris_dir(&self.data_dir));
         self.cached_xiris_version = graphics::xiris_installed_version(&self.data_dir);
+        self.cached_manual_xiris_dir = if self.cached_xiris_installed {
+            None
+        } else {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            for inst in &self.config.installations {
+                if !inst.pol_dir.is_empty() {
+                    candidates.push(PathBuf::from(&inst.pol_dir));
+                }
+                if !inst.ffxi_dir.is_empty() {
+                    candidates.push(PathBuf::from(&inst.ffxi_dir));
+                }
+            }
+            if let Some(parent) = self.supervisor.host_exe().parent() {
+                candidates.push(parent.to_path_buf());
+            }
+            if let Ok(exe) = std::env::current_exe()
+                && let Some(parent) = exe.parent()
+            {
+                candidates.push(parent.to_path_buf());
+            }
+            graphics::detect_manual_xiris_dir(&self.data_dir, &candidates)
+        };
         let windower_dir = self.resolved_hook_dir(HookLayer::Windower4);
         let ashita_dir = self.resolved_hook_dir(HookLayer::Ashita4);
         self.cached_xiris_addons =

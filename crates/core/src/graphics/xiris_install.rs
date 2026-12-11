@@ -1,9 +1,10 @@
 //! `XIris` archive staging, Linux/Proton D3D12 shim sync, Windower/Ashita addon sync, and removal.
 
 use super::xiris::{
-    collect_relative_files, fetch_latest_xiris_release, find_xiris_helper,
+    collect_xiris_candidate_files, fetch_latest_xiris_release, find_xiris_helper,
     find_xiris_unpacked_root, is_allowed_xiris_staged_file, is_safe_relative_path,
-    normalize_manifest_rel, validate_xiris_release, xiris_dir, xiris_fallback_release,
+    normalize_manifest_rel, paths_refer_to_same_dir, resolve_manual_xiris_root,
+    resolve_real_subdir_ci, validate_xiris_release, xiris_dir, xiris_fallback_release,
     xiris_installed, xiris_installed_version, XIrisAddonStatus, XIrisInstallOutcome,
     XIrisManifest, XIrisReleaseInfo, MAX_XIRIS_ARCHIVE_BYTES,
 };
@@ -13,9 +14,11 @@ use super::{
 };
 use crate::installer::{download_file_resumable, extract_zip_archive};
 use crate::util::{
-    check_zip_archive_safe, is_real_file, is_valid_pe, verify_file_sha256_hex, write_private_atomic,
+    check_zip_archive_safe, is_real_file, is_valid_pe, join_case_insensitive,
+    verify_file_sha256_hex, write_private_atomic,
 };
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -45,7 +48,8 @@ pub(super) fn stage_xiris_files(
             "Extracted XIris archive is missing d3d8.dll or xiris-helper.exe.",
         )
     })?;
-    let d3d8_bytes = fs::read(src_root.join("d3d8.dll"))?;
+    let d3d8_src = join_case_insensitive(&src_root, OsStr::new("d3d8.dll"));
+    let d3d8_bytes = fs::read(&d3d8_src)?;
     let helper_bytes = fs::read(&helper_src)?;
     if !is_valid_pe(&d3d8_bytes) || !is_valid_pe(&helper_bytes) {
         return Err(io::Error::new(
@@ -59,11 +63,13 @@ pub(super) fn stage_xiris_files(
         .and_then(|s| serde_json::from_str(&s).ok());
 
     let mut rel_files = Vec::new();
-    collect_relative_files(&src_root, Path::new(""), &mut rel_files, 0)?;
+    collect_xiris_candidate_files(&src_root, &mut rel_files)?;
 
     // Pass 1: Read and PE-validate ALL allowlisted archive payloads BEFORE touching any live file
     // so a corrupt/tampered binary never leaves a mixed-version install on disk.
-    let mut validated_files: Vec<(PathBuf, String, Vec<u8>)> = Vec::new();
+    let mut validated_files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut saw_d3d8 = false;
+    let mut saw_helper = false;
     for rel in &rel_files {
         if !is_safe_relative_path(rel) {
             continue;
@@ -80,7 +86,18 @@ pub(super) fn stage_xiris_files(
                 format!("Extracted XIris binary '{norm}' failed PE header validation."),
             ));
         }
-        validated_files.push((rel.clone(), norm, bytes));
+        if lower == "d3d8.dll" {
+            saw_d3d8 = true;
+        } else if lower == "xiris-helper.exe" || lower == "xiris/xiris-helper.exe" {
+            saw_helper = true;
+        }
+        validated_files.push((norm, bytes));
+    }
+    if !saw_d3d8 || !saw_helper {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "XIris source is missing a non-symlink d3d8.dll or xiris-helper.exe.",
+        ));
     }
 
     // Pass 2: Stage validated files atomically (renaming locked Windows DLLs/EXEs aside).
@@ -89,9 +106,21 @@ pub(super) fn stage_xiris_files(
     sweep_stale_old_host_binaries(&dir.join("xiris"));
     let mut staged_rel_set = BTreeSet::new();
     let mut staged_rel_lower_set = BTreeSet::new();
-    for (rel, norm, bytes) in validated_files {
+    for (norm, bytes) in validated_files {
         let lower = norm.to_ascii_lowercase();
-        let dst = dir.join(&rel);
+        let staged_norm = match norm.rsplit_once('/') {
+            Some((dir_part, file_part)) => {
+                let fname = if file_part.eq_ignore_ascii_case("xiris-helper.exe") {
+                    "xiris-helper.exe"
+                } else {
+                    file_part
+                };
+                format!("{}/{fname}", dir_part.to_ascii_lowercase())
+            }
+            None if lower == "d3d8.dll" || lower == "xiris-helper.exe" => lower.clone(),
+            None => norm,
+        };
+        let dst = dir.join(Path::new(&staged_norm));
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -104,7 +133,7 @@ pub(super) fn stage_xiris_files(
             set_host_exec_permissions(&dst);
         }
         staged_rel_lower_set.insert(lower);
-        staged_rel_set.insert(norm);
+        staged_rel_set.insert(staged_norm);
     }
 
     // Prune files that belonged to an older XIris release and were dropped/renamed in the new
@@ -552,6 +581,122 @@ pub fn install_xiris_with_progress(
     Ok(XIrisInstallOutcome {
         dir,
         version: release.tag,
+        refreshed_addons,
+    })
+}
+
+/// Copy safe non-binary user customizations (`lamp-places.txt`, `vr-settings.ini`,
+/// `xiris/settings/*`) from a manual `XIris` directory into Crystal's managed `XIris` folder
+/// without modifying the source folder or following symlinks.
+fn copy_manual_xiris_user_files(src_root: &Path, dst_dir: &Path) {
+    const MAX_USER_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_SETTINGS_FILES: usize = 64;
+
+    for name in ["lamp-places.txt", "vr-settings.ini"] {
+        let src = join_case_insensitive(src_root, OsStr::new(name));
+        if let Ok(meta) = fs::symlink_metadata(&src)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.len() <= MAX_USER_TEXT_BYTES
+            && let Ok(bytes) = fs::read(&src)
+        {
+            let _ = write_private_atomic(&dst_dir.join(name), &bytes);
+        }
+    }
+
+    if let Some((src_settings, _)) = resolve_real_subdir_ci(src_root, &["xiris", "settings"])
+        && let Ok(entries) = fs::read_dir(&src_settings)
+    {
+        let dst_settings = dst_dir.join("xiris").join("settings");
+        let _ = fs::create_dir_all(&dst_settings);
+        let mut copied = 0usize;
+        for entry in entries.flatten() {
+            if copied >= MAX_SETTINGS_FILES {
+                break;
+            }
+            let src_file = entry.path();
+            let Ok(fmeta) = fs::symlink_metadata(&src_file) else {
+                continue;
+            };
+            if fmeta.file_type().is_symlink()
+                || !fmeta.is_file()
+                || fmeta.len() > 4 * 1024 * 1024
+            {
+                continue;
+            }
+            let Some(name) = src_file.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let lower = name.to_ascii_lowercase();
+            let allowed_ext = lower.ends_with(".ini")
+                || lower.ends_with(".json")
+                || lower.ends_with(".toml")
+                || lower.ends_with(".txt")
+                || lower.ends_with(".cfg");
+            if !allowed_ext || !is_safe_relative_path(Path::new(name)) {
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&src_file) {
+                let _ = write_private_atomic(&dst_settings.join(name), &bytes);
+                copied += 1;
+            }
+        }
+    }
+}
+
+/// Non-destructively import an existing manual `XIris` installation (e.g. from `PlayOnlineViewer`
+/// or a custom folder) into Crystal's isolated `<data_dir>/graphics/xiris` directory with full
+/// PE validation, preserving `shader-cache.bin`, `lamp-places.txt`, and `xiris/settings/`.
+pub fn import_xiris_from_dir(
+    src_dir: &Path,
+    data_dir: &Path,
+    host_exe: &Path,
+    windower_dir: Option<&Path>,
+    ashita_dir: Option<&Path>,
+) -> io::Result<XIrisInstallOutcome> {
+    let src_root = resolve_manual_xiris_root(src_dir).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "No XIris installation found in '{}' (expected d3d8.dll and xiris\\xiris-helper.exe).",
+                src_dir.display()
+            ),
+        )
+    })?;
+    let dst_dir = xiris_dir(data_dir);
+    if paths_refer_to_same_dir(&src_root, &dst_dir) {
+        let _ = sync_xiris_host(&dst_dir, host_exe)?;
+        let version = xiris_installed_version(data_dir).unwrap_or_else(|| "manual".into());
+        let refreshed_addons = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
+        return Ok(XIrisInstallOutcome {
+            dir: dst_dir,
+            version,
+            refreshed_addons,
+        });
+    }
+
+    let manifest_src = src_root.join("xiris-manifest.json");
+    let existing_ver = is_real_file(&manifest_src)
+        .then(|| fs::read_to_string(&manifest_src).ok())
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<XIrisManifest>(&raw).ok())
+        .map(|m| m.version.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "manual".into());
+    let release = XIrisReleaseInfo {
+        tag: existing_ver.clone(),
+        asset_name: "manual-import".into(),
+        download_url: String::new(),
+        size: 0,
+        sha256: None,
+        html_url: String::new(),
+    };
+    stage_xiris_files(&dst_dir, host_exe, &src_root, &release)?;
+    copy_manual_xiris_user_files(&src_root, &dst_dir);
+    let refreshed_addons = refresh_existing_xiris_addons(&dst_dir, windower_dir, ashita_dir);
+    Ok(XIrisInstallOutcome {
+        dir: dst_dir,
+        version: existing_ver,
         refreshed_addons,
     })
 }

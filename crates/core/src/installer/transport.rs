@@ -285,7 +285,7 @@ where
     let max_size_str = expected_span.to_string();
     let mut cmd = Command::new(curl_bin);
     cmd.args([
-        "-q", "-fsSLi", "--http2",
+        "-q", "-fsSLi",
         "--proto", "=https", "--proto-redir", "=https",
         "--max-redirs", "5", "--max-filesize", &max_size_str,
         "--tcp-nodelay", "--connect-timeout", "15",
@@ -294,6 +294,9 @@ where
         "--write-out",
         "%{stderr}\nCRYSTAL_HTTP_CODE:%{http_code}\nCRYSTAL_EFFECTIVE_URL:%{url_effective}\n",
     ]);
+    if crate::util::system_curl_supports_http2() {
+        cmd.arg("--http2");
+    }
     for h in installer_request_headers(url) {
         cmd.args(["-H", h]);
     }
