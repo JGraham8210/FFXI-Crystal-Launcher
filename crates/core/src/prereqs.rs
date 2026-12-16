@@ -8,6 +8,7 @@
 //! Win32 `ShellExecuteExW("runas")` elevation only after user confirmation.
 
 use crate::http::{host_matches_domain, parse_https_host};
+#[cfg(any(windows, test))]
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
@@ -128,15 +129,6 @@ pub fn is_trusted_microsoft_url(url: &str) -> bool {
 /// Strict HTTPS host allowlist for post-redirect final download URLs (`aka.ms` shortener disallowed).
 pub fn is_trusted_final_microsoft_url(url: &str) -> bool {
     parse_https_host(url).is_some_and(|host| host_matches_domain(&host, "microsoft.com"))
-}
-
-/// Format the `wextract.exe` `/T:"<path>"` argument so paths containing spaces (such as
-/// `C:\Users\First Last\...`) are accepted by `directx_Jun2010_redist.exe`.
-pub fn format_dx9_extract_arg(extract_dir: &Path) -> String {
-    format!(
-        "/T:\"{}\"",
-        extract_dir.display().to_string().trim_matches('"')
-    )
 }
 
 /// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so arbitrary Windows paths
@@ -610,11 +602,8 @@ mod win32_install {
                     );
                     run_elevated(&ps_exe, &args, Some(work_dir))?
                 } else {
-                    let admin_unpack = PathBuf::from(
-                        std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()),
-                    )
-                    .join("Temp")
-                    .join(format!("CrystalDX9-{:032x}", rand::random::<u128>()));
+                    let admin_unpack = crate::util::windows_temp_dir()
+                        .join(format!("CrystalDX9-{:032x}", rand::random::<u128>()));
                     let cmd_line = build_elevated_dx9_cmd_args(
                         &final_redist,
                         &admin_unpack,
@@ -728,12 +717,6 @@ mod tests {
     fn dx9_quoting_sha256_pin_and_encoded_command_handle_spaces_and_metacharacters() {
         assert_eq!(DIRECTX9_REDIST_SHA256.len(), 64);
         assert!(DIRECTX9_REDIST_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
-
-        let spaced = Path::new(r"C:\Users\First Last & Co\AppData\Local\Temp\unpacked");
-        assert_eq!(
-            format_dx9_extract_arg(spaced),
-            r#"/T:"C:\Users\First Last & Co\AppData\Local\Temp\unpacked""#
-        );
 
         let script = build_elevated_dx9_ps_script(
             Path::new(r"C:\Users\Alice's PC\Temp\directx_Jun2010_redist.exe"),

@@ -7,7 +7,6 @@ use crate::com::{
 };
 use crate::com_game::{
     attach_hook_layer_once, preload_d3d8_proxy, pump_win32_messages, run_single_game,
-    PreloadedGameDlls,
 };
 use crate::com_util::win::ComInitGuard;
 use crate::d3d8::GfxRuntimeState;
@@ -23,11 +22,9 @@ use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 fn sign_out_and_finish(
-    preloaded: &mut Option<PreloadedGameDlls>,
     pol_session: &mut PolCoreSession,
     emit_stage: &Arc<dyn Fn(RuntimeStage) + Send + Sync>,
 ) {
-    drop(preloaded.take());
     emit_stage(RuntimeStage::SigningOut);
     pol_session.logout_if_needed();
 }
@@ -105,7 +102,7 @@ where
                     if shutdown_requested.load(Ordering::Acquire) {
                         return Ok(());
                     }
-                    match ctrl_rx.recv_timeout(Duration::from_millis(5)) {
+                    match ctrl_rx.recv_timeout(Duration::from_millis(50)) {
                         Ok(HostControl::Launch(s) | HostControl::StartGame(s)) => break s,
                         Ok(HostControl::Park(_) | HostControl::ReadFriendRoster) => continue,
                         Ok(HostControl::SignOut | HostControl::Shutdown)
@@ -259,42 +256,37 @@ where
         }
 
         let mut windower_guard: Option<WindowerMmfGuard> = None;
-        let mut preloaded: Option<PreloadedGameDlls> = None;
         let mut hooks_attached = false;
         let mut start_game_now = spec.start_game_immediately || spec.target.is_private();
 
         loop {
             if shutdown_requested.load(Ordering::Acquire) {
-                sign_out_and_finish(&mut preloaded, &mut pol_session, &callbacks.emit_stage);
+                sign_out_and_finish(&mut pol_session, &callbacks.emit_stage);
                 return Ok(());
             }
 
             if !start_game_now {
                 (callbacks.emit_stage)(RuntimeStage::SignedIn);
-                if preloaded.is_none() && !shutdown_requested.load(Ordering::Acquire) {
-                    preloaded = Some(PreloadedGameDlls::preload(
-                        &spec,
-                        hooks_attached,
-                        &mut callbacks.emit_log,
-                    ));
-                }
                 let mut should_launch = false;
+                let mut last_pol_pump = std::time::Instant::now() - Duration::from_secs(1);
                 loop {
                     pump_win32_messages();
                     if shutdown_requested.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Err(err) = pol_session.pump_idle_session() {
-                        drop(preloaded.take());
-                        (callbacks.emit_log)(
-                            LogLevel::Warn,
-                            "polcore",
-                            format!("Idle PlayOnline session disconnected: {err}"),
-                        );
-                        (callbacks.emit_stage)(RuntimeStage::Disconnected);
-                        return Ok(());
+                    if last_pol_pump.elapsed() >= Duration::from_millis(250) {
+                        last_pol_pump = std::time::Instant::now();
+                        if let Err(err) = pol_session.pump_idle_session() {
+                            (callbacks.emit_log)(
+                                LogLevel::Warn,
+                                "polcore",
+                                format!("Idle PlayOnline session disconnected: {err}"),
+                            );
+                            (callbacks.emit_stage)(RuntimeStage::Disconnected);
+                            return Ok(());
+                        }
                     }
-                    match ctrl_rx.recv_timeout(Duration::from_millis(5)) {
+                    match ctrl_rx.recv_timeout(Duration::from_millis(40)) {
                         Ok(HostControl::StartGame(mut fresh) | HostControl::Launch(mut fresh)) => {
                             let _ = fresh.retail_auth.take();
                             let _ = fresh.private_session.take();
@@ -322,7 +314,7 @@ where
                 }
 
                 if !should_launch || shutdown_requested.load(Ordering::Acquire) {
-                    sign_out_and_finish(&mut preloaded, &mut pol_session, &callbacks.emit_stage);
+                    sign_out_and_finish(&mut pol_session, &callbacks.emit_stage);
                     return Ok(());
                 }
 
@@ -331,37 +323,20 @@ where
                 }
             }
 
-            if let Some(ref cached) = preloaded
-                && !cached.key.matches(spec.wrapper, &spec.virtual_config.ffxi_dir, hooks_attached)
-            {
-                (callbacks.emit_log)(
-                    LogLevel::Info,
-                    "com",
-                    "Refreshing preloaded game modules (install directory or graphics wrapper changed before Play)".into(),
-                );
-                drop(preloaded.take());
-            }
-
             if !hooks_attached {
-                if preloaded.as_ref().is_none_or(|p| !p.d3d8_preloaded) {
-                    let _ = preload_d3d8_proxy(spec.wrapper, &mut callbacks.emit_log);
-                }
+                preload_d3d8_proxy(spec.wrapper, &mut callbacks.emit_log);
                 attach_hook_layer_once(&spec, &mut windower_guard, &mut callbacks.emit_log)?;
                 hooks_attached = true;
-                if let Some(ref mut cached) = preloaded {
-                    cached.detach_d3d8_ownership();
-                }
             }
 
             if shutdown_requested.load(Ordering::Acquire) {
-                sign_out_and_finish(&mut preloaded, &mut pol_session, &callbacks.emit_stage);
+                sign_out_and_finish(&mut pol_session, &callbacks.emit_stage);
                 return Ok(());
             }
 
             let exit = run_single_game(
                 &spec,
                 &mut pol_session,
-                preloaded.take(),
                 gfx,
                 &mut callbacks.emit_log,
                 &callbacks.emit_stage,
@@ -398,11 +373,19 @@ where
             pol_session.logout_if_needed();
             drop(pol_session);
             drop(_private_guard);
-            if exit.pol_exit_code != 0 && !exit.pol_exit_msg.is_empty() {
-                return Err(format!(
-                    "FFXI exited ({}): {}",
-                    exit.pol_exit_code, exit.pol_exit_msg
-                ));
+            if !exit_queued && exit.is_error_exit {
+                let detail = if !exit.pol_exit_msg.is_empty() && exit.pol_exit_code != 0 {
+                    format!("FFXI exited ({}): {}", exit.pol_exit_code, exit.pol_exit_msg)
+                } else if !exit.pol_exit_msg.is_empty() {
+                    format!("FFXI disconnected: {}", exit.pol_exit_msg)
+                } else {
+                    format!(
+                        "FFXI exited ({}): {}",
+                        exit.pol_exit_code,
+                        crate::polcore_bridge::describe_pol_error(exit.pol_exit_code)
+                    )
+                };
+                return Err(detail);
             }
             return Ok(());
         }

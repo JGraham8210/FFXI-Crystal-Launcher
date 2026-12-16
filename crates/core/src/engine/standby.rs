@@ -32,30 +32,68 @@ impl Engine {
     }
 
     pub fn shutdown_idle_hosts(&mut self) {
-        let mut had_signed_in = false;
         let idle_ids: Vec<String> = self
             .sessions
             .iter()
             .filter(|(_, s)| {
-                (s.parked || s.signed_in || s.lamp == AccountLamp::SignedIn)
-                    && !matches!(s.lamp, AccountLamp::Game | AccountLamp::Working)
+                (s.parked || s.signed_in || s.pre_signing_in || s.lamp == AccountLamp::SignedIn)
+                    && !matches!(s.lamp, AccountLamp::Game)
+                    && !(s.lamp == AccountLamp::Working && !s.pre_signing_in)
             })
             .map(|(id, _)| id.clone())
             .collect();
-
-        for id in idle_ids {
-            if self
-                .sessions
-                .get(&id)
+        let had_signed_in = idle_ids.iter().any(|id| {
+            self.sessions
+                .get(id)
                 .is_some_and(|s| s.signed_in || s.lamp == AccountLamp::SignedIn)
-            {
-                had_signed_in = true;
+        });
+        for id in &idle_ids {
+            if let Some(s) = self.sessions.get_mut(id) {
+                s.shutdown_requested = true;
+                s.parked = false;
+                s.signed_in = false;
+                s.pre_signing_in = false;
+                s.attached_hook = None;
+                s.reattach_port = None;
+                s.reattach_token = None;
+                s.lamp = AccountLamp::Ready;
+                s.status_text = "Ready".into();
             }
-            self.sign_out_idle_session(&id);
         }
         if had_signed_in {
             self.sync_live_sessions_file();
-            std::thread::sleep(Duration::from_millis(120));
+        }
+        if !idle_ids.is_empty() {
+            let _ = self.supervisor.stop_and_wait_many(
+                &idle_ids,
+                || HostCommand::SignOut,
+                Duration::from_millis(900),
+            );
+        }
+    }
+
+    /// Flush graceful `Shutdown` to every live game host in parallel with a bounded wait so
+    /// closing the launcher never tears down IPC sockets before `pol.exe` receives `Shutdown`.
+    pub fn shutdown_running_hosts_and_wait(&mut self) {
+        let running_ids: Vec<String> = self
+            .running_account_indices()
+            .into_iter()
+            .filter_map(|idx| self.config.accounts.get(idx).map(|a| a.id.clone()))
+            .collect();
+        for id in &running_ids {
+            if let Some(s) = self.sessions.get_mut(id) {
+                s.shutdown_requested = true;
+                s.reattach_port = None;
+                s.reattach_token = None;
+            }
+        }
+        if !running_ids.is_empty() {
+            self.sync_live_sessions_file();
+            let _ = self.supervisor.stop_and_wait_many(
+                &running_ids,
+                || HostCommand::Shutdown,
+                Duration::from_millis(1500),
+            );
         }
     }
 
@@ -139,17 +177,28 @@ impl Engine {
     }
 
     fn stop_and_wait_idle_ids(&mut self, ids: Vec<String>, only_idle_lamps: bool) {
-        for id in ids {
-            if self
-                .sessions
-                .get(&id)
-                .is_some_and(LiveSession::is_live_game)
-            {
-                continue;
-            }
-            if self.supervisor.has_host(&id) {
-                let _ = self.supervisor.stop_and_wait(&id, Duration::from_secs(3));
-            }
+        let stop_ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| {
+                !self
+                    .sessions
+                    .get(id)
+                    .is_some_and(LiveSession::is_live_game)
+            })
+            .collect();
+        let live_host_ids: Vec<String> = stop_ids
+            .iter()
+            .filter(|id| self.supervisor.has_host(id))
+            .cloned()
+            .collect();
+        if !live_host_ids.is_empty() {
+            let _ = self.supervisor.stop_and_wait_many(
+                &live_host_ids,
+                || HostCommand::SignOut,
+                Duration::from_secs(3),
+            );
+        }
+        for id in stop_ids {
             if let Some(s) = self.sessions.get_mut(&id) {
                 let should_reset = !only_idle_lamps
                     || s.parked
@@ -162,6 +211,7 @@ impl Engine {
                     s.signed_in = false;
                     s.pre_signing_in = false;
                     s.pending_start_after_signin = false;
+                    s.attached_hook = None;
                     s.deferred_sqex_otp_bucket_key = None;
                     s.waiting_sqex_auth = false;
                     s.totp_auth_in_flight = false;
@@ -411,15 +461,6 @@ impl Engine {
         }
     }
 
-    #[cfg(test)]
-    pub(super) fn has_any_auto_presign_for_install(&self, inst_id: &str) -> bool {
-        let global = self.config.settings.pre_sign_in;
-        self.config
-            .accounts
-            .iter()
-            .any(|a| a.install_id == inst_id && a.effective_pre_sign_in(global))
-    }
-
     /// True only when at least one retail account on `inst_id` has auto pre-sign-in enabled AND
     /// actually has a valid PlayOnline ID + vaulted credentials so it will spawn a host.
     pub(super) fn has_eligible_auto_presign_for_install(&self, inst_id: &str) -> bool {
@@ -479,6 +520,7 @@ impl Engine {
                 idx,
                 due: now + Duration::from_millis(delay_ms),
                 auto_presign: true,
+                anchor_wait_started: None,
             });
         }
     }

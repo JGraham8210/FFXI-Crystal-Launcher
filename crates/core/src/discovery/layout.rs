@@ -463,25 +463,6 @@ pub fn snap_resize_edge(
     }
 }
 
-/// Convenience wrapper for bottom-right corner resize snapping.
-pub fn snap_resize_rect(
-    raw: (i32, i32, i32, i32),
-    monitors: &[MonitorInfo],
-    siblings: &[(i32, i32, i32, i32)],
-    threshold: i32,
-    snap_enabled: bool,
-) -> SnapResult {
-    snap_resize_edge(
-        raw,
-        ResizeEdge::SouthEast,
-        (0, 0),
-        monitors,
-        siblings,
-        threshold,
-        snap_enabled,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -561,8 +542,15 @@ mod tests {
         );
         assert_eq!(snapped_sibling.rect, (1280, 0, 1280, 720));
 
-        let snapped_resize =
-            snap_resize_rect((0, 0, 1890, 1090), std::slice::from_ref(&mon), &[], 60, true);
+        let snapped_resize = snap_resize_edge(
+            (0, 0, 1890, 1090),
+            ResizeEdge::SouthEast,
+            (0, 0),
+            std::slice::from_ref(&mon),
+            &[],
+            60,
+            true,
+        );
         assert_eq!(snapped_resize.rect, (0, 0, 1920, 1056));
 
         let unsnapped =

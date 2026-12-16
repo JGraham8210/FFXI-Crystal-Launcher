@@ -143,11 +143,14 @@ fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
     for blocked in [
         "POL-0202: PlayOnline ID or PlayOnline password incorrect",
         "POL-0205: PlayOnline login temporarily locked",
+        "POL-0221: Square Enix account auth failure",
         "POL-1037: PlayOnline server flagged account status or maintenance",
         "POL-1039: PlayOnline session kicked",
         "POL-1152: PlayOnline server busy or under maintenance",
         "POL-1160: server busy",
         "POL-1186: server maintenance",
+        "POL-5311: invalid one-time password",
+        "POL-5315: account restricted",
         "pol-0205 lowercase",
         "Emergency Server Maintenance in progress",
     ] {
@@ -158,6 +161,9 @@ fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
     }
     for allowed in [
         "Exited (-1)",
+        "FFXI disconnected: FFXI-4001",
+        "FFXI disconnected: FFXI-3001",
+        "POL-0011: connection lost",
         "POL-1024: PlayOnline lobby socket closed unexpectedly",
         "POL-1151: generic network disconnect",
         "POL-1187: generic network disconnect",
@@ -165,6 +171,15 @@ fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
         assert!(auto_relaunch_block_reason(allowed, false).is_none());
         assert!(auto_relaunch_block_reason(allowed, true).is_some());
     }
+    assert!(reason_indicates_network_disconnect("FFXI disconnected: FFXI-4001"));
+    assert!(reason_indicates_network_disconnect("FFXI disconnected: FFXI-3001"));
+    assert!(reason_indicates_network_disconnect("POL-0011: network timeout"));
+    assert!(!reason_indicates_network_disconnect("Exited (-1)"));
+    assert_eq!(network_disconnect_backoff_secs(0), 5);
+    assert_eq!(network_disconnect_backoff_secs(1), 60);
+    assert_eq!(network_disconnect_backoff_secs(2), 120);
+    assert_eq!(network_disconnect_backoff_secs(3), 300);
+    assert_eq!(network_disconnect_backoff_secs(7), 300);
 
     let dir = TestDir::new("relaunch-guard");
     let mut engine = new_seeded_for_test(&dir);
@@ -173,6 +188,91 @@ fn auto_relaunch_blocks_maintenance_and_pol_auth_lockout_codes() {
     engine.evt_rx = rx;
     let acc0 = engine.config.accounts[0].id.clone();
     let acc1 = engine.config.accounts[1].id.clone();
+
+    // Background pre-sign-in failure must never trigger full-game crash auto-relaunch.
+    {
+        let sess0 = engine.sessions.entry(acc0.clone()).or_default();
+        sess0.pre_signing_in = true;
+        sess0.pending_start_after_signin = false;
+    }
+    tx.send(SessionEvent {
+        account_id: acc0.clone(),
+        event: HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+    })
+    .unwrap();
+    let _ = engine.poll_events();
+    assert!(engine.pending_crash_relaunches.is_empty());
+    assert!(engine.crashed.is_empty());
+
+    // Auth lockout blocks relaunch and logs pre-lockout warning after 2 consecutive refusals.
+    for _ in 0..2 {
+        tx.send(SessionEvent {
+            account_id: acc0.clone(),
+            event: HostEvent::FatalError {
+                message: "POL-0202: PlayOnline ID or PlayOnline password incorrect".into(),
+            },
+        })
+        .unwrap();
+        tx.send(SessionEvent {
+            account_id: acc0.clone(),
+            event: HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+        })
+        .unwrap();
+        let _ = engine.poll_events();
+    }
+    assert!(engine.pending_crash_relaunches.is_empty());
+    assert!(
+        engine
+            .logs
+            .snapshot()
+            .iter()
+            .any(|e| e.target == "auth" && e.message.contains("2 consecutive PlayOnline auth failures")),
+        "expected pre-lockout warning after 2 consecutive auth failures"
+    );
+
+    // Network disconnect schedules escalating backoff (5s -> 60s) and does not burn attempts
+    // until execution time.
+    tx.send(SessionEvent {
+        account_id: acc0.clone(),
+        event: HostEvent::FatalError {
+            message: "FFXI disconnected: FFXI-4001".into(),
+        },
+    })
+    .unwrap();
+    tx.send(SessionEvent {
+        account_id: acc0.clone(),
+        event: HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+    })
+    .unwrap();
+    let _ = engine.poll_events();
+    assert_eq!(
+        engine.crashed.iter().find(|c| c.account_id == acc0).and_then(|c| c.relaunch_in_secs),
+        Some(5)
+    );
+    assert!(
+        engine.sessions[&acc0].auto_relaunch_times.is_empty(),
+        "cancelling a scheduled relaunch must not burn an attempt"
+    );
+    engine.dispatch(EngineAction::CancelScheduledRelaunch(acc0.clone()));
+    tx.send(SessionEvent {
+        account_id: acc0.clone(),
+        event: HostEvent::FatalError {
+            message: "FFXI disconnected: FFXI-3001".into(),
+        },
+    })
+    .unwrap();
+    tx.send(SessionEvent {
+        account_id: acc0.clone(),
+        event: HostEvent::Stage(RuntimeStage::Exited { code: 1 }),
+    })
+    .unwrap();
+    let _ = engine.poll_events();
+    assert_eq!(
+        engine.crashed.iter().find(|c| c.account_id == acc0).and_then(|c| c.relaunch_in_secs),
+        Some(60)
+    );
+    engine.dispatch(EngineAction::CancelScheduledRelaunch(acc0.clone()));
+    engine.crashed.clear();
 
     tx.send(SessionEvent {
         account_id: acc0.clone(),

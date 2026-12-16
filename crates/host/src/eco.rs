@@ -634,7 +634,6 @@ mod tests {
         eco.set_mode(EcoMode::ZeroGpu { target_fps: 15 });
         eco.set_policy(EcoPolicy {
             zero_gpu_peek_x10: 10, // 1 draw/sec (1000 ms interval)
-            cpu_render_skip: true,
             ..EcoPolicy::default()
         });
         eco.set_focused(false);
@@ -681,7 +680,6 @@ mod tests {
             uncap_cutscenes: true,
             zone_fps_cap: Some(60),
             hover_to_peek: true,
-            cpu_render_skip: true,
             trim_ghost_memory: true,
         });
 

@@ -4,6 +4,7 @@ use super::manifest::*;
 use super::polp_wire::*;
 use super::pool::*;
 use super::pool_state::*;
+use super::scan_cache::*;
 use super::*;
 use crate::pol_codecs::md5_digest;
 use crate::util::{TestDir, write_all_at};
@@ -662,9 +663,39 @@ use std::time::Duration;
         ];
 
         // Incremental scan skips `a.dat`, while Repair (`manifest_scan = false`) verifies it.
-        let plan_skip = decide_file_plan(dir.path(), &manifest[0], true, "30261001_0").unwrap();
+        let empty_cache = VerifyCache::default();
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut updates = Vec::new();
+        let listing = ConfinedDirListing::open(dir.path(), &["ROM".into(), "0".into()]).unwrap();
+        let plan_skip = listing
+            .decide_file_plan(
+                &manifest[0],
+                "a.dat",
+                &DirPlanOpts {
+                    manifest_scan: true,
+                    local_ver: "30261001_0",
+                    use_cache: false,
+                    cache: &empty_cache,
+                },
+                &mut scratch,
+                &mut updates,
+            )
+            .unwrap();
         assert_eq!(plan_skip.kind, FilePlanKind::Skip);
-        let plan_repair = decide_file_plan(dir.path(), &manifest[0], false, "30261001_0").unwrap();
+        let plan_repair = listing
+            .decide_file_plan(
+                &manifest[0],
+                "a.dat",
+                &DirPlanOpts {
+                    manifest_scan: false,
+                    local_ver: "30261001_0",
+                    use_cache: false,
+                    cache: &empty_cache,
+                },
+                &mut scratch,
+                &mut updates,
+            )
+            .unwrap();
         assert_eq!(plan_repair.kind, FilePlanKind::Current);
         assert!(!plan_repair.from_tmp2, "corrupt tmp2 must be removed during repair scan");
         assert!(!tmp2_a.exists());
@@ -676,15 +707,28 @@ use std::time::Duration;
         assert_eq!(fs::read(&target_a).unwrap(), b"healthy-a");
         assert_eq!(fs::read(&target_b).unwrap(), b"verified-new-b");
 
-        // Cancel during decode_slc_wire_file leaves a 0-byte `.tmp2` that decode worker cleans up.
+        // Cancel during decode_slc_wire_with_metrics leaves a 0-byte `.tmp2` that decode worker cleans up.
         let wire_p = dir.join("ROM/0/c.dat.tmp");
         let c_tmp2 = dir.join("ROM/0/c.dat.tmp2");
         fs::write(&wire_p, make_stored_slc_wire(b"cancel-payload")).unwrap();
         let cancel = AtomicBool::new(true);
-        assert!(crate::pol_codecs::decode_slc_wire_file(&wire_p, &c_tmp2, 64, &cancel).is_err());
+        assert!(
+            crate::pol_codecs::decode_slc_wire_with_metrics(
+                fs::File::open(&wire_p).unwrap(),
+                &c_tmp2,
+                64,
+                &cancel
+            )
+            .is_err()
+        );
         // Verify decode worker path removes `.tmp2` when cancelled mid-decode.
         let (tx, rx) = std::sync::mpsc::channel();
-        tx.send(DecodeTask { job_id: 0, generation: 0 }).unwrap();
+        tx.send(DecodeTask {
+            job_id: 0,
+            generation: 0,
+            inline_wire: None,
+        })
+        .unwrap();
         drop(tx);
         let c_block = PatchFileBlock {
             name: "ROM/0/c.dat".into(),
@@ -708,6 +752,7 @@ use std::time::Duration;
             sched_cv: std::sync::Condvar::new(),
             aborted: AtomicBool::new(false),
             global_max_depth: AtomicUsize::new(1),
+            pipelined_proto_errs: AtomicUsize::new(0),
             bytes_done: std::sync::atomic::AtomicU64::new(0),
             total_bytes: std::sync::atomic::AtomicU64::new(15),
             net_bytes_received: std::sync::atomic::AtomicU64::new(0),
@@ -715,6 +760,7 @@ use std::time::Duration;
             files_total: 1,
             last_net_activity: Mutex::new(std::time::Instant::now()),
             first_err: Mutex::new(None),
+            inline_bytes: AtomicUsize::new(0),
             progress: Mutex::new(SpeedTracker::new(|_, _, _, _, _, _| {})),
             jobs: vec![Mutex::new(ActiveFileJob {
                 manifest_idx: 0,
@@ -787,4 +833,83 @@ use std::time::Duration;
         assert_eq!(sync_viewer_boot_copies(&pol).unwrap(), 1);
         assert_eq!(fs::read(pol.join("viewer/com/polcore.dll")).unwrap(), b"updated-dll");
         assert!(!pol.join("patch.ini").exists());
+    }
+
+    #[test]
+    fn verify_cache_roundtrip_and_laa_tolerant_pol_exe_matching() {
+        use super::scan_cache::{ConfinedDirListing, DirPlanOpts, VerifyCache, normalize_cache_key, system_time_to_pair};
+
+        let dir = TestDir::new("polp-cache-laa");
+        // Build a tiny synthetic PE32 file, compute stock metrics, then set LAA (0x0020).
+        let mut pe = vec![0u8; 256];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe[0x80 + 22..0x80 + 24].copy_from_slice(&0x0102u16.to_le_bytes());
+        let stock_sig = sig_for_bytes(&pe);
+
+        // Set LAA bit 0x0020 (Windower's patch).
+        pe[0x80 + 22..0x80 + 24].copy_from_slice(&0x0122u16.to_le_bytes());
+        let pol_exe = dir.join("pol.exe");
+        fs::write(&pol_exe, &pe).unwrap();
+
+        let block = PatchFileBlock {
+            name: "pol.exe".into(),
+            attr: PatchBlockAttr::None,
+            lines: vec![PatchVersionLine {
+                stamp: "20261022_0".into(),
+                sig: stock_sig,
+                slc_path: "pol.slc".into(),
+                slc_len: 100,
+                olc_path: None,
+                olc_len: 0,
+            }],
+        };
+
+        // LAA-patched pol.exe must match stock_sig as Current instead of triggering re-download.
+        let empty_cache = VerifyCache::default();
+        let mut scratch = vec![0u8; 64 * 1024];
+        let mut updates = Vec::new();
+        let listing = ConfinedDirListing::open(dir.path(), &[]).unwrap();
+        let plan = listing
+            .decide_file_plan(
+                &block,
+                "pol.exe",
+                &DirPlanOpts {
+                    manifest_scan: false,
+                    local_ver: "",
+                    use_cache: false,
+                    cache: &empty_cache,
+                },
+                &mut scratch,
+                &mut updates,
+            )
+            .unwrap();
+        assert_eq!(plan.kind, FilePlanKind::Current);
+
+        // VerifyCache binary round-trip + ConfinedDirListing cache hit.
+        let cache_file = dir.join("cache.bin");
+        let mut cache = VerifyCache::default();
+        let mt = system_time_to_pair(fs::metadata(&pol_exe).unwrap().modified().unwrap());
+        cache.insert_entry(normalize_cache_key("pol.exe"), mt, stock_sig);
+        cache.save_to_path(&cache_file).unwrap();
+
+        let loaded = VerifyCache::load_from_path(&cache_file).unwrap();
+        assert_eq!(
+            loaded.get_matching("pol.exe", pe.len() as u64, mt),
+            Some(stock_sig)
+        );
+
+        updates.clear();
+        let opts = DirPlanOpts {
+            manifest_scan: false,
+            local_ver: "",
+            use_cache: true,
+            cache: &loaded,
+        };
+        let dir_plan = listing
+            .decide_file_plan(&block, "pol.exe", &opts, &mut scratch, &mut updates)
+            .unwrap();
+        assert_eq!(dir_plan.kind, FilePlanKind::Current);
+        assert!(updates.is_empty(), "cache hit should not need to re-hash or rewrite cache");
     }

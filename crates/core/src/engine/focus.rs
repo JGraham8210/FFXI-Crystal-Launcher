@@ -1,5 +1,5 @@
 use super::types::{AccountLamp, EngineAction};
-use super::{allow_foreground_handoff, Engine};
+use super::{allow_foreground_handoff, CompositorFocusProbe, CompositorFocusReq, Engine};
 use crate::discovery::{
     discover_monitors, focus_linux_compositor_window,
     query_linux_compositor_ffxi_windows, resolve_account_focus_states_with_titles,
@@ -50,8 +50,7 @@ impl Engine {
     }
 
     /// Push authoritative Linux Wayland compositor window focus (`is_focused`) into live
-    /// Wine/Proton game hosts so Eco, Zero-GPU, and Ghost respond accurately when native Linux
-    /// windows (Crystal Launcher, browsers, Discord, IDEs) take focus.
+    /// Wine/Proton game hosts without blocking the UI thread on Unix/X11 socket IPC.
     pub(super) fn sync_compositor_focus(&mut self, force: bool) {
         let Some(ctrl_mode) = self
             .linux_compositor
@@ -62,9 +61,10 @@ impl Engine {
         if matches!(ctrl_mode, WindowControlMode::DirectWin32) {
             return;
         }
-        if !force && self.last_compositor_focus_poll.elapsed() < Duration::from_millis(180) {
-            return;
+        if force {
+            self.compositor_focus_force_pending = true;
         }
+
         let live: Vec<(String, String, Option<String>, bool)> = self
             .config
             .accounts
@@ -87,43 +87,94 @@ impl Engine {
                 })
             })
             .collect();
-        if live.is_empty() {
+
+        // Apply any completed background compositor/X11 focus probe without blocking.
+        while let Ok(probe) = self.compositor_focus_rx.try_recv() {
+            self.compositor_focus_in_flight = false;
+            let force_apply = std::mem::take(&mut self.compositor_focus_force_pending);
+            if live.is_empty() {
+                continue;
+            }
+            match probe {
+                CompositorFocusProbe::Compositor(Some(windows)) => {
+                    let live_meta: Vec<(&str, Option<&str>, bool)> = live
+                        .iter()
+                        .map(|(_, name, title, hidden)| (name.as_str(), title.as_deref(), *hidden))
+                        .collect();
+                    let focus_states = resolve_account_focus_states_with_titles(&windows, &live_meta);
+                    for ((acc_id, _, _, _), focused) in live.iter().zip(focus_states) {
+                        self.push_external_focus(acc_id, Some(focused), force_apply);
+                    }
+                }
+                CompositorFocusProbe::X11Active(Some(active_xid)) => {
+                    let target = (active_xid == 0).then_some(false);
+                    for (acc_id, _, _, _) in &live {
+                        self.push_external_focus(acc_id, target, force_apply);
+                    }
+                }
+                CompositorFocusProbe::Compositor(None) | CompositorFocusProbe::X11Active(None) => {}
+            }
+        }
+
+        if live.is_empty() || self.compositor_focus_in_flight {
+            return;
+        }
+        if !force && self.last_compositor_focus_poll.elapsed() < Duration::from_millis(180) {
             return;
         }
         self.last_compositor_focus_poll = Instant::now();
+        let req = match ctrl_mode {
+            WindowControlMode::CompositorIpc(comp) => CompositorFocusReq::Compositor {
+                comp,
+                monitors: self.monitors.clone(),
+                all_names: self.config.accounts.iter().map(|a| a.name.clone()).collect(),
+            },
+            WindowControlMode::WaylandSizeOnly => CompositorFocusReq::X11Active,
+            WindowControlMode::DirectWin32 => return,
+        };
 
-        match ctrl_mode {
-            WindowControlMode::CompositorIpc(comp) => {
-                let all_names: Vec<&str> =
-                    self.config.accounts.iter().map(|a| a.name.as_str()).collect();
-                let Some(windows) =
-                    query_linux_compositor_ffxi_windows(comp, &self.monitors, &all_names)
-                else {
-                    return;
-                };
-                let live_meta: Vec<(&str, Option<&str>, bool)> = live
-                    .iter()
-                    .map(|(_, name, title, hidden)| (name.as_str(), title.as_deref(), *hidden))
-                    .collect();
-                let focus_states = resolve_account_focus_states_with_titles(&windows, &live_meta);
-                for ((acc_id, _, _, _), focused) in live.into_iter().zip(focus_states) {
-                    self.push_external_focus(&acc_id, Some(focused), force);
-                }
+        // Lazily start one persistent background probe worker (zero per-poll thread churn) and
+        // respawn automatically if a channel ever drops.
+        if self.compositor_focus_req_tx.is_none() {
+            let (req_tx, req_rx) = std::sync::mpsc::channel::<CompositorFocusReq>();
+            let resp_tx = self.compositor_focus_tx.clone();
+            if std::thread::Builder::new()
+                .name("crystal-focus-probe".into())
+                .spawn(move || {
+                    while let Ok(job) = req_rx.recv() {
+                        let res = match job {
+                            CompositorFocusReq::Compositor {
+                                comp,
+                                monitors,
+                                all_names,
+                            } => {
+                                let name_refs: Vec<&str> =
+                                    all_names.iter().map(String::as_str).collect();
+                                CompositorFocusProbe::Compositor(
+                                    query_linux_compositor_ffxi_windows(comp, &monitors, &name_refs),
+                                )
+                            }
+                            CompositorFocusReq::X11Active => {
+                                CompositorFocusProbe::X11Active(query_x11_root_active_window())
+                            }
+                        };
+                        if resp_tx.send(res).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                self.compositor_focus_req_tx = Some(req_tx);
             }
-            WindowControlMode::WaylandSizeOnly => {
-                // On KDE/GNOME/COSMIC Wayland, XWayland clears root `_NET_ACTIVE_WINDOW` (`0`)
-                // whenever a native Wayland window holds focus, while setting it nonzero when
-                // any XWayland window holds focus (where Win32 `GetForegroundWindow()` inside Wine
-                // accurately distinguishes among multiple FFXI windows).
-                let Some(active_xid) = query_x11_root_active_window() else {
-                    return;
-                };
-                let target = (active_xid == 0).then_some(false);
-                for (acc_id, _, _, _) in live {
-                    self.push_external_focus(&acc_id, target, force);
-                }
+        }
+        if let Some(ref req_tx) = self.compositor_focus_req_tx {
+            if req_tx.send(req).is_ok() {
+                self.compositor_focus_in_flight = true;
+            } else {
+                self.compositor_focus_req_tx = None;
+                self.compositor_focus_in_flight = false;
             }
-            WindowControlMode::DirectWin32 => {}
         }
     }
 

@@ -17,9 +17,13 @@ use windows_sys::Win32::System::LibraryLoader::{
 
 const SECPKG_CRED_OUTBOUND: u32 = 0x0000_0002;
 const SCHANNEL_CRED_VERSION: u32 = 4;
+const SCH_CREDENTIALS_VERSION: u32 = 5;
 const SCH_CRED_FLAGS: u32 = 0x0000_0008 | 0x0000_0010; // MANUAL_CRED_VALIDATION | NO_DEFAULT_CREDS
 const SP_PROT_TLS1_2_CLIENT: u32 = 0x0000_0800;
-const SP_PROT_TLS1_3_CLIENT: u32 = 0x0000_2000;
+// Disable PCT1 | SSL2 | SSL3 | TLS 1.0 | TLS 1.1 client protocols in v5 SCH_CREDENTIALS,
+// leaving Windows Schannel free to negotiate TLS 1.2 and TLS 1.3 (required by modern LSB).
+const SP_PROT_DISABLED_PRE_TLS1_2_CLIENT: u32 =
+    0x0000_0002 | 0x0000_0008 | 0x0000_0020 | 0x0000_0080 | 0x0000_0200;
 // REPLAY_DETECT | SEQUENCE_DETECT | CONFIDENTIALITY | USE_SUPPLIED_CREDS |
 // ALLOCATE_MEMORY | EXTENDED_ERROR | STREAM | MANUAL_CRED_VALIDATION
 const ISC_REQ_FLAGS: u32 = 0x0000_0004
@@ -56,6 +60,31 @@ struct SecHandle {
 struct SecurityInteger {
     low_part: u32,
     high_part: i32,
+}
+
+#[repr(C)]
+struct TlsParameters {
+    c_alpn_ids: u32,
+    rgstr_alpn_ids: *mut c_void,
+    grbit_disabled_protocols: u32,
+    c_disabled_crypto: u32,
+    p_disabled_crypto: *mut c_void,
+    dw_flags: u32,
+}
+
+#[repr(C)]
+struct SchCredentials {
+    dw_version: u32,
+    dw_cred_format: u32,
+    c_creds: u32,
+    pa_cred: *const *const CertContext,
+    h_root_store: *mut c_void,
+    c_mappers: u32,
+    aph_mappers: *mut *mut c_void,
+    dw_session_lifespan: u32,
+    dw_flags: u32,
+    c_tls_parameters: u32,
+    p_tls_parameters: *mut TlsParameters,
 }
 
 #[repr(C)]
@@ -249,8 +278,43 @@ impl PlatformTlsStream {
         let pkg_w = wide_nul("Microsoft Unified Security Protocol Provider");
         let mut cred = SecHandle::default();
         let mut expiry = SecurityInteger::default();
-        let mut acquire = |protos: u32, out_cred: &mut SecHandle| -> i32 {
-            let mut sc = SchannelCred {
+        let mut tls_params = TlsParameters {
+            c_alpn_ids: 0,
+            rgstr_alpn_ids: null_mut(),
+            grbit_disabled_protocols: SP_PROT_DISABLED_PRE_TLS1_2_CLIENT,
+            c_disabled_crypto: 0,
+            p_disabled_crypto: null_mut(),
+            dw_flags: 0,
+        };
+        let mut sc_v5 = SchCredentials {
+            dw_version: SCH_CREDENTIALS_VERSION,
+            dw_cred_format: 0,
+            c_creds: 0,
+            pa_cred: null(),
+            h_root_store: null_mut(),
+            c_mappers: 0,
+            aph_mappers: null_mut(),
+            dw_session_lifespan: 0,
+            dw_flags: SCH_CRED_FLAGS,
+            c_tls_parameters: 1,
+            p_tls_parameters: &raw mut tls_params,
+        };
+        let mut st = unsafe {
+            (api.acquire_creds)(
+                null(),
+                pkg_w.as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                null_mut(),
+                (&raw mut sc_v5).cast(),
+                null(),
+                null_mut(),
+                &raw mut cred,
+                &raw mut expiry,
+            )
+        };
+        if st != SEC_E_OK {
+            // Legacy Windows 10 pre-1903 fallback (TLS 1.2 via v4 SCHANNEL_CRED).
+            let mut sc_v4 = SchannelCred {
                 dw_version: SCHANNEL_CRED_VERSION,
                 c_creds: 0,
                 pa_cred: null(),
@@ -259,30 +323,26 @@ impl PlatformTlsStream {
                 aph_mappers: null_mut(),
                 c_supported_algs: 0,
                 palg_supported_algs: null(),
-                grbit_enabled_protocols: protos,
+                grbit_enabled_protocols: SP_PROT_TLS1_2_CLIENT,
                 dw_minimum_cipher_strength: 0,
                 dw_maximum_cipher_strength: 0,
                 dw_session_lifespan: 0,
                 dw_flags: SCH_CRED_FLAGS,
                 dw_cred_format: 0,
             };
-            unsafe {
+            st = unsafe {
                 (api.acquire_creds)(
                     null(),
                     pkg_w.as_ptr(),
                     SECPKG_CRED_OUTBOUND,
                     null_mut(),
-                    (&raw mut sc).cast(),
+                    (&raw mut sc_v4).cast(),
                     null(),
                     null_mut(),
-                    out_cred,
+                    &raw mut cred,
                     &raw mut expiry,
                 )
-            }
-        };
-        let mut st = acquire(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT, &mut cred);
-        if st != SEC_E_OK {
-            st = acquire(SP_PROT_TLS1_2_CLIENT, &mut cred);
+            };
         }
         if st != SEC_E_OK {
             return Err(LsbError::Tls(format!(
@@ -349,7 +409,8 @@ impl PlatformTlsStream {
     }
 
     fn drive_handshake(&mut self) -> io::Result<()> {
-        loop {
+        const MAX_HANDSHAKE_ROUNDS: usize = 32;
+        for _ in 0..MAX_HANDSHAKE_ROUNDS {
             if self.phase == HandshakePhase::RenegotiateRead && self.enc_in.is_empty() {
                 self.read_more_ciphertext(true)?;
             }
@@ -457,11 +518,23 @@ impl PlatformTlsStream {
                 }
             }
         }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "TLS handshake exceeded maximum round limit",
+        ))
     }
 
     fn read_more_ciphertext(&mut self, fail_on_eof: bool) -> io::Result<usize> {
+        const MAX_ENC_IN_BYTES: usize = 256 * 1024;
+        if self.enc_in.len() >= MAX_ENC_IN_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "TLS incoming ciphertext buffer exceeded 256 KiB limit",
+            ));
+        }
         let mut tmp = [0u8; 8192];
-        let n = self.tcp.read(&mut tmp)?;
+        let max_read = (MAX_ENC_IN_BYTES - self.enc_in.len()).min(tmp.len());
+        let n = self.tcp.read(&mut tmp[..max_read])?;
         if n == 0 && fail_on_eof {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

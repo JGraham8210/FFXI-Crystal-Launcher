@@ -200,12 +200,12 @@ impl Engine {
         self.spawn_installer_job(
             InstallerJobSpec {
                 thread_name: "crystal-installer-setup",
-                log_msg: format!("Launching official FFXI {} setup wizard", region.label()),
+                log_msg: format!("Starting official FFXI {} install", region.label()),
                 parts_total: 1,
                 initial_stage: InstallStage::RunningSetup,
-                initial_step: "Launching setup…",
-                cancelled_step: "Setup launch failed",
-                err_step: "Setup launch failed",
+                initial_step: "Starting install…",
+                cancelled_step: "Install cancelled",
+                err_step: "Install failed",
             },
             move |cancel, tx| {
                 run_official_setup(
@@ -428,7 +428,4 @@ impl Engine {
             move |cancel, tx| run_install_ashita_v4(&dest_dir, cancel, tx),
         );
     }
-
-    // ─── Graphics wrappers (dgVoodoo2, XIris, ReShade) ───────────────────────
-
 }

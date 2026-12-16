@@ -52,7 +52,10 @@ pub fn spawn_telemetry_thread(
             let mut reported_in_game = false;
             let mut logged_d3d = false;
             while !stop_flag.load(Ordering::Relaxed) {
-                let poll_delay = if !telem_game_started.load(Ordering::Relaxed) || logged_d3d {
+                let game_started = telem_game_started.load(Ordering::Relaxed);
+                let poll_delay = if !game_started && !saw_frames {
+                    Duration::from_millis(500)
+                } else if logged_d3d {
                     Duration::from_millis(150)
                 } else {
                     Duration::from_millis(50)
@@ -62,6 +65,9 @@ pub fn spawn_telemetry_thread(
                 let cur_frames = telem_gfx.frame_count.load(Ordering::Relaxed);
                 let cur_draw_frames = telem_gfx.draw_frame_count.load(Ordering::Relaxed);
                 let active = cur_frames > 0;
+                if !game_started && !active && !saw_frames {
+                    continue;
+                }
                 if active {
                     saw_frames = true;
                 }

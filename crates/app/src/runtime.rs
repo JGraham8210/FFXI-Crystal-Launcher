@@ -22,7 +22,7 @@ impl CrystalApp {
         self.force_quit = true;
         windows_desktop::clear_tray();
         if shutdown_games {
-            self.dispatch(EngineAction::ShutdownRunning, cx);
+            self.engine.shutdown_running_hosts_and_wait();
         }
         self.engine.shutdown_idle_hosts();
         cx.quit();
@@ -126,7 +126,7 @@ pub(crate) fn url_encode(raw: &str) -> String {
     out
 }
 
-fn validate_safe_browser_url(raw_url: &str) -> Option<&str> {
+pub(crate) fn validate_safe_browser_url(raw_url: &str) -> Option<&str> {
     let trimmed = raw_url.trim();
     if trimmed.is_empty()
         || trimmed.len() > 2048

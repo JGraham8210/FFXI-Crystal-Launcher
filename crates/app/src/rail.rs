@@ -13,7 +13,7 @@ use crystal_core::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-use menus::{render_more_menu, render_select_menu};
+use menus::{render_group_strip, render_more_menu, render_select_menu};
 use row::{render_rail_row, RailRowCtx};
 
 /// Transient UI-only rail state passed into `render_account_rail`.
@@ -302,6 +302,10 @@ pub fn render_account_rail(
                             cx.notify();
                         }))),
                 ),
+        )
+        .when(
+            total_count > 0 && (!snap.groups.is_empty() || picked_count >= 2),
+            |el| el.child(render_group_strip(snap, theme, small, cx)),
         )
         .child(if total_count == 0 {
             vstack(14.0)

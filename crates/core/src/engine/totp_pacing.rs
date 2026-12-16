@@ -146,6 +146,37 @@ impl Engine {
         )
     }
 
+    /// Reserve the active 30s TOTP bucket window when the user manually types an OTP code so
+    /// sibling accounts sharing the same authenticator/SE ID wait for the next window instead
+    /// of colliding with the same code.
+    pub(super) fn record_manual_otp_submission(&mut self, account_id: &str, code: &str) {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let Some(now_unix_ms) = self.current_unix_ms() else {
+            return;
+        };
+        let window_step = (now_unix_ms / 1_000) / 30;
+        let now_inst = Instant::now();
+        self.used_totp_codes
+            .retain(|_, entry| now_inst.duration_since(entry.claimed_at) < Duration::from_secs(120));
+        let record = UsedTotpWindow {
+            window_step,
+            code: trimmed.to_string(),
+            claimed_at: now_inst,
+            account_id: account_id.to_string(),
+        };
+        let bucket = self.account_otp_bucket_key(account_id);
+        self.used_totp_codes.insert(bucket, record.clone());
+        if let Some(creds) = self.vault.get(account_id) {
+            let se_norm = creds.se_id.trim().to_ascii_lowercase();
+            if !se_norm.is_empty() {
+                self.used_totp_codes.insert(format!("se:{se_norm}"), record);
+            }
+        }
+    }
+
     /// Build `RetailAuthSpec` for `acc`, pacing shared-OTP launches across 30s TOTP windows,
     /// pre-staging up to 2 waves ahead at `PumpLogin` state 27, or deferring cleanly when full.
     /// Returns `None` when the launch has been deferred to `deferred_totp_launches`.

@@ -10,12 +10,61 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 #[cfg(windows)]
+fn query_win32_dir(f: unsafe extern "system" fn(*mut u16, u32) -> u32) -> Option<PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+
+    let mut buf = vec![0u16; 260];
+    let len = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if len == 0 {
+        return None;
+    }
+    if len >= buf.len() {
+        buf.resize(len + 1, 0);
+        let len2 = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        if len2 == 0 || len2 >= buf.len() {
+            return None;
+        }
+        return Some(PathBuf::from(OsString::from_wide(&buf[..len2])));
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+#[cfg(windows)]
+fn windows_dir() -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWindowsDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    query_win32_dir(GetSystemWindowsDirectoryW).unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_system32_dir() -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    query_win32_dir(GetSystemDirectoryW).unwrap_or_else(|| windows_dir().join("System32"))
+}
+
+#[cfg(windows)]
+pub(crate) fn system_wow64_dir() -> PathBuf {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetSystemWow64DirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
+    }
+    query_win32_dir(GetSystemWow64DirectoryW).unwrap_or_else(|| windows_dir().join("SysWOW64"))
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_temp_dir() -> PathBuf {
+    windows_dir().join("Temp")
+}
+
+#[cfg(windows)]
 pub(crate) fn system_exe(name: &str) -> PathBuf {
-    let root = std::env::var_os("SystemRoot")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32").join(name)
+    windows_system32_dir().join(name)
 }
 
 #[cfg(windows)]
@@ -57,10 +106,8 @@ fn resolve_unix_system_tool(name: &str) -> Option<PathBuf> {
 pub(crate) fn system_curl() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let root = PathBuf::from(std::env::var_os("SystemRoot")?);
-        root.is_absolute()
-            .then(|| root.join("System32/curl.exe"))
-            .filter(|p| p.is_file())
+        let p = system_exe("curl.exe");
+        p.is_file().then_some(p)
     }
     #[cfg(not(windows))]
     {
@@ -111,15 +158,47 @@ pub(crate) fn system_curl_supports_http2() -> bool {
 pub(crate) fn system_tar() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        let root = PathBuf::from(std::env::var_os("SystemRoot")?);
-        root.is_absolute()
-            .then(|| root.join("System32/tar.exe"))
-            .filter(|p| p.is_file())
+        let p = system_exe("tar.exe");
+        p.is_file().then_some(p)
     }
     #[cfg(not(windows))]
     {
         resolve_unix_system_tool("tar")
     }
+}
+
+/// Quote a single Windows command-line argument according to `CommandLineToArgvW` rules
+/// (properly escaping internal quotes and trailing backslashes).
+#[cfg(any(windows, test))]
+pub(crate) fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"')) {
+        return arg.to_string();
+    }
+    let mut out = String::with_capacity(arg.len() + 4);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+        } else if ch == '"' {
+            for _ in 0..backslashes * 2 + 1 {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push('"');
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            backslashes = 0;
+            out.push(ch);
+        }
+    }
+    for _ in 0..backslashes * 2 {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Locate an executable binary on `PATH` (or common Unix system directories).

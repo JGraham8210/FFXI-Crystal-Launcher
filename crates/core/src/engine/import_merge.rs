@@ -1,6 +1,4 @@
 use crate::config::LauncherConfig;
-#[cfg(test)]
-use crate::config::{AccountProfile, Installation};
 use crate::discovery::{
     has_polcore_dll, probe_pol_dir,
 };
@@ -14,8 +12,6 @@ use crate::vault::CredentialVault;
 #[cfg(any(target_os = "windows", test))]
 use crystal_ipc::{EcoMode, GraphicsWrapper};
 use crystal_ipc::Region;
-#[cfg(test)]
-use crystal_ipc::{HookLayer, ServerTarget, VirtualGameConfig};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -535,113 +531,4 @@ pub(super) fn heal_windows_legacy_dxvk_config(
 
     let should_auto_install = target_wrapper == GraphicsWrapper::DgVoodoo2 && !dg_ready;
     (true, should_auto_install)
-}
-
-#[cfg(test)]
-pub(super) fn seed_starter_workspace(config: &mut LauncherConfig) {
-    config.installations = vec![
-        Installation {
-            id: "retail-us".into(),
-            name: "PlayOnline US (Retail)".into(),
-            region: Region::Us,
-            ffxi_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI".into(),
-            pol_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer".into(),
-            patch_locked: false,
-            wrapper: GraphicsWrapper::DxvkD3d8,
-            wine_prefix: None,
-            proton_path: None,
-        },
-        Installation {
-            id: "lsb-private".into(),
-            name: "LandSandBoat (Private)".into(),
-            region: Region::Us,
-            ffxi_dir: r"C:\Games\FFXI-LSB".into(),
-            pol_dir: r"C:\Games\FFXI-LSB\PlayOnlineViewer".into(),
-            patch_locked: true,
-            wrapper: GraphicsWrapper::DxvkD3d8,
-            wine_prefix: None,
-            proton_path: None,
-        },
-    ];
-
-    config.accounts = vec![
-        AccountProfile {
-            id: "main".into(),
-            name: "Main".into(),
-            pol_id: "ABCD1234".into(),
-            install_id: "retail-us".into(),
-            target: ServerTarget::Retail { region: Region::Us },
-            hook: HookLayer::Windower4,
-            eco: EcoMode::Full,
-            checked: true,
-            auto_login_slot: Some(1),
-            pre_sign_in: None,
-            prevent_idle_priority: true,
-            block_unfocused_pad: false,
-            playtime_secs: 0,
-            sessions_count: 0,
-            last_played: None,
-            mute_in_background: false,
-            virtual_config: VirtualGameConfig::default(),
-            windower_profile: None,
-            ashita_ini: None,
-            portrait: None,
-            asset_pool: None,
-        },
-        AccountProfile {
-            id: "alt-1".into(),
-            name: "Support Box".into(),
-            pol_id: "EFGH5678".into(),
-            install_id: "retail-us".into(),
-            target: ServerTarget::Retail { region: Region::Us },
-            hook: HookLayer::Windower4,
-            eco: EcoMode::default_zero_gpu(),
-            checked: true,
-            auto_login_slot: Some(1),
-            pre_sign_in: None,
-            prevent_idle_priority: true,
-            block_unfocused_pad: true,
-            playtime_secs: 0,
-            sessions_count: 0,
-            last_played: None,
-            mute_in_background: false,
-            virtual_config: VirtualGameConfig::default(),
-            windower_profile: None,
-            ashita_ini: None,
-            portrait: None,
-            asset_pool: None,
-        },
-        AccountProfile {
-            id: "lsb-1".into(),
-            name: "Private Server".into(),
-            pol_id: String::new(),
-            install_id: "lsb-private".into(),
-            target: ServerTarget::LandSandBoat {
-                name: "LandSandBoat".into(),
-                host: "127.0.0.1".into(),
-                auth_port: 54231,
-                data_port: 54230,
-                view_port: 54001,
-                tls: true,
-                hairpin: false,
-                fingerprint_sha256: None,
-            },
-            hook: HookLayer::Ashita4,
-            eco: EcoMode::default_ghost(),
-            checked: false,
-            auto_login_slot: Some(1),
-            pre_sign_in: None,
-            prevent_idle_priority: true,
-            block_unfocused_pad: true,
-            playtime_secs: 0,
-            sessions_count: 0,
-            last_played: None,
-            mute_in_background: false,
-            virtual_config: VirtualGameConfig::default(),
-            windower_profile: None,
-            ashita_ini: None,
-            portrait: None,
-            asset_pool: None,
-        },
-    ];
 }

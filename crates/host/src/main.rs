@@ -77,7 +77,6 @@ fn main() {
         std::process::exit(code);
     }
     let outcome = {
-        let _timer_guard = enable_high_res_timer();
         opt_out_win11_timer_throttling();
         enable_high_dpi_awareness();
         set_unified_taskbar_group();
@@ -341,14 +340,14 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
 }
 
 /// RAII guard for 1 ms Windows multimedia timer resolution (`winmm.dll!timeBeginPeriod(1)`).
-struct HighResTimerGuard {
-    #[cfg(windows)]
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) struct HighResTimerGuard {
     end_period: Option<unsafe extern "system" fn(u32) -> u32>,
 }
 
+#[cfg(all(windows, target_arch = "x86"))]
 impl Drop for HighResTimerGuard {
     fn drop(&mut self) {
-        #[cfg(windows)]
         if let Some(end_fn) = self.end_period {
             unsafe {
                 let _ = end_fn(1);
@@ -357,9 +356,10 @@ impl Drop for HighResTimerGuard {
     }
 }
 
-/// Request 1 ms Windows scheduler timer resolution, loading `winmm.dll` strictly from `System32`.
-fn enable_high_res_timer() -> HighResTimerGuard {
-    #[cfg(windows)]
+/// Request 1 ms Windows scheduler timer resolution scoped to active gameplay (`GameStart`),
+/// loading `winmm.dll` strictly from `System32`.
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) fn enable_high_res_timer() -> HighResTimerGuard {
     unsafe {
         if let (Some(p_begin), Some(p_end)) = (
             win32_util::win::resolve_system_proc(c"winmm.dll", c"timeBeginPeriod"),
@@ -372,10 +372,6 @@ fn enable_high_res_timer() -> HighResTimerGuard {
             }
         }
         HighResTimerGuard { end_period: None }
-    }
-    #[cfg(not(windows))]
-    {
-        HighResTimerGuard {}
     }
 }
 

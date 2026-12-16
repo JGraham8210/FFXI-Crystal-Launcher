@@ -291,6 +291,8 @@ pub struct ControllerEnumGate {
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     skip_gamepad_enum: bool,
     #[cfg(any(test, all(windows, target_arch = "x86")))]
+    bypass_poll_gate: bool,
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     boot_scan_done: bool,
     rescan_dirty: bool,
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -303,15 +305,17 @@ impl ControllerEnumGate {
     /// Fallback periodic rescan interval when `WM_DEVICECHANGE` is unavailable (Wine/Proton BT wake).
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub const FALLBACK_RESCAN_INTERVAL_MS: u64 = 30_000;
-    /// Short burst window so one `sub_100083D0` invocation's `xinputdll.dll` probe + load +
-    /// `EnumDevices(0x101)` + `EnumDevices(0x001)` complete together as a single logical scan.
+    /// Boot/hotplug burst window so `xinputdll.dll` probe + load + `EnumDevices(0x101)` +
+    /// `EnumDevices(0x001)` complete together as one logical scan even on slow USB/BT hubs.
     #[cfg(any(test, all(windows, target_arch = "x86")))]
-    pub const SCAN_BURST_WINDOW_MS: u64 = 500;
+    pub const SCAN_BURST_WINDOW_MS: u64 = 2_000;
 
     pub const fn new() -> Self {
         Self {
             #[cfg(any(test, all(windows, target_arch = "x86")))]
             skip_gamepad_enum: false,
+            #[cfg(any(test, all(windows, target_arch = "x86")))]
+            bypass_poll_gate: false,
             #[cfg(any(test, all(windows, target_arch = "x86")))]
             boot_scan_done: false,
             rescan_dirty: false,
@@ -329,6 +333,18 @@ impl ControllerEnumGate {
         self.rescan_dirty = false;
         self.last_scan_ms = None;
         self.active_scan_until_ms = None;
+    }
+
+    /// Bypass Crystal's periodic poll gate when an external wrapper (such as XIris) already patches
+    /// FFXI's 90-frame controller poll loop and manages `WM_DEVICECHANGE` rescans itself.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn set_bypass_poll_gate(&mut self, bypass: bool) {
+        self.bypass_poll_gate = bypass;
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub const fn is_gamepad_enum_skipped(&self) -> bool {
+        self.skip_gamepad_enum
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -349,6 +365,9 @@ impl ControllerEnumGate {
     fn try_allow_scan_burst(&mut self, now_ms: u64) -> bool {
         if self.skip_gamepad_enum {
             return false;
+        }
+        if self.bypass_poll_gate {
+            return true;
         }
         if self
             .active_scan_until_ms
@@ -387,6 +406,20 @@ pub fn set_skip_gamepad_enum(skip: bool) {
     if let Ok(mut gate) = CONTROLLER_GATE.lock() {
         gate.set_skip_gamepad_enum(skip);
     }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn set_bypass_poll_gate(bypass: bool) {
+    if let Ok(mut gate) = CONTROLLER_GATE.lock() {
+        gate.set_bypass_poll_gate(bypass);
+    }
+}
+
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn is_gamepad_enum_skipped() -> bool {
+    CONTROLLER_GATE
+        .lock()
+        .is_ok_and(|gate| gate.is_gamepad_enum_skipped())
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -599,10 +632,10 @@ mod tests {
         assert!(gate.should_allow_xinput_reload_at(100));
         assert!(gate.should_allow_xinput_reload_at(105));
         assert!(gate.should_allow_enum_devices_at(110));
-        assert!(gate.should_allow_enum_devices_at(120));
+        assert!(gate.should_allow_enum_devices_at(1_600));
 
-        assert!(!gate.should_allow_xinput_reload_at(1_600));
-        assert!(!gate.should_allow_enum_devices_at(1_600));
+        assert!(!gate.should_allow_xinput_reload_at(2_200));
+        assert!(!gate.should_allow_enum_devices_at(2_200));
         assert!(!gate.should_allow_enum_devices_at(15_000));
 
         gate.notify_device_change();
@@ -610,34 +643,45 @@ mod tests {
         assert!(gate.should_allow_enum_devices_at(16_000));
         assert!(!gate.is_rescan_dirty());
         assert!(gate.should_allow_xinput_reload_at(16_050));
-        assert!(!gate.should_allow_enum_devices_at(17_500));
+        assert!(!gate.should_allow_enum_devices_at(18_500));
 
         gate.request_reconnect();
         assert!(gate.is_rescan_dirty());
-        assert!(gate.should_allow_xinput_reload_at(18_000));
-        assert!(gate.should_allow_enum_devices_at(18_020));
-        assert!(!gate.should_allow_xinput_reload_at(20_000));
+        assert!(gate.should_allow_xinput_reload_at(19_000));
+        assert!(gate.should_allow_enum_devices_at(19_020));
+        assert!(!gate.should_allow_xinput_reload_at(21_500));
 
-        assert!(!gate.should_allow_enum_devices_at(47_999));
-        assert!(gate.should_allow_enum_devices_at(48_000));
-        assert!(gate.should_allow_xinput_reload_at(48_050));
-        assert!(!gate.should_allow_enum_devices_at(50_000));
+        assert!(!gate.should_allow_enum_devices_at(48_999));
+        assert!(gate.should_allow_enum_devices_at(49_000));
+        assert!(gate.should_allow_xinput_reload_at(49_050));
+        assert!(!gate.should_allow_enum_devices_at(51_500));
     }
 
     #[test]
-    fn controller_gate_blocks_all_scans_when_pad_disabled_and_resets_cleanly_for_next_session() {
+    fn controller_gate_blocks_all_scans_when_pad_disabled_and_honors_xiris_bypass() {
         let mut gate = ControllerEnumGate::new();
+        gate.set_bypass_poll_gate(true);
+        assert!(gate.should_allow_enum_devices_at(0));
+        assert!(gate.should_allow_enum_devices_at(10_000));
+        assert!(gate.should_allow_xinput_reload_at(15_000));
+
+        // Explicit `padmode000 = 0` must still disable controller enumeration even under XIris.
         gate.set_skip_gamepad_enum(true);
         gate.notify_device_change();
         gate.request_reconnect();
+        assert!(gate.is_gamepad_enum_skipped());
         assert!(!gate.should_allow_enum_devices_at(0));
         assert!(!gate.should_allow_xinput_reload_at(60_000));
 
+        gate.set_bypass_poll_gate(false);
         gate.set_skip_gamepad_enum(false);
+        assert!(!gate.is_gamepad_enum_skipped());
         assert!(gate.should_allow_enum_devices_at(65_000));
-        assert!(!gate.should_allow_enum_devices_at(66_500));
+        assert!(!gate.should_allow_enum_devices_at(67_500));
 
+        set_bypass_poll_gate(false);
         set_skip_gamepad_enum(false);
+        assert!(!is_gamepad_enum_skipped());
         assert!(should_allow_xinput_reload());
         notify_device_change();
         request_controller_reconnect();

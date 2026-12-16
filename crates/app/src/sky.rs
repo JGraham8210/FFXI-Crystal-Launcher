@@ -54,7 +54,6 @@ pub fn render_sky_backdrop(theme: SkylineTheme, _clock: &VanaClock, small: bool)
 pub fn render_sky_hero(
     theme: SkylineTheme,
     clock: &VanaClock,
-    greeting: &str,
     small: bool,
 ) -> impl IntoElement {
     let wordmark = if theme.light {
@@ -74,11 +73,7 @@ pub fn render_sky_hero(
         "ui/gold-rule-dark.png"
     };
     let earth_time = clock.earth_time_string();
-    let hero_greeting = if greeting == "Welcome back to Vana'diel." {
-        fmt::local_greeting()
-    } else {
-        greeting
-    };
+    let hero_greeting = fmt::local_greeting();
 
     div()
         .flex()

@@ -195,7 +195,6 @@ pub enum HostCommand {
         width: u32,
         height: u32,
     },
-    SetWindowVisible { visible: bool },
     SetPreventIdlePriority { prevent: bool },
     /// Suppress controller buttons consumed by a global launcher hotkey until physically released.
     ConsumePadButtons { mask: u32 },
@@ -307,10 +306,6 @@ impl fmt::Debug for HostCommand {
                 .debug_struct("ResizeWindow")
                 .field("width", width)
                 .field("height", height)
-                .finish(),
-            Self::SetWindowVisible { visible } => f
-                .debug_struct("SetWindowVisible")
-                .field("visible", visible)
                 .finish(),
             Self::SetPreventIdlePriority { prevent } => f
                 .debug_struct("SetPreventIdlePriority")

@@ -1,8 +1,8 @@
 //! 32-bit x86 game-launch orchestration for `FFXi.dll`, `FFXiMain.dll`, graphics wrappers,
-//! Windower 4 / Ashita v4 hook layers, and idle module preloading.
+//! and Windower 4 / Ashita v4 hook layers.
 
 use crate::com::{
-    find_d3d8_in_dir, PreloadCacheKey, CLSID_FFXI_ENTRY, ENV_ASHITA_INJECTED, IID_IFFXI_ENTRY,
+    find_d3d8_in_dir, CLSID_FFXI_ENTRY, ENV_ASHITA_INJECTED, IID_IFFXI_ENTRY,
 };
 use crate::com_util::com_call;
 use crate::com_util::win::{com_create_from_dll, com_release};
@@ -10,10 +10,9 @@ use crate::d3d8::GfxRuntimeState;
 use crate::iat::module_image_slice;
 use crate::layout::FfxiLayout;
 use crate::os_hooks::{
-    clear_hooked_modules, encode_pool_size, evict_unloaded_module,
-    install_loader_hooks_in_module, install_module_hooks, install_xiris_wine_helper_hook,
-    try_claim_hooked_module, SessionAssetPoolGuard, ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN,
-    SESSION_POOL_PREPARED, SESSION_POOL_TARGET, SUPPRESS_IDLE_DLL_HOOKS,
+    encode_pool_size, evict_unloaded_module, install_loader_hooks_in_module, install_module_hooks,
+    install_xiris_wine_helper_hook, try_claim_hooked_module, SessionAssetPoolGuard,
+    ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN, SESSION_POOL_PREPARED, SESSION_POOL_TARGET,
 };
 use crate::polcore_bridge::win32::PolCoreSession;
 use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc};
@@ -30,8 +29,42 @@ use windows_sys::Win32::System::Com::CoFreeUnusedLibraries;
 use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE, WM_QUIT,
+    DispatchMessageW, PeekMessageW, SystemParametersInfoW, TranslateMessage, MSG, PM_REMOVE,
+    SPI_GETSCREENSAVEACTIVE, SPI_SETSCREENSAVEACTIVE, WM_QUIT,
 };
+
+/// RAII guard snapshotting Windows's `SPI_GETSCREENSAVEACTIVE` before `GameStart` and restoring
+/// it on exit so FFXI crashes never leave the desktop screensaver permanently disabled.
+struct ScreensaverGuard {
+    was_active: bool,
+}
+
+impl ScreensaverGuard {
+    unsafe fn acquire() -> Self {
+        let mut active: i32 = 0;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETSCREENSAVEACTIVE,
+                0,
+                (&mut active as *mut i32).cast(),
+                0,
+            )
+        };
+        Self {
+            was_active: ok != 0 && active != 0,
+        }
+    }
+}
+
+impl Drop for ScreensaverGuard {
+    fn drop(&mut self) {
+        if self.was_active {
+            unsafe {
+                let _ = SystemParametersInfoW(SPI_SETSCREENSAVEACTIVE, 1, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
 
 /// RAII guard calling `kernel32!SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)`
 /// while FFXI is running and clearing back to `ES_CONTINUOUS` on exit (matching stock `pol.exe`).
@@ -66,10 +99,7 @@ impl Drop for ExecutionStateGuard {
 }
 
 /// Preload the exact `d3d8.dll` proxy matching `wrapper` before Windower/Ashita and `FFXiMain.dll` load.
-pub(crate) unsafe fn preload_d3d8_proxy<FLog>(
-    wrapper: GraphicsWrapper,
-    emit_log: &mut FLog,
-) -> *mut c_void
+pub(crate) unsafe fn preload_d3d8_proxy<FLog>(wrapper: GraphicsWrapper, emit_log: &mut FLog)
 where
     FLog: FnMut(LogLevel, &str, String),
 {
@@ -77,7 +107,6 @@ where
         match wrapper {
             GraphicsWrapper::Native | GraphicsWrapper::DxvkD3d8 => {
                 crate::d3d8_hooks::set_expected_wrapper_module(std::ptr::null_mut());
-                std::ptr::null_mut()
             }
             GraphicsWrapper::DgVoodoo2 | GraphicsWrapper::XIris => {
                 let Some(target) = std::env::current_exe()
@@ -93,7 +122,7 @@ where
                         ),
                     );
                     crate::d3d8_hooks::set_expected_wrapper_module(std::ptr::null_mut());
-                    return std::ptr::null_mut();
+                    return;
                 };
                 let h = load_dll_altered_search(&target);
                 crate::d3d8_hooks::set_expected_wrapper_module(h);
@@ -110,7 +139,6 @@ where
                 if wrapper == GraphicsWrapper::XIris {
                     install_xiris_wine_helper_hook(h, emit_log);
                 }
-                h
             }
         }
     }
@@ -271,133 +299,18 @@ where
     }
 }
 
-/// Modules preloaded while parked in `RuntimeStage::SignedIn` idle so `StartGame` skips cold
-/// DLL mapping and `FfxiLayout::scan`. Automatically freed in reverse dependency order on drop.
-pub(crate) struct PreloadedGameDlls {
-    pub key: PreloadCacheKey,
-    pub d3d8_preloaded: bool,
-    h_d3d8: *mut c_void,
-    h_ffxi: *mut c_void,
-    h_main: *mut c_void,
-    layout: Option<FfxiLayout>,
-}
-
-impl PreloadedGameDlls {
-    pub(crate) unsafe fn preload<FLog>(
-        spec: &LaunchSpec,
-        hooks_attached: bool,
-        emit_log: &mut FLog,
-    ) -> Self
-    where
-        FLog: FnMut(LogLevel, &str, String),
-    {
-        struct SuppressIdleGuard;
-        impl Drop for SuppressIdleGuard {
-            fn drop(&mut self) {
-                SUPPRESS_IDLE_DLL_HOOKS.store(false, Ordering::Release);
-            }
-        }
-
-        let ffxi_dir = Path::new(&spec.virtual_config.ffxi_dir);
-        let key = PreloadCacheKey::new(spec.wrapper, &spec.virtual_config.ffxi_dir);
-
-        unsafe {
-            let (d3d8_preloaded, h_d3d8) = if !hooks_attached {
-                (true, preload_d3d8_proxy(spec.wrapper, emit_log))
-            } else {
-                (false, std::ptr::null_mut())
-            };
-
-            SUPPRESS_IDLE_DLL_HOOKS.store(true, Ordering::Release);
-            let _suppress_guard = SuppressIdleGuard;
-
-            let load_if_exists = |name: &str| {
-                let p = ffxi_dir.join(name);
-                if p.is_file() {
-                    load_dll_altered_search(&p)
-                } else {
-                    std::ptr::null_mut()
-                }
-            };
-            let h_ffxi = load_if_exists("FFXi.dll");
-            let h_main = load_if_exists("FFXiMain.dll");
-            let layout = (!h_main.is_null())
-                .then(|| module_image_slice(h_main).map(|slice| FfxiLayout::scan(h_main as usize, slice)))
-                .flatten();
-
-            emit_log(
-                LogLevel::Info,
-                "com",
-                format!(
-                    "Preloaded idle game modules (d3d8={}, ffxi={}, ffximain={}, layout={})",
-                    !h_d3d8.is_null() || hooks_attached,
-                    !h_ffxi.is_null(),
-                    !h_main.is_null(),
-                    layout.is_some(),
-                ),
-            );
-
-            Self {
-                key,
-                d3d8_preloaded,
-                h_d3d8,
-                h_ffxi,
-                h_main,
-                layout,
-            }
-        }
-    }
-
-    pub(crate) fn detach_d3d8_ownership(&mut self) {
-        self.h_d3d8 = std::ptr::null_mut();
-    }
-
-    fn take_game_modules(&mut self) -> (*mut c_void, *mut c_void, Option<FfxiLayout>) {
-        let h_ffxi = std::mem::replace(&mut self.h_ffxi, std::ptr::null_mut());
-        let h_main = std::mem::replace(&mut self.h_main, std::ptr::null_mut());
-        let layout = self.layout.take();
-        self.h_d3d8 = std::ptr::null_mut();
-        (h_ffxi, h_main, layout)
-    }
-}
-
-impl Drop for PreloadedGameDlls {
-    fn drop(&mut self) {
-        unsafe {
-            let mut freed_any = false;
-            for slot in [&mut self.h_main, &mut self.h_ffxi] {
-                if !slot.is_null() {
-                    let _ = FreeLibrary(*slot);
-                    evict_unloaded_module(*slot);
-                    *slot = std::ptr::null_mut();
-                    freed_any = true;
-                }
-            }
-            if !self.h_d3d8.is_null() {
-                let _ = FreeLibrary(self.h_d3d8);
-                self.h_d3d8 = std::ptr::null_mut();
-                crate::d3d8_hooks::set_expected_wrapper_module(std::ptr::null_mut());
-                freed_any = true;
-            }
-            if freed_any {
-                CoFreeUnusedLibraries();
-            }
-        }
-    }
-}
-
 pub(crate) struct GameExitStatus {
     pub pol_exit_code: i32,
     pub pol_exit_msg: String,
     pub is_error_exit: bool,
 }
 
-/// Load (or reuse preloaded) `FFXi.dll` + `FFXiMain.dll`, run one `IFFXiEntry::GameStart`,
-/// and unload both modules afterward so Keep-Signed-In relaunches start from fresh static state.
+/// Load `FFXi.dll` + `FFXiMain.dll` after Windower/Ashita hook attachment, run one
+/// `IFFXiEntry::GameStart`, and unload both modules afterward so Keep-Signed-In relaunches
+/// start from fresh static state.
 pub(crate) unsafe fn run_single_game<FLog>(
     spec: &LaunchSpec,
     pol_session: &mut PolCoreSession,
-    mut preloaded: Option<PreloadedGameDlls>,
     gfx: &Arc<GfxRuntimeState>,
     emit_log: &mut FLog,
     emit_stage: &Arc<dyn Fn(RuntimeStage) + Send + Sync>,
@@ -413,48 +326,40 @@ where
         fn drop(&mut self) {
             PRELOADED_FFXI_MAIN.store(0, Ordering::SeqCst);
             ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
+            crate::crash::clear_child_unhandled_filter();
             unsafe {
                 if !self.h_main.is_null() {
+                    evict_unloaded_module(self.h_main);
                     let _ = FreeLibrary(self.h_main);
                 }
                 if !self.h_ffxi.is_null() {
+                    evict_unloaded_module(self.h_ffxi);
                     let _ = FreeLibrary(self.h_ffxi);
                 }
                 CoFreeUnusedLibraries();
             }
-            clear_hooked_modules();
         }
     }
 
     let ffxi_dir = Path::new(&spec.virtual_config.ffxi_dir);
     let ffxi_dll = ffxi_dir.join("FFXi.dll");
     let pol_dir = Path::new(&spec.virtual_config.pol_dir);
-    let (pre_ffxi, pre_main, mut pre_layout) = preloaded
-        .as_mut()
-        .map(PreloadedGameDlls::take_game_modules)
-        .unwrap_or((std::ptr::null_mut(), std::ptr::null_mut(), None));
-    drop(preloaded);
 
     unsafe {
+        let _timer_guard = crate::enable_high_res_timer();
         let _exec_state_guard = ExecutionStateGuard::acquire();
+        let _screensaver_guard = ScreensaverGuard::acquire();
         ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
         emit_stage(RuntimeStage::LoadingGame);
         switch_cwd(ffxi_dir, "ffxi", emit_log);
 
-        let h_ffxi = if !pre_ffxi.is_null() {
-            pre_ffxi
-        } else {
-            load_dll_altered_search(&ffxi_dll)
-        };
+        let h_ffxi = load_dll_altered_search(&ffxi_dll);
         if h_ffxi.is_null() {
-            if !pre_main.is_null() {
-                let _ = FreeLibrary(pre_main);
-            }
             switch_cwd(pol_dir, "pol-restore", emit_log);
             return Err(format!("LoadLibraryExW('{}') failed", ffxi_dll.display()));
         }
         let mut cleanup = ModuleCleanup {
-            h_main: pre_main,
+            h_main: std::ptr::null_mut(),
             h_ffxi,
         };
         if try_claim_hooked_module(h_ffxi) {
@@ -467,9 +372,7 @@ where
         SESSION_POOL_PREPARED.store(false, Ordering::Release);
         let _asset_pool_guard = SessionAssetPoolGuard;
         let ffxi_main_path = ffxi_dir.join("FFXiMain.dll");
-        let h_main = if !cleanup.h_main.is_null() {
-            cleanup.h_main
-        } else if ffxi_main_path.is_file() {
+        let h_main = if ffxi_main_path.is_file() {
             let h = load_dll_altered_search(&ffxi_main_path);
             cleanup.h_main = h;
             h
@@ -489,9 +392,7 @@ where
                 );
             }
             if let Some(slice) = module_image_slice(h_main) {
-                let layout = pre_layout
-                    .take()
-                    .unwrap_or_else(|| FfxiLayout::scan(h_main as usize, slice));
+                let layout = FfxiLayout::scan(h_main as usize, slice);
                 emit_log(LogLevel::Info, "layout", layout.summary());
 
                 if spec.asset_pool.is_extended()
@@ -560,7 +461,7 @@ where
         msg[6] = 0;
 
         if !spec.target.is_private() {
-            pol_session.finish_game_status_transition();
+            pol_session.finish_game_status_transition()?;
         }
         pol_session.prepare_for_game();
 

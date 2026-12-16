@@ -166,14 +166,14 @@ impl PipelineBudget {
         self.current_depth.min(global_cap.max(1)).max(1)
     }
 
-    pub(super) fn on_frame(&mut self, frame_rtt: Duration, global_cap: usize) {
+    pub(super) fn on_frame(&mut self, inter_frame_gap: Duration, global_cap: usize) {
         let cap = self.max_depth.min(global_cap.max(1));
         if cap <= 1 {
             self.current_depth = 1;
             return;
         }
-        if frame_rtt >= Duration::from_millis(1500) {
-            self.ewma_fps = 1.0 / frame_rtt.as_secs_f64().max(0.001);
+        if inter_frame_gap >= Duration::from_millis(1500) {
+            self.ewma_fps = 1.0 / inter_frame_gap.as_secs_f64().max(0.001);
             self.current_depth = 1;
             self.window_start = Instant::now();
             self.window_frames = 0;
@@ -182,13 +182,17 @@ impl PipelineBudget {
         self.window_frames += 1;
         let elapsed = self.window_start.elapsed().as_secs_f64();
         if elapsed >= 0.15 || self.window_frames >= self.current_depth {
-            let sample_fps = (self.window_frames as f64) / elapsed.max(0.001);
+            // Derive effective rate from the observed window and inter-frame gap, keeping ~1.5s
+            // of frames in flight so high-RTT WAN links (e.g. Tokyo ~150 ms) never drain dry.
+            let gap_fps = 1.0 / inter_frame_gap.as_secs_f64().max(0.005);
+            let win_fps = (self.window_frames as f64) / elapsed.max(0.005);
+            let sample_fps = win_fps.min(gap_fps * 1.5);
             self.ewma_fps = if self.ewma_fps <= 0.0 {
                 sample_fps
             } else {
                 self.ewma_fps * 0.65 + sample_fps * 0.35
             };
-            let target = (self.ewma_fps.round() as usize).clamp(1, cap);
+            let target = ((self.ewma_fps * 1.5).round() as usize).clamp(2.min(cap), cap);
             if target > self.current_depth {
                 self.current_depth = (self.current_depth + 2).min(target);
             } else {
@@ -244,7 +248,6 @@ pub(super) struct SerialFileJob {
 
 pub(super) struct InFlightChunk {
     pub(super) ticket: ChunkTicket,
-    pub(super) sent_at: Instant,
 }
 
 pub(super) struct StoreMsg {
@@ -258,6 +261,8 @@ pub(super) struct StoreMsg {
 pub(super) struct DecodeTask {
     pub(super) job_id: usize,
     pub(super) generation: u32,
+    /// When `Some`, small-file wire payload was assembled purely in RAM (bypassing `.tmp` on disk).
+    pub(super) inline_wire: Option<Vec<u8>>,
 }
 
 pub(super) struct ChunkScheduler {
@@ -336,6 +341,7 @@ pub(super) struct SharedPool<F> {
     pub(super) sched_cv: Condvar,
     pub(super) aborted: AtomicBool,
     pub(super) global_max_depth: AtomicUsize,
+    pub(super) pipelined_proto_errs: AtomicUsize,
     pub(super) bytes_done: AtomicU64,
     pub(super) total_bytes: AtomicU64,
     pub(super) net_bytes_received: AtomicU64,
@@ -343,6 +349,7 @@ pub(super) struct SharedPool<F> {
     pub(super) files_total: usize,
     pub(super) last_net_activity: Mutex<Instant>,
     pub(super) first_err: Mutex<Option<String>>,
+    pub(super) inline_bytes: AtomicUsize,
     pub(super) progress: Mutex<SpeedTracker<F>>,
     pub(super) jobs: Vec<Mutex<ActiveFileJob>>,
 }

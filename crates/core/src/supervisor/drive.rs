@@ -39,7 +39,8 @@ pub(super) fn accept_and_drive(
 ) -> Result<(bool, Option<i32>), WireError> {
     listener.set_nonblocking(true)?;
     let connect_budget_secs = if cfg!(target_os = "linux") { 90 } else { 30 };
-    let connect_deadline = Instant::now() + Duration::from_secs(connect_budget_secs);
+    let connect_started = Instant::now();
+    let connect_deadline = connect_started + Duration::from_secs(connect_budget_secs);
     let mut child_exit_at: Option<(Instant, i32)> = None;
     let stream = loop {
         if ctx.detached.load(Ordering::Acquire) {
@@ -115,7 +116,12 @@ pub(super) fn accept_and_drive(
                         "timed out waiting for pol.exe IPC connection",
                     )));
                 }
-                thread::sleep(Duration::from_millis(5));
+                let poll_sleep = if connect_started.elapsed() < Duration::from_millis(200) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(25)
+                };
+                thread::sleep(poll_sleep);
             }
             Err(err) => {
                 if let Some(proc_child) = child.as_deref_mut() {

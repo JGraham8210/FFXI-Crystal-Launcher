@@ -460,8 +460,109 @@ where
     Ok(())
 }
 
-/// RAII temporary scratch directory removed automatically on `Drop`.
-pub(crate) struct ScratchDir(pub(crate) PathBuf);
+/// Walk every existing ancestor prefix of `path` (including `path` itself) and reject any symlink
+/// or Windows reparse point.
+pub(crate) fn reject_ancestor_symlinks(path: &Path) -> io::Result<()> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        cur.push(comp);
+        if matches!(
+            comp,
+            std::path::Component::Prefix(_) | std::path::Component::RootDir
+        ) {
+            continue;
+        }
+        if fs::symlink_metadata(&cur).is_ok() {
+            reject_if_symlink(&cur)?;
+        }
+    }
+    Ok(())
+}
+
+/// Validate and split a relative manifest/MSI file path into `(parent_segments, file_name)`,
+/// rejecting NUL, `:`, traversal (`..`), roots/drive prefixes, and reserved updater suffixes.
+pub(crate) fn split_safe_rel_path(
+    rel: &str,
+    unescape_bel: bool,
+) -> Result<(Vec<String>, String), String> {
+    if rel.is_empty() || rel.contains('\0') {
+        return Err("empty or NUL relative path".into());
+    }
+    let normalized = if unescape_bel && rel.contains('\x07') {
+        rel.replace('\x07', " ").replace('\\', "/")
+    } else {
+        rel.replace('\\', "/")
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if lower.ends_with(".tmp")
+        || lower.ends_with(".tmp1")
+        || lower.ends_with(".tmp2")
+        || lower.ends_with(".tmp3")
+        || lower.ends_with(".state")
+        || lower.contains(':')
+    {
+        return Err(format!("reserved or unsafe relative path '{rel}'"));
+    }
+    let mut segs: Vec<String> = Vec::new();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg == "." || seg == ".." {
+                    return Err(format!("unsafe path traversal: '{rel}'"));
+                }
+                segs.push(seg.to_string_lossy().into_owned());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("unsafe path traversal: '{rel}'"));
+            }
+        }
+    }
+    let Some(file_name) = segs.pop() else {
+        return Err(format!("path has no normal file component: '{rel}'"));
+    };
+    Ok((segs, file_name))
+}
+
+/// Create `dir` (and any missing intermediate subdirectories) strictly under `root`, rejecting
+/// symlinks/reparse points on `root` and every created or traversed component.
+pub(crate) fn create_dirs_confined(root: &Path, dir: &Path) -> io::Result<()> {
+    reject_if_symlink(root)?;
+    let rel = dir.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("directory '{}' escapes root '{}'", dir.display(), root.display()),
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                reject_if_symlink(&cur)?;
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists && is_real_dir(&cur) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("traversal in directory '{}'", dir.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// RAII temporary scratch directory removed automatically on `Drop` unless `disarm()`ed.
+pub(crate) struct ScratchDir {
+    path: PathBuf,
+    armed: bool,
+}
 
 impl ScratchDir {
     pub(crate) fn new_in(parent: &Path, prefix: &str) -> io::Result<Self> {
@@ -479,17 +580,23 @@ impl ScratchDir {
         {
             fs::create_dir(&path)?;
         }
-        Ok(Self(path))
+        Ok(Self { path, armed: true })
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.0
+        &self.path
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
     }
 }
 
 impl Drop for ScratchDir {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        if self.armed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
     }
 }
 

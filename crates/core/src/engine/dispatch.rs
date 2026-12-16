@@ -422,13 +422,6 @@ impl Engine {
             EngineAction::SelectAccountsFilterAdd(filter) => {
                 self.apply_account_selection_filter(filter, true);
             }
-            EngineAction::SelectAccountRange { from, to } => {
-                self.dispatch(EngineAction::SetAccountCheckedRange {
-                    from,
-                    to,
-                    checked: true,
-                });
-            }
             EngineAction::SetAccountCheckedRange { from, to, checked } => {
                 let len = self.config.accounts.len();
                 if len > 0 {
@@ -454,6 +447,7 @@ impl Engine {
             EngineAction::ApplyAccountGroupAdd(group_id) => {
                 self.apply_account_group(&group_id, true)
             }
+            EngineAction::LaunchAccountGroup(group_id) => self.launch_account_group(&group_id),
             EngineAction::DeleteAccountGroup(group_id) => {
                 self.config.groups.retain(|g| g.id != group_id);
                 self.save_config();

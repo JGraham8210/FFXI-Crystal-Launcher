@@ -20,7 +20,6 @@ pub const LSB_RES_LOGIN_FAIL: u8 = 0x00;
 pub const LSB_RES_LOGIN_SUCCESS: u8 = 0x01;
 pub const LSB_RES_LOGIN_ERROR: u8 = 0x02;
 pub const LSB_RES_CREATE_SUCCESS: u8 = 0x03;
-pub const LSB_RES_CREATE_ERROR: u8 = 0x04;
 pub const LSB_RES_CREATE_TAKEN: u8 = 0x04;
 pub const LSB_RES_VERSION_MISMATCH: u8 = 0x05;
 pub const LSB_RES_CHANGE_PASSWORD_SUCCESS: u8 = 0x06;
@@ -191,25 +190,6 @@ pub fn pack_auth_request(opcode: u8, username: &str, password: &str) -> Result<[
     pkt[16..16 + p.len()].copy_from_slice(p);
     pkt[32] = opcode;
     Ok(pkt)
-}
-
-pub fn authenticate_plaintext(host: &str, port: u16, opcode: u8, username: &str, password: &str) -> Result<LsbSession, LsbError> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !a.ip().is_loopback()) {
-        return Err(LsbError::InsecurePlaintextEndpoint(format!("{host}:{port}")));
-    }
-    let mut req = pack_auth_request(opcode, username, password)?;
-    let io_res = (|| -> Result<LsbSession, LsbError> {
-        let mut stream = TcpStream::connect(&addrs[..])?;
-        stream.set_read_timeout(Some(AUTH_TIMEOUT))?;
-        stream.set_write_timeout(Some(AUTH_TIMEOUT))?;
-        stream.write_all(&req)?;
-        let mut hdr = [0u8; 1];
-        stream.read_exact(&mut hdr)?;
-        read_binary_auth_tail(&mut stream, hdr[0])
-    })();
-    zeroize_bytes(&mut req);
-    io_res
 }
 
 fn read_binary_auth_tail(stream: &mut TcpStream, code: u8) -> Result<LsbSession, LsbError> {
@@ -517,30 +497,6 @@ mod tests {
         let mut reloaded = KnownServers::load_or_default(dir.path());
         assert_eq!(reloaded.remove_fingerprint("play.example.org", 54231), Some(fp1));
         assert_eq!(reloaded.get_fingerprint("play.example.org", 54231), None);
-    }
-
-    #[test]
-    fn plaintext_login_refuses_non_loopback_and_roundtrips_loopback() {
-        assert!(matches!(
-            authenticate_plaintext("192.0.2.10", 54231, LSB_OP_LOGIN, "hero", "secret"),
-            Err(LsbError::InsecurePlaintextEndpoint(_))
-        ));
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let srv = thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 33];
-            sock.read_exact(&mut buf).unwrap();
-            assert_eq!(buf[32], LSB_OP_LOGIN);
-            let mut resp = [0u8; 21];
-            resp[0] = LSB_RES_LOGIN_SUCCESS;
-            resp[1..5].copy_from_slice(&42u32.to_le_bytes());
-            resp[5..21].copy_from_slice(&[0xAB; 16]);
-            sock.write_all(&resp).unwrap();
-        });
-        let s = authenticate_plaintext("127.0.0.1", port, LSB_OP_LOGIN, "hero", "secret").unwrap();
-        assert_eq!((s.account_id, s.session_hash), (42, [0xAB; 16]));
-        srv.join().unwrap();
     }
 
     #[test]

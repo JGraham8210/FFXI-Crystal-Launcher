@@ -240,11 +240,6 @@ pub fn parse_search_hits(html: &str, max_hits: usize) -> (Vec<(u32, String)>, bo
     (hits.into_iter().map(|(id, name, _)| (id, name)).collect(), truncated)
 }
 
-/// Extract the first `(item_id, item_name)` from FFXIAH's HTML item search result table.
-pub fn parse_first_search_hit(html: &str) -> Option<(u32, String)> {
-    parse_search_hits(html, 1).0.into_iter().next()
-}
-
 fn strip_tags(raw: &str) -> String {
     strip_html_tags(raw, false, None)
         .replace("&amp;", "&")
@@ -362,7 +357,7 @@ mod tests {
             </table>
         "#;
         assert_eq!(
-            parse_first_search_hit(html),
+            parse_search_hits(html, 1).0.into_iter().next(),
             Some((1455, "1 Byne Bill".to_string()))
         );
         let (multi, trunc) = parse_search_hits(html, 8);

@@ -96,7 +96,7 @@ pub fn render_home_page(
         .px(page_x)
         .pt(hero_top)
         .pb(px(32.0))
-        .child(render_sky_hero(theme, &snap.clock, snap.greeting, small))
+        .child(render_sky_hero(theme, &snap.clock, small))
         .when(snap.settings.show_lookbar, |el| {
             let bar_w = if small { px(440.0) } else { px(580.0) };
             el.child(div().h(if small { px(30.0) } else { px(44.0) }))

@@ -12,19 +12,38 @@
 //!    Wine/Proton prefix (`~/.local/share/crystal-launcher/prefixes/retail-<region>`) on Linux,
 //!    then signals `Engine` to discover and register the installation.
 
+pub(crate) mod cab_lzx;
+pub(crate) mod cab_pool;
+pub(crate) mod cab_stream;
+mod cab_writer;
+pub(crate) mod cfb;
 mod chunk_queue;
+pub(crate) mod direct_cli;
+pub(crate) mod direct_install;
+mod direct_pipelines;
+mod direct_stream_sink;
+pub(crate) mod direct_reg;
+mod direct_reg_apply;
 mod download;
 mod download_workers;
 mod extract;
 mod fxpk_tar;
+mod http_fxpk_stream;
 mod lzms;
+pub(crate) mod lzx;
+pub(crate) mod msi_cfb;
 mod tar;
+#[cfg(test)]
+mod direct_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(test)]
 mod tests;
 pub mod tools;
 #[cfg(test)]
 mod tools_tests;
 mod transport;
+mod win_accel;
 mod wine_tools;
 
 use chunk_queue::{state_path_for_staging, ChunkState};
@@ -46,6 +65,9 @@ pub use tools::{
     parse_windower_download_url, resolve_ashita_install_dir, resolve_windower_install_dir,
     run_download_windower4, run_install_ashita_v4,
 };
+pub use direct_install::{repair_installation_registration, run_direct_install_cli_from_file};
+#[cfg(target_os = "windows")]
+pub use direct_install::run_apply_install_reg_cli_from_file;
 pub use download::run_download_official_installer;
 pub use extract::{run_extract_official_installer, run_official_setup};
 pub(crate) use transport::{download_file_resumable, fetch_page_html};

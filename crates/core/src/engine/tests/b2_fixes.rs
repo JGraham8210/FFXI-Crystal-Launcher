@@ -266,11 +266,13 @@ fn move_and_remove_account_remap_all_index_queues_hotkeys_and_crashes() {
         idx: 0,
         due: now,
         auto_presign: true,
+        anchor_wait_started: None,
     });
     engine.pending_presigns.push(PendingPresign {
         idx: 2,
         due: now,
         auto_presign: false,
+        anchor_wait_started: None,
     });
     engine
         .pending_launch_after_update

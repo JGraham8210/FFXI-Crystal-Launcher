@@ -1,7 +1,8 @@
 use super::types::{AccountLamp, CrashedAccountView};
 use super::Engine;
 use super::launch_ops::{
-    auto_relaunch_block_reason, reason_indicates_maintenance, record_account_playtime,
+    auto_relaunch_block_reason, network_disconnect_backoff_secs, reason_indicates_auth_refusal,
+    reason_indicates_maintenance, reason_indicates_network_disconnect, record_account_playtime,
 };
 use super::types::TotpClaim;
 
@@ -225,6 +226,7 @@ impl Engine {
                             session.reattached = false;
                             session.external_live = false;
                             session.shutdown_requested = false;
+                            session.consecutive_auth_failures = 0;
                             session.lamp = AccountLamp::SignedIn;
                             session.status_text = stage.label();
                             self.crashed.retain(|c| c.account_id != account_id);
@@ -273,6 +275,8 @@ impl Engine {
                             session.pending_start_after_signin = false;
                             session.external_live = false;
                             session.last_pushed_focus = None;
+                            session.consecutive_auth_failures = 0;
+                            session.disconnect_backoff_streak = 0;
                             session.status_text = stage.label();
                             session.lamp = AccountLamp::Game;
                             if session.started_at.is_none() {
@@ -293,7 +297,7 @@ impl Engine {
                                 &mut freed_prestage_buckets,
                                 &mut settled_totp_ids,
                             );
-                            let (elapsed, was_shutdown, was_idle_host, error_reason) = {
+                            let (elapsed, was_presign_only, error_reason) = {
                                 let session = self.sessions.entry(account_id.clone()).or_default();
                                 let prev_lamp = session.lamp;
                                 let prev_status = session.status_text.clone();
@@ -303,6 +307,8 @@ impl Engine {
                                     .map(|t| t.elapsed().as_secs())
                                     .unwrap_or(0);
                                 let was_shutdown = session.shutdown_requested;
+                                let was_presign_only =
+                                    session.pre_signing_in && !session.pending_start_after_signin;
                                 let was_idle_host = session.parked || session.signed_in;
                                 session.reset_to_ready();
                                 session.shutdown_requested = false;
@@ -320,9 +326,8 @@ impl Engine {
                                     session.status_text = reason.clone();
                                     Some(reason)
                                 };
-                                (elapsed, was_shutdown, was_idle_host, error_reason)
+                                (elapsed, was_presign_only, error_reason)
                             };
-                            let _ = (was_shutdown, was_idle_host);
 
                             // Reopen PlayOnline Friends messaging once this account's FFXI process exits.
                             if let PolSocialState::InGameSuspended {
@@ -350,53 +355,100 @@ impl Engine {
                             }
 
                             if let Some(reason) = error_reason {
+                                if reason_indicates_auth_refusal(&reason) {
+                                    let streak = {
+                                        let session =
+                                            self.sessions.entry(account_id.clone()).or_default();
+                                        session.consecutive_auth_failures =
+                                            session.consecutive_auth_failures.saturating_add(1);
+                                        session.consecutive_auth_failures
+                                    };
+                                    if streak >= 2 {
+                                        self.logs.warn(
+                                            "auth",
+                                            format!(
+                                                "{streak} consecutive PlayOnline auth failures for '{acc_label}' — double-check password/OTP before retrying to avoid temporary Square Enix lockout"
+                                            ),
+                                        );
+                                    }
+                                }
                                 if reason_indicates_maintenance(&reason) {
                                     self.record_maintenance_detected(&reason);
                                 }
-                                let maintenance_active =
-                                    self.is_maintenance_active_for_account(&account_id);
-                                let mut scheduled_relaunch = false;
-                                if self.config.settings.auto_relaunch_crashes {
-                                    if let Some(block_reason) =
-                                        auto_relaunch_block_reason(&reason, maintenance_active)
-                                    {
-                                        self.logs.warn(
-                                            "recovery",
-                                            format!(
-                                                "Blocked auto-relaunch for '{acc_label}': {block_reason}"
-                                            ),
-                                        );
-                                    } else {
-                                        let now = Instant::now();
-                                        let session =
-                                            self.sessions.entry(account_id.clone()).or_default();
-                                        session.auto_relaunch_times.retain(|t| {
-                                            now.duration_since(*t).as_secs() < 30 * 60
-                                        });
-                                        if session.auto_relaunch_times.len() < 3 {
-                                            session.auto_relaunch_times.push(now);
-                                            self.pending_crash_relaunches.insert(
-                                                account_id.clone(),
-                                                now + Duration::from_secs(5),
-                                            );
-                                            scheduled_relaunch = true;
+                                // Never promote a background pre-sign-in failure into a full FFXI
+                                // crash auto-relaunch.
+                                if !was_presign_only {
+                                    let maintenance_active =
+                                        self.is_maintenance_active_for_account(&account_id);
+                                    let is_net_disconnect =
+                                        reason_indicates_network_disconnect(&reason);
+                                    let mut scheduled_delay: Option<u64> = None;
+                                    if self.config.settings.auto_relaunch_crashes {
+                                        if let Some(block_reason) =
+                                            auto_relaunch_block_reason(&reason, maintenance_active)
+                                        {
                                             self.logs.warn(
                                                 "recovery",
                                                 format!(
-                                                    "Scheduled auto-relaunch for '{acc_label}' in 5s after unexpected exit"
+                                                    "Blocked auto-relaunch for '{acc_label}': {block_reason}"
                                                 ),
                                             );
+                                        } else {
+                                            let now = Instant::now();
+                                            let (window_secs, max_attempts) = if is_net_disconnect {
+                                                (45 * 60, 6usize)
+                                            } else {
+                                                (30 * 60, 3usize)
+                                            };
+                                            let session = self
+                                                .sessions
+                                                .entry(account_id.clone())
+                                                .or_default();
+                                            session.auto_relaunch_times.retain(|t| {
+                                                now.duration_since(*t).as_secs() < window_secs
+                                            });
+                                            if session.auto_relaunch_times.len() < max_attempts {
+                                                let delay_secs = if is_net_disconnect {
+                                                    let d = network_disconnect_backoff_secs(
+                                                        session.disconnect_backoff_streak,
+                                                    );
+                                                    session.disconnect_backoff_streak = session
+                                                        .disconnect_backoff_streak
+                                                        .saturating_add(1);
+                                                    d
+                                                } else {
+                                                    5
+                                                };
+                                                self.pending_crash_relaunches.insert(
+                                                    account_id.clone(),
+                                                    now + Duration::from_secs(delay_secs),
+                                                );
+                                                scheduled_delay = Some(delay_secs);
+                                                let kind = if is_net_disconnect {
+                                                    "network disconnect"
+                                                } else {
+                                                    "unexpected exit"
+                                                };
+                                                self.logs.warn(
+                                                    "recovery",
+                                                    format!(
+                                                        "Scheduled auto-relaunch for '{acc_label}' in {delay_secs}s after {kind}"
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
-                                }
-                                if self.config.settings.offer_relaunch || scheduled_relaunch {
-                                    self.crashed.retain(|c| c.account_id != account_id);
-                                    self.crashed.push(CrashedAccountView {
-                                        account_id: account_id.clone(),
-                                        display_name: acc_label.clone(),
-                                        reason,
-                                        relaunch_in_secs: scheduled_relaunch.then_some(5),
-                                    });
+                                    if self.config.settings.offer_relaunch
+                                        || scheduled_delay.is_some()
+                                    {
+                                        self.crashed.retain(|c| c.account_id != account_id);
+                                        self.crashed.push(CrashedAccountView {
+                                            account_id: account_id.clone(),
+                                            display_name: acc_label.clone(),
+                                            reason,
+                                            relaunch_in_secs: scheduled_delay,
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -411,10 +463,14 @@ impl Engine {
                             session.needs_otp = false;
                             session.launch_started_at = None;
                             session.logged_d3d_milestone = false;
-                            let was_idle_signed = session.signed_in;
+                            let was_idle_or_presign = session.signed_in
+                                || (session.pre_signing_in && !session.pending_start_after_signin);
                             session.parked = false;
                             session.signed_in = false;
-                            if was_idle_signed {
+                            session.pre_signing_in = false;
+                            session.pending_start_after_signin = false;
+                            session.attached_hook = None;
+                            if was_idle_or_presign {
                                 session.status_text = "Ready".into();
                                 session.lamp = AccountLamp::Ready;
                             } else {

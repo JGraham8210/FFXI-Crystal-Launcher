@@ -5,7 +5,7 @@ use crate::settings_page::SettingsTab;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, bold_txt, card, dropdown_trigger, hbetween, hstack, icon, icon_btn,
-    inline_confirm_bar, inline_menu, is_bidi_control, menu_check_item, mono_txt, pane_title,
+    inline_confirm_bar, inline_menu, menu_check_item, mono_txt, pane_title,
     pill_badge, pill_toggle, redact_sensitive_text, sanitize_ui_text, seg_options, text_input_box,
     toggle_switch, txt, vstack, TextInput,
 };
@@ -124,17 +124,7 @@ impl CrystalApp {
     }
 }
 
-pub(crate) fn validate_safe_browser_url(raw_url: &str) -> Option<&str> {
-    let trimmed = raw_url.trim();
-    if trimmed.is_empty() || trimmed.len() > 2048 || trimmed.chars().any(|c| c.is_control() || c.is_whitespace() || is_bidi_control(c)) {
-        return None;
-    }
-    let bytes = trimmed.as_bytes();
-    let rest = if bytes.get(..8).is_some_and(|p| p.eq_ignore_ascii_case(b"https://")) { &trimmed[8..] }
-        else if bytes.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"http://")) { &trimmed[7..] }
-        else { return None; };
-    (!rest.split(['/', '?', '#']).next().unwrap_or("").is_empty()).then_some(trimmed)
-}
+use crate::runtime::validate_safe_browser_url;
 
 fn item_matches_query(item: &HookManagedItem, q_lower: &str) -> bool {
     q_lower.is_empty()
@@ -777,14 +767,5 @@ mod tests {
         let sorted: Vec<&str> = filter_and_sort_items(&items, AddonsFilter::All, "").into_iter().map(|i| i.name.as_str()).collect();
         assert_eq!(sorted, vec!["config", "GearSwap", "AutoRA", "beta", "Alpha", "Zebra"]);
         assert_eq!(filter_and_sort_items(&items, AddonsFilter::Catalog, "alp").len(), 1);
-    }
-
-    #[core::prelude::v1::test]
-    fn browser_url_validator_accepts_http_and_blocks_unsafe_urls() {
-        assert_eq!(validate_safe_browser_url("https://github.com/Windower/Lua"), Some("https://github.com/Windower/Lua"));
-        assert_eq!(validate_safe_browser_url("javascript:alert(1)"), None);
-        assert_eq!(validate_safe_browser_url("file:///etc/passwd"), None);
-        assert_eq!(validate_safe_browser_url("https://"), None);
-        assert_eq!(validate_safe_browser_url("https://example.com/\u{202E}bad"), None);
     }
 }

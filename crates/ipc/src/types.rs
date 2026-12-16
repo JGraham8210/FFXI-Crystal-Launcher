@@ -323,10 +323,6 @@ pub struct EcoPolicy {
     /// without stealing focus from the active box.
     #[serde(default = "default_true")]
     pub hover_to_peek: bool,
-    /// Bypass `FFXiMain.dll`'s 3D scene submission pass on skipped frames when verified, falling
-    /// back automatically to D3D8-only skipping if a future patch changes the signature.
-    #[serde(default = "default_true")]
-    pub cpu_render_skip: bool,
     /// Trim process working-set RAM once when hiding a window into `Ghost` mode (rate-limited).
     #[serde(default = "default_true")]
     pub trim_ghost_memory: bool,
@@ -340,7 +336,6 @@ impl Default for EcoPolicy {
             uncap_cutscenes: true,
             zone_fps_cap: default_zone_fps_cap(),
             hover_to_peek: true,
-            cpu_render_skip: true,
             trim_ghost_memory: true,
         }
     }

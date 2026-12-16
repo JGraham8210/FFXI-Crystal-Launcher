@@ -179,6 +179,7 @@ impl CredentialVault {
         self.entries.remove(account_id);
     }
 
+    #[cfg(test)]
     pub fn is_session_only(&self, account_id: &str) -> bool {
         self.temporary.contains_key(account_id)
     }

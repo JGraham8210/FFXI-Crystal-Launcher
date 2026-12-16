@@ -1,6 +1,4 @@
-use super::types::{
-    AccountLamp, AccountSelectionFilter, EngineAction, PadPreset, WindowRectRequest,
-};
+use super::types::{AccountLamp, AccountSelectionFilter, EngineAction, PadPreset};
 use super::Engine;
 use crate::config::{AccountGroup, AccountProfile};
 use crate::discovery::probe_game_compat_for_install;
@@ -59,6 +57,28 @@ impl Engine {
                 }
             }
             self.save_config();
+        }
+    }
+
+    pub(super) fn launch_account_group(&mut self, group_id: &str) {
+        let Some(grp) = self.config.groups.iter().find(|g| g.id == group_id).cloned() else {
+            return;
+        };
+        let mut indices = Vec::new();
+        for (idx, acc) in self.config.accounts.iter_mut().enumerate() {
+            let in_group = grp.account_ids.iter().any(|id| id == &acc.id);
+            acc.checked = in_group;
+            if in_group {
+                indices.push(idx);
+            }
+        }
+        self.save_config();
+        if !indices.is_empty() {
+            self.logs.info(
+                "accounts",
+                format!("Launching group '{}' ({} account(s))", grp.name, indices.len()),
+            );
+            self.request_launch_indices(indices);
         }
     }
 
@@ -280,6 +300,9 @@ impl Engine {
         };
         let id = acc.id.clone();
         let name = acc.name.clone();
+        if let Some(sess) = self.sessions.get_mut(&id) {
+            sess.consecutive_auth_failures = 0;
+        }
         // Smart merge: preserve existing vaulted secrets when a form field is left blank.
         // Explicit empty string (`Some("")`) clears TOTP, while `None` preserves it.
         let mut merged = self.vault.get(&id).cloned().unwrap_or_default();
@@ -420,26 +443,6 @@ impl Engine {
                 "sound",
                 format!("Restored recommended sound & interface defaults for '{name}'"),
             );
-        }
-    }
-
-    pub(super) fn set_account_window_pos(&mut self, idx: usize, pos: Option<(i32, i32)>) {
-        if let Some(acc) = self.config.accounts.get_mut(idx) {
-            acc.virtual_config.window_pos = pos;
-            let (rw, rh) = acc.virtual_config.window_size.unwrap_or((1920, 1080));
-            self.save_config();
-            if let Some((x, y)) = pos {
-                self.apply_window_rect_live(WindowRectRequest {
-                    idx,
-                    x,
-                    y,
-                    width: rw,
-                    height: rh,
-                    apply_size: false,
-                    fullscreen_preset: false,
-                    retry_for_map: false,
-                });
-            }
         }
     }
 
@@ -678,31 +681,6 @@ impl Engine {
         let profile = starter_profile(id, format!("Character {n}"), install_id, target, hook, eco, n);
         self.dispatch(EngineAction::AddAccount(Box::new(profile)));
     }
-
-    pub(super) fn add_starter_private_account(&mut self) {
-        let id = self.unique_account_id("lsb");
-        let n = self.config.accounts.len() + 1;
-        let target = ServerTarget::LandSandBoat {
-            name: "LandSandBoat".into(),
-            host: "127.0.0.1".into(),
-            auth_port: 54231,
-            data_port: 54230,
-            view_port: 54001,
-            tls: true,
-            hairpin: false,
-            fingerprint_sha256: None,
-        };
-        let profile = starter_profile(
-            id,
-            format!("Adventurer {n}"),
-            "lsb-private".into(),
-            target,
-            HookLayer::Ashita4,
-            EcoMode::default_zero_gpu(),
-            n,
-        );
-        self.dispatch(EngineAction::AddAccount(Box::new(profile)));
-    }
 }
 
 fn drop_and_shift_idx(list: &mut Vec<usize>, removed: usize) {
@@ -714,7 +692,7 @@ fn drop_and_shift_idx(list: &mut Vec<usize>, removed: usize) {
     }
 }
 
-fn starter_profile(
+pub(super) fn starter_profile(
     id: String,
     name: String,
     install_id: String,

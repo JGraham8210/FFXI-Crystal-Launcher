@@ -3,7 +3,7 @@ use super::process::{
     canonical_prefix_key, signal_host_exited, verify_reattach_target_process,
 };
 #[cfg(not(target_os = "windows"))]
-use super::{PendingSiblingRequest, SiblingAnchorHandle, SIBLING_SPAWN_TIMEOUT};
+use super::{PendingSiblingRequest, SiblingAnchorHandle, SiblingSpawnAttempt, SIBLING_SPAWN_TIMEOUT};
 use super::{ActiveHost, ReattachTarget, SessionEvent, Supervisor, SupervisorError};
 #[cfg(not(target_os = "windows"))]
 use crate::runner;
@@ -58,9 +58,12 @@ impl Supervisor {
         wrapper: GraphicsWrapper,
         disallow_ashita_anchor: bool,
         mut plan: runner::SiblingLaunchPlan,
-    ) -> Option<(String, Option<u32>, bool)> {
-        let (anchor_id, anchor_session_id, anchor_cmd_tx, anchor_supports) =
-            self.find_sibling_anchor(target_prefix_key, wrapper, disallow_ashita_anchor)?;
+    ) -> SiblingSpawnAttempt {
+        let Some((anchor_id, anchor_session_id, anchor_cmd_tx, anchor_supports)) =
+            self.find_sibling_anchor(target_prefix_key, wrapper, disallow_ashita_anchor)
+        else {
+            return SiblingSpawnAttempt::Declined;
+        };
         let request_id = self.next_sibling_req_id.fetch_add(1, Ordering::Relaxed);
         let (reply_tx, reply_rx) = mpsc::channel();
         if let Ok(mut pending) = self.pending_siblings.lock() {
@@ -72,7 +75,7 @@ impl Supervisor {
                 },
             );
         } else {
-            return None;
+            return SiblingSpawnAttempt::Declined;
         }
         let used_ashita_cli = plan.used_ashita_cli;
         if let Err(mpsc::SendError(failed)) = anchor_cmd_tx.send(Some(HostCommand::SpawnSibling {
@@ -88,7 +91,7 @@ impl Supervisor {
             if let Ok(mut pending) = self.pending_siblings.lock() {
                 pending.remove(&request_id);
             }
-            return None;
+            return SiblingSpawnAttempt::Declined;
         }
 
         let wait_res = reply_rx.recv_timeout(SIBLING_SPAWN_TIMEOUT);
@@ -96,7 +99,11 @@ impl Supervisor {
             pending.remove(&request_id);
         }
         match wait_res {
-            Ok(outcome) if outcome.ok => Some((anchor_id, outcome.pid, used_ashita_cli)),
+            Ok(outcome) if outcome.ok => SiblingSpawnAttempt::Spawned {
+                anchor_id,
+                win32_pid: outcome.pid,
+                used_ashita_cli,
+            },
             Ok(outcome) => {
                 let err_msg = outcome
                     .error
@@ -111,17 +118,18 @@ impl Supervisor {
                         "Sibling spawn via anchor '{anchor_id}' declined ({err_msg}); falling back to direct Linux runner"
                     ),
                 );
-                None
+                SiblingSpawnAttempt::Declined
             }
             Err(_) => {
-                anchor_supports.store(false, Ordering::Release);
+                // Transient Wine/Proton stutter — keep anchor eligible for future launches,
+                // and signal caller to bind a fresh IPC listener/token for the direct fallback.
                 self.logs.warn(
                     "supervisor",
                     format!(
-                        "Sibling spawn via anchor '{anchor_id}' timed out; falling back to direct Linux runner"
+                        "Sibling spawn via anchor '{anchor_id}' timed out; falling back to direct Linux runner on a fresh IPC listener"
                     ),
                 );
-                None
+                SiblingSpawnAttempt::TimedOut
             }
         }
     }

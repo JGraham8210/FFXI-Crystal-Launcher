@@ -13,7 +13,7 @@ use crate::pol::{
     opaque_social_id, BlockedEntry, FriendEntry, MailMessage, PolSocialState, SocialSnapshot,
 };
 use crate::release::ReleaseUpdateState;
-use crate::sky::{local_greeting, VanaClock};
+use crate::sky::VanaClock;
 use crate::updater::{has_patch_ver_files, InstallUpdateStatus};
 use crystal_ipc::{EcoMode, HookLayer, ServerTarget};
 use std::collections::HashMap;
@@ -264,7 +264,6 @@ impl Engine {
 
         AppSnapshot {
             settings: settings_view,
-            greeting: local_greeting(),
             clock: VanaClock::now(),
             accounts,
             groups: groups_view,
@@ -285,7 +284,6 @@ impl Engine {
             } else {
                 filtered_news
             },
-            total_news_count: self.news.len(),
             news_filter: self.news_filter,
             news_is_live: self.news_is_live,
             news_loading: self.news_loading,

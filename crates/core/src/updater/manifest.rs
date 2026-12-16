@@ -1,7 +1,6 @@
 //! PlayOnline `patch.cfg` / `patch.txt` / `patch.ver` manifest parsing, exact Square Enix
 //! `(len, signed_i8_sum, md5_le_i32)` file signatures, safe path confinement, and Viewer boot sync.
 
-use super::fs_ops::sibling_with_suffix;
 use super::{POLP_MAX_FILE_BYTES, UpdaterError};
 use crate::config::Installation;
 use crate::pol_codecs::{
@@ -11,12 +10,11 @@ use crate::util::{join_case_insensitive, reject_if_symlink};
 use crystal_ipc::Region;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 /// One entry from PlayOnline's `patch.txt` or `file.txt` (`KEY:SIZE:PATH`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PatchManifestEntry {
-    pub download_key: String,
     pub size: u64,
     pub rel_path: String,
 }
@@ -57,17 +55,19 @@ pub fn is_version_up_to_date(local: &str, server: &str) -> bool {
         && pol_version_value(local) >= pol_version_value(server)
 }
 
-/// Compute Square Enix's exact `(len, signed_i8_sum, md5_le_i32)` in a single streaming read.
-pub fn compute_file_metrics(path: &Path) -> std::io::Result<FileMetrics> {
-    let file = File::open(path)?;
-    let mut reader = BufReader::with_capacity(128 * 1024, file);
-    let mut buf = vec![0u8; 128 * 1024];
+/// Compute Square Enix's exact `(len, signed_i8_sum, md5_le_i32)` using a caller-owned scratch
+/// buffer (zero per-file heap allocation or redundant `BufReader` buffering).
+pub(super) fn compute_file_metrics_with_buf(
+    path: &Path,
+    buf: &mut [u8],
+) -> std::io::Result<FileMetrics> {
+    let mut file = crate::util::open_sequential_read(path)?;
     let mut hasher = Md5Hasher::new();
     let mut len = 0u64;
     let mut sum = 0i32;
 
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -88,9 +88,75 @@ pub fn compute_file_metrics(path: &Path) -> std::io::Result<FileMetrics> {
     })
 }
 
+/// Compute Square Enix's exact `(len, signed_i8_sum, md5_le_i32)` in a single streaming read.
+pub fn compute_file_metrics(path: &Path) -> std::io::Result<FileMetrics> {
+    let mut buf = [0u8; 64 * 1024];
+    compute_file_metrics_with_buf(path, &mut buf)
+}
+
+/// If `path` is a PE32 executable with `IMAGE_FILE_LARGE_ADDRESS_AWARE` (`0x0020`) set (e.g.
+/// Windower's LAA patch on `pol.exe`), compute its `FileMetrics` with ONLY that single bit cleared
+/// so benign LAA patching doesn't force endless re-downloads during Repair.
+pub(super) fn compute_pe_laa_normalized_metrics(
+    path: &Path,
+    buf: &mut [u8],
+) -> Option<FileMetrics> {
+    let mut file = crate::util::open_sequential_read(path).ok()?;
+    let mut n0 = 0usize;
+    while n0 < buf.len().min(4096) {
+        let n = file.read(&mut buf[n0..]).ok()?;
+        if n == 0 {
+            break;
+        }
+        n0 += n;
+    }
+    if n0 < 0x40 || &buf[0..2] != b"MZ" {
+        return None;
+    }
+    let e_lfanew = u32::from_le_bytes([buf[0x3C], buf[0x3D], buf[0x3E], buf[0x3F]]) as usize;
+    let char_off = e_lfanew.checked_add(22)?;
+    if char_off.checked_add(2)? > n0 || &buf[e_lfanew..e_lfanew + 4] != b"PE\0\0" {
+        return None;
+    }
+    let chars = u16::from_le_bytes([buf[char_off], buf[char_off + 1]]);
+    if (chars & 0x0020) == 0 {
+        return None;
+    }
+    let cleared = (chars & !0x0020).to_le_bytes();
+    buf[char_off] = cleared[0];
+    buf[char_off + 1] = cleared[1];
+
+    let mut hasher = Md5Hasher::new();
+    let mut len = 0u64;
+    let mut sum = 0i32;
+
+    let mut feed = |slice: &[u8]| {
+        hasher.update(slice);
+        for &b in slice {
+            sum = sum.wrapping_add(b as i8 as i32);
+        }
+        len = len.saturating_add(slice.len() as u64);
+    };
+    feed(&buf[..n0]);
+    loop {
+        let n = file.read(buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        feed(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let md5_word = i32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
+    Some(FileMetrics {
+        len,
+        signed_sum: sum,
+        md5_word,
+    })
+}
+
 /// Read the installed version token strictly from `<dir>/patch.ver` (trying Interface-seeded key
 /// first, then unseeded product-ID key). Returns `None` when `patch.ver` is absent or undecodable,
-/// never falling back to `patch.cfg` (`app.dll.c:242297-242310`).
+/// never falling back to `patch.cfg`.
 pub fn read_patch_ver_only(
     dir: &Path,
     region: Region,
@@ -243,7 +309,7 @@ impl PatchFileBlock {
 
 /// Filter `__XXX__` region markers inside `patch.cfg` filenames against `tag_filter` (`W2U`/`W20`).
 /// Scans the entire filename: rejects if any marker disagrees with `tag_filter`, and strips every
-/// matching marker (`app.dll.c:21919-21955`).
+/// matching marker.
 pub(super) fn filter_region_marker(name: &str, tag_filter: &str) -> Option<String> {
     let bytes = name.as_bytes();
     if bytes.len() < 7 {
@@ -438,13 +504,12 @@ pub fn parse_patch_list(text: &str) -> Vec<PatchManifestEntry> {
             continue;
         }
         let mut parts = trimmed.splitn(3, ':');
-        let (Some(key), Some(size_str), Some(path)) = (parts.next(), parts.next(), parts.next())
+        let (Some(_key), Some(size_str), Some(path)) = (parts.next(), parts.next(), parts.next())
         else {
             continue;
         };
         if let Ok(size) = size_str.parse::<u64>() {
             out.push(PatchManifestEntry {
-                download_key: key.to_string(),
                 size,
                 rel_path: path.replace('\\', "/"),
             });
@@ -472,8 +537,7 @@ pub(super) struct FilePlan {
 }
 
 /// PlayOnline's `patch.cfg` / `patch2.cfg` encodes ASCII spaces inside file paths as `0x07` (BEL).
-/// Translate `0x07` -> `' '` for both local filesystem paths and `POLP` cmd-3 range requests
-/// (`app.dll.c:24554-24605`, `23051-23055`, `18675-18679`).
+/// Translate `0x07` -> `' '` for both local filesystem paths and `POLP` cmd-3 range requests.
 #[inline]
 pub(super) fn unescape_pol_path(raw: &str) -> std::borrow::Cow<'_, str> {
     if raw.contains('\x07') {
@@ -486,159 +550,61 @@ pub(super) fn unescape_pol_path(raw: &str) -> std::borrow::Cow<'_, str> {
 /// Resolve a `patch.cfg` relative path safely under `root` (unescaping `0x07` -> `' '`,
 /// normalizing `\` -> `/`, rejecting traversal & symlinks at every ancestor component, and
 /// matching existing Unix path components case-insensitively).
-pub(super) fn resolve_safe_path(root: &Path, rel: &str) -> Result<PathBuf, UpdaterError> {
-    if rel.is_empty() || rel.contains('\0') {
-        return Err(UpdaterError::Protocol("empty or NUL path in manifest".into()));
-    }
-    let unescaped = unescape_pol_path(rel);
-    let normalized = unescaped.replace('\\', "/");
-    let lower = normalized.to_ascii_lowercase();
-    if lower.ends_with(".tmp")
-        || lower.ends_with(".tmp1")
-        || lower.ends_with(".tmp2")
-        || lower.ends_with(".tmp3")
-        || lower.ends_with(".state")
-        || lower.contains(':')
-    {
-        return Err(UpdaterError::Protocol(format!(
-            "manifest targets reserved or unsafe path '{rel}'"
-        )));
-    }
+pub(crate) fn resolve_safe_path(root: &Path, rel: &str) -> Result<PathBuf, UpdaterError> {
+    let (dir_segs, file_name) =
+        crate::util::split_safe_rel_path(rel, true).map_err(UpdaterError::Protocol)?;
     reject_if_symlink(root)?;
     let mut out = root.to_path_buf();
-    let mut saw_normal = false;
-    for comp in Path::new(&normalized).components() {
-        match comp {
-            Component::Normal(seg) => {
-                if seg == "." || seg == ".." {
-                    return Err(UpdaterError::Protocol(format!(
-                        "unsafe path traversal in manifest: '{rel}'"
-                    )));
-                }
-                saw_normal = true;
-                out = join_case_insensitive(&out, seg);
-                reject_if_symlink(&out)?;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(UpdaterError::Protocol(format!(
-                    "unsafe path traversal in manifest: '{rel}'"
-                )));
-            }
-        }
-    }
-    if !saw_normal {
-        return Err(UpdaterError::Protocol(format!(
-            "manifest path has no normal file component: '{rel}'"
-        )));
+    for seg in dir_segs.iter().chain(std::iter::once(&file_name)) {
+        out = join_case_insensitive(&out, std::ffi::OsStr::new(seg));
+        reject_if_symlink(&out)?;
     }
     Ok(out)
 }
 
-pub(super) fn decide_file_plan(
-    root: &Path,
+pub(super) fn plan_for_matched_line(
     block: &PatchFileBlock,
-    manifest_scan: bool,
+    k: usize,
+    from_tmp2: bool,
     local_ver: &str,
-) -> Result<FilePlan, UpdaterError> {
+) -> FilePlan {
     let latest = block.latest();
-    if manifest_scan
-        && !local_ver.is_empty()
-        && pol_version_value(&latest.stamp) <= pol_version_value(local_ver)
-    {
-        return Ok(FilePlan {
-            kind: FilePlanKind::Skip,
+    if k == block.lines.len() - 1 {
+        return FilePlan {
+            kind: FilePlanKind::Current,
             from_idx: 0,
             bytes: 0,
-            from_tmp2: false,
-        });
+            from_tmp2,
+        };
     }
-    let target = resolve_safe_path(root, &block.name)?;
-    let tmp2 = sibling_with_suffix(&target, ".tmp2");
-
-    let plan_for_match = |k: usize, from_tmp2: bool| -> FilePlan {
-        if k == block.lines.len() - 1 {
-            return FilePlan {
-                kind: FilePlanKind::Current,
-                from_idx: 0,
-                bytes: 0,
-                from_tmp2,
-            };
+    let mut delta_bytes = 0u64;
+    let mut all_olc = true;
+    for step in &block.lines[k + 1..] {
+        if step.olc_path.is_none() || step.olc_len == 0 {
+            all_olc = false;
+            break;
         }
-        let mut delta_bytes = 0u64;
-        let mut all_olc = true;
-        for step in &block.lines[k + 1..] {
-            if step.olc_path.is_none() || step.olc_len == 0 {
-                all_olc = false;
-                break;
-            }
-            delta_bytes = delta_bytes.saturating_add(step.olc_len);
-        }
-        if !all_olc || local_ver.is_empty() || latest.slc_len <= delta_bytes {
-            FilePlan {
-                kind: FilePlanKind::Direct,
-                from_idx: 0,
-                bytes: latest.slc_len,
-                from_tmp2: false,
-            }
-        } else {
-            FilePlan {
-                kind: FilePlanKind::Indirect,
-                from_idx: k + 1,
-                bytes: delta_bytes,
-                from_tmp2,
-            }
-        }
-    };
-
-    if tmp2.is_file() {
-        if let Ok(sig) = compute_file_metrics(&tmp2)
-            && let Some(k) = block.lines.iter().rposition(|l| l.sig == sig)
-        {
-            return Ok(plan_for_match(k, true));
-        }
-        super::fs_ops::make_writable(&tmp2);
-        if let Err(err) = fs::remove_file(&tmp2)
-            && err.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(UpdaterError::Io(err));
-        }
+        delta_bytes = delta_bytes.saturating_add(step.olc_len);
     }
-
-    if !target.is_file() {
-        return Ok(if block.attr == PatchBlockAttr::Option {
-            FilePlan {
-                kind: FilePlanKind::Skip,
-                from_idx: 0,
-                bytes: 0,
-                from_tmp2: false,
-            }
-        } else {
-            FilePlan {
-                kind: FilePlanKind::Direct,
-                from_idx: 0,
-                bytes: latest.slc_len,
-                from_tmp2: false,
-            }
-        });
-    }
-
-    let Ok(sig) = compute_file_metrics(&target) else {
-        return Ok(FilePlan {
+    // Use `.olc` deltas when they save meaningful bytes; for fresh installs (`local_ver.is_empty()`)
+    // require >= 64 KiB savings so tiny files don't incur extra multi-step round-trips.
+    let use_olc = all_olc
+        && delta_bytes < latest.slc_len
+        && (!local_ver.is_empty() || latest.slc_len.saturating_sub(delta_bytes) >= 65_536);
+    if !use_olc {
+        FilePlan {
             kind: FilePlanKind::Direct,
             from_idx: 0,
             bytes: latest.slc_len,
             from_tmp2: false,
-        });
-    };
-    let Some(k) = block.lines.iter().rposition(|l| l.sig == sig) else {
-        return Ok(FilePlan {
-            kind: FilePlanKind::Direct,
-            from_idx: 0,
-            bytes: latest.slc_len,
-            from_tmp2: false,
-        });
-    };
-    Ok(plan_for_match(k, false))
+        }
+    } else {
+        FilePlan {
+            kind: FilePlanKind::Indirect,
+            from_idx: k + 1,
+            bytes: delta_bytes,
+            from_tmp2,
+        }
+    }
 }
 

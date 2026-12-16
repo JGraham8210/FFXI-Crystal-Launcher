@@ -127,10 +127,6 @@ pub fn fallback_news() -> Vec<NewsItem> {
 }
 
 /// Fetch live Square Enix PlayOnline RSS news strictly over HTTPS (never downgrading to port 80).
-pub fn fetch_live_pol_news() -> Result<Vec<NewsItem>, String> {
-    fetch_live_pol_news_for(is_japanese())
-}
-
 pub(crate) fn fetch_live_pol_news_for(ja: bool) -> Result<Vec<NewsItem>, String> {
     if !ja {
         return fetch_single_feed(EN_NEWS_FEED_URL, false);
@@ -220,10 +216,6 @@ pub fn merge_and_dedup_news(
 }
 
 /// RSS 1.0 (RDF) + RSS 2.0 `<item>` parser for PlayOnline's `news.xml` and `topics.xml`.
-pub fn parse_rss_items(xml: &str) -> Vec<NewsItem> {
-    parse_rss_items_for(xml, is_japanese())
-}
-
 pub(crate) fn parse_rss_items_for(xml: &str, ja: bool) -> Vec<NewsItem> {
     let mut out = Vec::new();
     let mut rest = xml;
@@ -387,7 +379,7 @@ fn strip_html_and_trim_for(raw: &str, max_chars: usize, ja: bool) -> String {
     }
 }
 
-fn decode_xml_entities(s: &str) -> String {
+pub(crate) fn decode_xml_entities(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
     while let Some(amp) = rest.find('&') {
@@ -497,7 +489,7 @@ mod tests {
             </channel></rss>
             "#;
 
-            let items = parse_rss_items(xml);
+            let items = parse_rss_items_for(xml, false);
             assert_eq!(items.len(), 2);
             assert_eq!(items[0].kind, NewsKind::Update);
             assert_eq!(items[0].date, "Nov 18");
@@ -516,7 +508,7 @@ mod tests {
               </item>
             </rdf:RDF>
             "#;
-            let rdf_items = parse_rss_items(rdf);
+            let rdf_items = parse_rss_items_for(rdf, false);
             assert_eq!(rdf_items.len(), 1);
             assert_eq!(rdf_items[0].date, "Nov 18");
             assert_eq!(rdf_items[0].kind, NewsKind::Update);
@@ -571,8 +563,8 @@ mod tests {
             </rdf:RDF>
             "#;
 
-            let pol_items = parse_rss_items(jp_news_rdf);
-            let topic_items = parse_rss_items(jp_topics_rdf);
+            let pol_items = parse_rss_items_for(jp_news_rdf, true);
+            let topic_items = parse_rss_items_for(jp_topics_rdf, true);
             assert_eq!(pol_items[0].kind, NewsKind::Maintenance);
             assert_eq!(pol_items[0].date, "12月11日");
             assert_eq!(pol_items[1].kind, NewsKind::Update);
@@ -603,7 +595,7 @@ mod tests {
                 <description>Bad host</description>\
               </item>\
             </channel></rss>";
-            let items = parse_rss_items(malicious);
+            let items = parse_rss_items_for(malicious, false);
             assert_eq!(items.len(), 2);
             assert_eq!(items[0].title, "Urgent txt.exeNotice");
             assert!(!items[0].title.chars().any(is_forbidden_bidi_or_control));

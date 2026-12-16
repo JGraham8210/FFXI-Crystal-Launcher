@@ -149,11 +149,10 @@ pub fn scale_ultrawide_projection(
 
 /// Outcome of polling real `IDirect3DDevice8::TestCooperativeLevel`.
 ///
-/// Per `FFXiMain.fixed2.dll.c:6634, 13429-13437` (`sub_10009710`), `FFXiMain` triggers fatal
-/// shutdown (`sub_100164C0(10/3)`) on ANY non-zero return from `TestCooperativeLevel`, and holds
-/// unreleased `D3DPOOL_DEFAULT` render targets/depth buffers plus raw un-AddRef'd swapchain surface
-/// pointers (`*(dword_1045781C + 144/148)`), so Crystal must NEVER invoke `IDirect3DDevice8::Reset`
-/// directly or leak non-zero `HRESULT`s back to `FFXiMain`.
+/// `FFXiMain` triggers fatal shutdown on ANY non-zero return from `TestCooperativeLevel`, and
+/// holds unreleased `D3DPOOL_DEFAULT` render targets/depth buffers plus raw un-AddRef'd swapchain
+/// surface pointers, so Crystal must NEVER invoke `IDirect3DDevice8::Reset` directly or leak
+/// non-zero `HRESULT`s back to `FFXiMain`.
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CoopLevelAction {

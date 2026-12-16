@@ -517,8 +517,10 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
     mmf.borderless = u8::from(effective_mode == WindowerWindowMode::Borderless);
     mmf.always_enable_gamepad = u8::from(parsed.always_enable_gamepad);
     mmf.allow_win_key = u8::from(parsed.allow_win_key);
-    mmf.increase_account_limit = u8::from(parsed.increase_account_limit);
-    mmf.enable_fast_login = u8::from(parsed.enable_fast_login);
+    // Force Windower's PlayOnline patches off in-memory (leaving settings.xml intact) so they
+    // never fight Crystal's headless polcore.dll auth or isolated `pub/home10..99` home slots.
+    mmf.increase_account_limit = 0;
+    mmf.enable_fast_login = 0;
     mmf.enable_background_activity = u8::from(parsed.enable_background_activity);
 
     if !parsed.init_command.is_empty() {
@@ -535,82 +537,111 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod win32 {
     use super::*;
-    use crate::win32_util::x86::{load_dll_altered_search, OwnerOnlySecurity};
+    use crate::win32_util::win::to_wide_nul;
+    use crate::win32_util::x86::{load_dll_altered_search, MultiByteToWideChar, OwnerOnlySecurity};
     use crystal_ipc::zeroize_byte_slice;
-    use std::ffi::{c_void, CStr, CString};
-    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+    use std::ffi::{c_void, CStr};
+    use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
     use windows_sys::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, INVALID_HANDLE_VALUE,
+        CloseHandle, GetLastError, SetLastError, ERROR_ALREADY_EXISTS, ERROR_INVALID_PARAMETER,
+        HANDLE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingA, MapViewOfFile, UnmapViewOfFile, VirtualProtect, VirtualQuery,
-        FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, VirtualProtect,
+        VirtualQuery, FILE_MAP_ALL_ACCESS, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS,
         PAGE_EXECUTE_READWRITE, PAGE_READWRITE,
     };
     use windows_sys::Win32::System::Threading::{
-        CreateEventA, CreateMutexA, GetCurrentProcess, GetCurrentProcessId, ReleaseMutex,
+        CreateEventW, CreateMutexA, GetCurrentProcess, GetCurrentProcessId, ReleaseMutex,
         ResetEvent, WaitForSingleObject,
     };
 
-    const MMF_NAME: &[u8] = b"WindowerMMFSettingsHandler\0";
-    const SIGNAL_EVENT_NAME: &[u8] = b"windower.signal-injection\0";
+    const CP_ACP: u32 = 0;
     const LOCK_NAME: &[u8] = b"Local\\CrystalWindowerMmfLock\0";
     const WAIT_OBJECT_0: u32 = 0x0000_0000;
     const WAIT_ABANDONED: u32 = 0x0000_0080;
 
-    type FnOpenFileMappingA = unsafe extern "system" fn(u32, i32, *const u8) -> HANDLE;
-    type FnCreateEventA =
-        unsafe extern "system" fn(*const c_void, i32, i32, *const u8) -> HANDLE;
-
     static WINDOWER_REDIRECT_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static ORIG_OPEN_FILE_MAPPING_A_CONT: AtomicUsize = AtomicUsize::new(0);
-    static ORIG_CREATE_EVENT_A_CONT: AtomicUsize = AtomicUsize::new(0);
 
-    unsafe fn maybe_redirect_ansi_name(
-        name: *const u8,
-        mapper: fn(&str, u32) -> Option<String>,
-    ) -> Option<CString> {
-        if !WINDOWER_REDIRECT_ACTIVE.load(Ordering::Acquire) || name.is_null() {
-            return None;
+    unsafe fn ansi_to_wide_nul(name: *const u8) -> Option<Vec<u16>> {
+        unsafe {
+            let needed = MultiByteToWideChar(CP_ACP, 0, name, -1, std::ptr::null_mut(), 0);
+            if needed <= 0 {
+                return None;
+            }
+            let mut wide = vec![0u16; needed as usize];
+            let written = MultiByteToWideChar(CP_ACP, 0, name, -1, wide.as_mut_ptr(), needed);
+            if written <= 0 {
+                return None;
+            }
+            if *wide.last().unwrap_or(&1) != 0 {
+                wide.push(0);
+            }
+            Some(wide)
         }
-        let raw = unsafe { CStr::from_ptr(name as *const i8).to_string_lossy() };
-        mapper(&raw, unsafe { GetCurrentProcessId() }).and_then(|s| CString::new(s).ok())
     }
 
+    unsafe fn resolve_wide_name_with_redirect(
+        name: *const u8,
+        mapper: fn(&str, u32) -> Option<String>,
+    ) -> Option<Vec<u16>> {
+        if WINDOWER_REDIRECT_ACTIVE.load(Ordering::Acquire)
+            && let Ok(raw) = unsafe { CStr::from_ptr(name as *const i8).to_str() }
+            && let Some(redir) = mapper(raw, unsafe { GetCurrentProcessId() })
+        {
+            return Some(to_wide_nul(&redir));
+        }
+        unsafe { ansi_to_wide_nul(name) }
+    }
+
+    /// CFG-safe `OpenFileMappingA` detour: forwards directly to `OpenFileMappingW` (a valid static
+    /// CFG call target) instead of making an indirect call to `target + 2` inside `kernelbase.dll`,
+    /// which would trigger `FAST_FAIL_GUARD_ICALL_CHECK_FAILURE` (`0xC0000409`) under `/guard:cf`.
     unsafe extern "system" fn hook_open_file_mapping_a(
         desired_access: u32,
         inherit_handle: i32,
         name: *const u8,
     ) -> HANDLE {
-        let orig = ORIG_OPEN_FILE_MAPPING_A_CONT.load(Ordering::Acquire);
-        if orig == 0 {
-            return std::ptr::null_mut();
-        }
         unsafe {
-            let f: FnOpenFileMappingA = std::mem::transmute(orig);
-            let redir = maybe_redirect_ansi_name(name, open_file_mapping_a_redirect);
-            let eff = redir.as_ref().map_or(name, |c| c.as_ptr().cast::<u8>());
-            f(desired_access, inherit_handle, eff)
+            if name.is_null() {
+                return OpenFileMappingW(desired_access, inherit_handle, std::ptr::null());
+            }
+            let Some(wide) =
+                resolve_wide_name_with_redirect(name, open_file_mapping_a_redirect)
+            else {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return std::ptr::null_mut();
+            };
+            let handle = OpenFileMappingW(desired_access, inherit_handle, wide.as_ptr());
+            let err = GetLastError();
+            drop(wide);
+            SetLastError(err);
+            handle
         }
     }
 
+    /// CFG-safe `CreateEventA` detour forwarding directly to `CreateEventW`.
     unsafe extern "system" fn hook_create_event_a(
         attrs: *const c_void,
         manual_reset: i32,
         initial_state: i32,
         name: *const u8,
     ) -> HANDLE {
-        let orig = ORIG_CREATE_EVENT_A_CONT.load(Ordering::Acquire);
-        if orig == 0 {
-            return std::ptr::null_mut();
-        }
         unsafe {
-            let f: FnCreateEventA = std::mem::transmute(orig);
-            let redir = maybe_redirect_ansi_name(name, create_event_a_redirect);
-            let eff = redir.as_ref().map_or(name, |c| c.as_ptr().cast::<u8>());
-            f(attrs, manual_reset, initial_state, eff)
+            if name.is_null() {
+                return CreateEventW(attrs.cast(), manual_reset, initial_state, std::ptr::null());
+            }
+            let Some(wide) = resolve_wide_name_with_redirect(name, create_event_a_redirect) else {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return std::ptr::null_mut();
+            };
+            let handle = CreateEventW(attrs.cast(), manual_reset, initial_state, wide.as_ptr());
+            let err = GetLastError();
+            drop(wide);
+            SetLastError(err);
+            handle
         }
     }
 
@@ -651,11 +682,7 @@ pub mod win32 {
     }
 
     impl HotPatchSlot {
-        unsafe fn install(
-            target: *mut u8,
-            detour: *const c_void,
-            cont_slot: &AtomicUsize,
-        ) -> Option<Self> {
+        unsafe fn install(target: *mut u8, detour: *const c_void) -> Option<Self> {
             unsafe {
                 let sled = target.sub(5);
                 let rel_isize = (detour as isize).wrapping_sub(target as isize);
@@ -664,8 +691,6 @@ pub mod win32 {
                 if VirtualProtect(sled.cast(), 7, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
                     return None;
                 }
-                // Publish continuation (`target + 2`, right past `mov edi, edi`) BEFORE arming JMP.
-                cont_slot.store(target.add(2) as usize, Ordering::Release);
 
                 // Write 5-byte `E9 rel32` into the unused sled first, then atomically flip `8B FF`
                 // -> `EB F9` (`jmp short -7`) in a single aligned 16-bit atomic store.
@@ -691,7 +716,7 @@ pub mod win32 {
                 {
                     // Atomically restore `8B FF` (`mov edi, edi`). Leave the 5-byte sled intact so
                     // any hypothetical thread already at `target - 5` reaches the static detour,
-                    // observes `WINDOWER_REDIRECT_ACTIVE == false`, and tail-calls `target + 2`.
+                    // observes `WINDOWER_REDIRECT_ACTIVE == false`, and forwards via `*W`.
                     let entry_atomic = AtomicU16::from_ptr(self.target.cast::<u16>());
                     entry_atomic.store(u16::from_le_bytes([0x8B, 0xFF]), Ordering::SeqCst);
                     let _ = FlushInstructionCache(GetCurrentProcess(), self.target.cast(), 2);
@@ -711,16 +736,10 @@ pub mod win32 {
             unsafe {
                 let open_target = resolve_hotpatch_target(c"OpenFileMappingA")?;
                 let event_target = resolve_hotpatch_target(c"CreateEventA")?;
-                let open_mmf = HotPatchSlot::install(
-                    open_target,
-                    hook_open_file_mapping_a as *const c_void,
-                    &ORIG_OPEN_FILE_MAPPING_A_CONT,
-                )?;
-                let create_evt = HotPatchSlot::install(
-                    event_target,
-                    hook_create_event_a as *const c_void,
-                    &ORIG_CREATE_EVENT_A_CONT,
-                )?;
+                let open_mmf =
+                    HotPatchSlot::install(open_target, hook_open_file_mapping_a as *const c_void)?;
+                let create_evt =
+                    HotPatchSlot::install(event_target, hook_create_event_a as *const c_void)?;
                 Some(Self {
                     _open_mmf: open_mmf,
                     _create_evt: create_evt,
@@ -733,6 +752,16 @@ pub mod win32 {
         fn drop(&mut self) {
             WINDOWER_REDIRECT_ACTIVE.store(false, Ordering::Release);
         }
+    }
+
+    #[cfg(test)]
+    pub(super) unsafe fn test_install_redirect_guard() -> Option<impl Drop> {
+        unsafe { WindowerRedirectGuard::try_install() }
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_set_redirect_active(active: bool) {
+        WINDOWER_REDIRECT_ACTIVE.store(active, Ordering::Release);
     }
 
     /// Marker guard retained by `com.rs` after Windower `Hook.dll` attaches.
@@ -805,14 +834,9 @@ pub mod win32 {
                     signal_evt: std::ptr::null_mut(),
                 };
                 let redirect_guard = WindowerRedirectGuard::try_install();
-                let (mmf_name_cstr, signal_name_cstr) = if redirect_guard.is_some() {
+                let (mmf_name_str, signal_name_str) = if redirect_guard.is_some() {
                     let pid = GetCurrentProcessId();
-                    (
-                        CString::new(per_pid_mmf_name(pid))
-                            .map_err(|_| "Invalid per-PID Windower MMF name".to_string())?,
-                        CString::new(per_pid_signal_name(pid))
-                            .map_err(|_| "Invalid per-PID Windower signal name".to_string())?,
-                    )
+                    (per_pid_mmf_name(pid), per_pid_signal_name(pid))
                 } else {
                     let lock = CreateMutexA(sec_ptr, 0, LOCK_NAME.as_ptr());
                     if lock.is_null() {
@@ -827,34 +851,35 @@ pub mod win32 {
                     }
                     cleanup.lock = lock;
                     (
-                        CString::from_vec_with_nul(MMF_NAME.to_vec()).expect("static MMF name"),
-                        CString::from_vec_with_nul(SIGNAL_EVENT_NAME.to_vec()).expect("static sig name"),
+                        WINDOWER_MMF_GLOBAL_NAME.to_string(),
+                        WINDOWER_SIGNAL_GLOBAL_NAME.to_string(),
                     )
                 };
+                let mmf_name_w = to_wide_nul(&mmf_name_str);
+                let signal_name_w = to_wide_nul(&signal_name_str);
 
-                let mapping = CreateFileMappingA(
+                let mapping = CreateFileMappingW(
                     INVALID_HANDLE_VALUE,
                     sec_ptr,
                     PAGE_READWRITE,
                     0,
                     mmf_size as u32,
-                    mmf_name_cstr.as_ptr().cast::<u8>(),
+                    mmf_name_w.as_ptr(),
                 );
                 let mapping_err = GetLastError();
                 if mapping.is_null() {
-                    return Err(format!("CreateFileMappingA({}) failed", mmf_name_cstr.to_string_lossy()));
+                    return Err(format!("CreateFileMappingW({mmf_name_str}) failed"));
                 }
                 cleanup.mapping = mapping;
                 if mapping_err == ERROR_ALREADY_EXISTS {
                     return Err(format!(
-                        "{} already exists (refusing untrusted/concurrent shared-memory collision)",
-                        mmf_name_cstr.to_string_lossy()
+                        "{mmf_name_str} already exists (refusing untrusted/concurrent shared-memory collision)"
                     ));
                 }
 
                 let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, mmf_size);
                 if view.Value.is_null() {
-                    return Err(format!("MapViewOfFile({}) failed", mmf_name_cstr.to_string_lossy()));
+                    return Err(format!("MapViewOfFile({mmf_name_str}) failed"));
                 }
                 cleanup.view = view;
 
@@ -871,7 +896,7 @@ pub mod win32 {
                 // Arm the handshake event BEFORE enabling redirect and loading `Hook.dll`.
                 // `Hook.dll`'s `DllMain` spawns an init thread that reads the MMF asynchronously
                 // AFTER `LoadLibraryExW` returns, installs its detours, and signals the event.
-                cleanup.signal_evt = CreateEventA(sec_ptr, 0, 0, signal_name_cstr.as_ptr().cast::<u8>());
+                cleanup.signal_evt = CreateEventW(sec_ptr, 0, 0, signal_name_w.as_ptr());
                 if !cleanup.signal_evt.is_null() {
                     let _ = ResetEvent(cleanup.signal_evt);
                 }
@@ -1105,12 +1130,14 @@ mod tests {
 
         std::fs::write(
             dir.join("settings.xml"),
-            r#"<settings><profile name=""><windowmode>Windowed</windowmode></profile></settings>"#,
+            r#"<settings><profile name=""><windowmode>Windowed</windowmode><enablefastlogin>true</enablefastlogin><increaseaccountlimit>true</increaseaccountlimit></profile></settings>"#,
         )
         .unwrap();
         let mmf = build_windower_mmf(&make_spec(3, None), &dir);
         assert_eq!(mmf.fullscreen, 0);
         assert_eq!(mmf.borderless, 0);
+        assert_eq!(mmf.enable_fast_login, 0, "Crystal must force enable_fast_login off in-memory");
+        assert_eq!(mmf.increase_account_limit, 0, "Crystal must force increase_account_limit off in-memory");
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1157,5 +1184,82 @@ mod tests {
         assert!(!can_hotpatch_prologue(&[0xE9, 0x11, 0x22, 0x33, 0x44, 0xEB, 0xF9]));
         assert!(!can_hotpatch_prologue(&[0x90, 0x90, 0x90, 0x90, 0x90, 0x55, 0x8B]));
         assert!(!can_hotpatch_prologue(&[0x90, 0xCC, 0x90, 0x90, 0x90, 0x8B, 0xFF]));
+    }
+
+    #[cfg(all(windows, target_arch = "x86"))]
+    #[test]
+    fn windower_redirect_hooks_work_under_control_flow_guard() {
+        use std::ffi::CString;
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND,
+            ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingA, OpenFileMappingA, FILE_MAP_READ, PAGE_READWRITE,
+        };
+        use windows_sys::Win32::System::Threading::{
+            CreateEventA, GetCurrentProcessId, SetEvent, WaitForSingleObject,
+        };
+
+        unsafe {
+            let pid = GetCurrentProcessId();
+            let mmf_name = CString::new(per_pid_mmf_name(pid)).unwrap();
+            let sig_name = CString::new(per_pid_signal_name(pid)).unwrap();
+            let h_map = CreateFileMappingA(
+                INVALID_HANDLE_VALUE,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                4096,
+                mmf_name.as_ptr().cast(),
+            );
+            assert!(!h_map.is_null());
+            let h_sig = CreateEventA(std::ptr::null(), 1, 0, sig_name.as_ptr().cast());
+            assert!(!h_sig.is_null());
+
+            let guard = win32::test_install_redirect_guard();
+            assert!(guard.is_some(), "expected hotpatchable Win32 OpenFileMappingA/CreateEventA");
+            win32::test_set_redirect_active(true);
+
+            // 1. Redirected OpenFileMappingA("WindowerMMFSettingsHandler") -> per-PID mapping.
+            let opened = OpenFileMappingA(FILE_MAP_READ, 0, c"WindowerMMFSettingsHandler".as_ptr().cast());
+            assert!(!opened.is_null(), "redirected OpenFileMappingA must open per-PID mapping");
+            CloseHandle(opened);
+
+            // 2. Unrelated OpenFileMappingA passes through to OpenFileMappingW with preserved error.
+            let missing = OpenFileMappingA(FILE_MAP_READ, 0, c"CrystalNonExistentMapping_Test".as_ptr().cast());
+            let missing_err = GetLastError();
+            assert!(missing.is_null());
+            assert_eq!(missing_err, ERROR_FILE_NOT_FOUND);
+
+            // 3. NULL name OpenFileMappingA passes through with ERROR_INVALID_PARAMETER.
+            let null_map = OpenFileMappingA(FILE_MAP_READ, 0, std::ptr::null());
+            let null_err = GetLastError();
+            assert!(null_map.is_null());
+            assert_eq!(null_err, ERROR_INVALID_PARAMETER);
+
+            // 4. Redirected CreateEventA("windower.signal-injection") -> opens existing per-PID event.
+            let sig_opened = CreateEventA(std::ptr::null(), 0, 0, c"windower.signal-injection".as_ptr().cast());
+            let sig_err = GetLastError();
+            assert!(!sig_opened.is_null());
+            assert_eq!(sig_err, ERROR_ALREADY_EXISTS);
+            assert_ne!(SetEvent(sig_opened), 0);
+            assert_eq!(WaitForSingleObject(h_sig, 0), 0);
+            CloseHandle(sig_opened);
+
+            // 5. Unnamed CreateEventA(NULL) passes through cleanly.
+            let anon = CreateEventA(std::ptr::null(), 0, 0, std::ptr::null());
+            assert!(!anon.is_null());
+            CloseHandle(anon);
+
+            // 6. After dropping the redirect guard, global name no longer redirects to per-PID mapping.
+            drop(guard);
+            let after_drop = OpenFileMappingA(FILE_MAP_READ, 0, c"WindowerMMFSettingsHandler".as_ptr().cast());
+            assert!(after_drop.is_null());
+            assert_eq!(GetLastError(), ERROR_FILE_NOT_FOUND);
+
+            CloseHandle(h_sig);
+            CloseHandle(h_map);
+        }
     }
 }

@@ -1,11 +1,13 @@
-//! Strict streaming POSIX USTAR / PAX / GNU-LongName TAR extractor.
+//! Strict streaming POSIX USTAR / PAX / GNU-LongName TAR parser and extractor.
 //!
-//! Feeds arbitrary byte chunks (such as decompressed 8 MiB `FXPK` blocks) directly to disk while
-//! rejecting path traversal (`..`), absolute roots, Windows drive prefixes, backslashes, symlinks,
-//! hardlinks, device nodes, FIFOs, and oversized payloads.
+//! Feeds arbitrary byte chunks (such as decompressed 8 MiB `FXPK` blocks) through a `TarSink`
+//! (either directly to disk via `DiskTarSink` or straight into in-memory MSI / streaming CAB
+//! extractors with zero temp files) while rejecting path traversal (`..`), absolute roots,
+//! Windows drive prefixes, backslashes, symlinks, hardlinks, device nodes, FIFOs, and oversized
+//! payloads.
 
 use super::{InstallerError, IO_BUF_BYTES, MAX_INSTALLER_PART_BYTES};
-use crate::util::reject_if_symlink;
+use crate::util::{create_dirs_confined, reject_if_symlink};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,9 +17,68 @@ const MAX_PAX_RECORD_BYTES: usize = 64 * 1024;
 const MAX_TAR_FILES: usize = 10_000;
 const TAR_BLOCK: usize = 512;
 
+/// Streaming consumer for validated, path-sanitized TAR entries.
+pub(super) trait TarSink {
+    fn on_dir(&mut self, rel_path: &Path) -> Result<(), InstallerError>;
+    fn on_file_start(&mut self, rel_path: &Path, size: u64) -> Result<(), InstallerError>;
+    fn on_file_data(&mut self, data: &[u8]) -> Result<(), InstallerError>;
+    fn on_file_end(&mut self) -> Result<(), InstallerError>;
+}
+
+/// Disk-backed `TarSink` writing validated TAR members safely under `dest_root`.
+pub(super) struct DiskTarSink {
+    dest_root: PathBuf,
+    current: Option<BufWriter<File>>,
+}
+
+impl DiskTarSink {
+    pub(super) fn new(dest_root: PathBuf) -> Self {
+        Self {
+            dest_root,
+            current: None,
+        }
+    }
+}
+
+impl TarSink for DiskTarSink {
+    fn on_dir(&mut self, rel_path: &Path) -> Result<(), InstallerError> {
+        let target = self.dest_root.join(rel_path);
+        create_dirs_confined(&self.dest_root, &target)
+            .map_err(|e| InstallerError::Extract(e.to_string()))
+    }
+
+    fn on_file_start(&mut self, rel_path: &Path, size: u64) -> Result<(), InstallerError> {
+        let target = self.dest_root.join(rel_path);
+        if let Some(parent) = target.parent() {
+            create_dirs_confined(&self.dest_root, parent)
+                .map_err(|e| InstallerError::Extract(e.to_string()))?;
+        }
+        reject_if_symlink(&target).map_err(|e| InstallerError::Extract(e.to_string()))?;
+        let file = File::create(&target)?;
+        if size > 0 {
+            self.current = Some(BufWriter::with_capacity(IO_BUF_BYTES, file));
+        }
+        Ok(())
+    }
+
+    fn on_file_data(&mut self, data: &[u8]) -> Result<(), InstallerError> {
+        if let Some(ref mut writer) = self.current {
+            writer.write_all(data)?;
+        }
+        Ok(())
+    }
+
+    fn on_file_end(&mut self) -> Result<(), InstallerError> {
+        if let Some(mut writer) = self.current.take() {
+            writer.flush()?;
+        }
+        Ok(())
+    }
+}
+
 enum TarState {
     Header { filled: usize },
-    FileData { writer: BufWriter<File>, remaining: u64, pad: usize },
+    FileData { remaining: u64, pad: usize },
     MetaData { kind: MetaKind, buf: Vec<u8>, remaining: usize, pad: usize },
     SkipPad { remaining: usize },
     Done,
@@ -36,8 +97,8 @@ struct PaxAttrs {
     size: Option<u64>,
 }
 
-pub(super) struct StreamingTarExtractor {
-    dest_root: PathBuf,
+pub(super) struct StreamingTarParser<'a, S: TarSink> {
+    sink: &'a mut S,
     hdr_buf: [u8; TAR_BLOCK],
     state: TarState,
     zero_blocks: u8,
@@ -48,10 +109,10 @@ pub(super) struct StreamingTarExtractor {
     total_written: u64,
 }
 
-impl StreamingTarExtractor {
-    pub(super) fn new(dest_root: PathBuf) -> Self {
+impl<'a, S: TarSink> StreamingTarParser<'a, S> {
+    pub(super) fn new(sink: &'a mut S) -> Self {
         Self {
-            dest_root,
+            sink,
             hdr_buf: [0u8; TAR_BLOCK],
             state: TarState::Header { filled: 0 },
             zero_blocks: 0,
@@ -82,28 +143,20 @@ impl StreamingTarExtractor {
                         self.state = self.handle_header(&hdr)?;
                     }
                 }
-                TarState::FileData {
-                    mut writer,
-                    mut remaining,
-                    pad,
-                } => {
+                TarState::FileData { mut remaining, pad } => {
                     let take = remaining.min(data.len() as u64) as usize;
-                    writer.write_all(&data[..take])?;
+                    self.sink.on_file_data(&data[..take])?;
                     data = &data[take..];
                     remaining -= take as u64;
                     if remaining == 0 {
-                        writer.flush()?;
+                        self.sink.on_file_end()?;
                         self.state = if pad > 0 {
                             TarState::SkipPad { remaining: pad }
                         } else {
                             TarState::Header { filled: 0 }
                         };
                     } else {
-                        self.state = TarState::FileData {
-                            writer,
-                            remaining,
-                            pad,
-                        };
+                        self.state = TarState::FileData { remaining, pad };
                     }
                 }
                 TarState::MetaData {
@@ -222,8 +275,7 @@ impl StreamingTarExtractor {
                     )));
                 }
                 if let Some(rel) = sanitize_tar_rel_path(&raw_name)? {
-                    let target = self.dest_root.join(rel);
-                    ensure_safe_dir(&self.dest_root, &target)?;
+                    self.sink.on_dir(&rel)?;
                 }
                 Ok(TarState::Header { filled: 0 })
             }
@@ -251,18 +303,13 @@ impl StreamingTarExtractor {
                 let rel = sanitize_tar_rel_path(&raw_name)?.ok_or_else(|| {
                     InstallerError::Extract(format!("invalid empty TAR file path: {raw_name:?}"))
                 })?;
-                let target = self.dest_root.join(rel);
-                if let Some(parent) = target.parent() {
-                    ensure_safe_dir(&self.dest_root, parent)?;
-                }
-                reject_if_symlink(&target).map_err(|e| InstallerError::Extract(e.to_string()))?;
-                let file = File::create(&target)?;
+                self.sink.on_file_start(&rel, size)?;
                 self.files_extracted += 1;
                 if size == 0 {
+                    self.sink.on_file_end()?;
                     Ok(TarState::Header { filled: 0 })
                 } else {
                     Ok(TarState::FileData {
-                        writer: BufWriter::with_capacity(IO_BUF_BYTES, file),
                         remaining: size,
                         pad,
                     })
@@ -439,22 +486,4 @@ pub(super) fn sanitize_tar_rel_path(raw: &str) -> Result<Option<PathBuf>, Instal
     } else {
         Ok(Some(clean))
     }
-}
-
-fn ensure_safe_dir(root: &Path, target: &Path) -> Result<(), InstallerError> {
-    let rel = target.strip_prefix(root).map_err(|_| {
-        InstallerError::Extract(format!(
-            "refused directory outside extraction root: {}",
-            target.display()
-        ))
-    })?;
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        cur.push(comp);
-        reject_if_symlink(&cur).map_err(|e| InstallerError::Extract(e.to_string()))?;
-        if !cur.exists() {
-            std::fs::create_dir(&cur)?;
-        }
-    }
-    Ok(())
 }

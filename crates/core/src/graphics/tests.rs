@@ -18,7 +18,7 @@ VRAM                                 = 256\r\n\
 dgVoodooWatermark                    = true\r\n\
 FastVideoMemoryAccess                = false\r\n";
 
-    fn fake_pe_bytes_tagged(tag: &[u8]) -> Vec<u8> {
+    pub(super) fn fake_pe_bytes_tagged(tag: &[u8]) -> Vec<u8> {
         let mut buf = vec![0u8; 0x90];
         buf[0] = b'M';
         buf[1] = b'Z';

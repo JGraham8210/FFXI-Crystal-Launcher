@@ -20,7 +20,7 @@ pub(crate) const VTABLE_GET_COMMON_FN_TABLE: usize = 7;
 pub(crate) const VTABLE_SET_PARAM_INIT_W: usize = 17;
 pub(crate) const VTABLE_SET_AREA_CODE: usize = 27;
 
-// `GetCommonFunctionTable` (`&unk_100C4180`) slots (ALL `extern "C"` / `cdecl`, verified against `app.dll.c`)
+// `GetCommonFunctionTable` slots (all `extern "C"` / `cdecl`).
 pub(crate) const SLOT_START_FRIEND_LIST: usize = 163;
 pub(crate) const SLOT_PUMP_FRIEND_LIST: usize = 164;
 pub(crate) const SLOT_GET_FRIEND_ROW: usize = 167;
@@ -300,7 +300,7 @@ where
             emit_log(
                 LogLevel::Info,
                 "polcore",
-                "Enabled TCP_NODELAY on polcore.dll sockets (Nagle disabled)".into(),
+                "Enabled TCP_NODELAY on polcore.dll sockets".into(),
             );
         }
     }

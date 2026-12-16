@@ -251,6 +251,27 @@ pub(crate) unsafe fn query_window_title_timeout(raw_hwnd: isize) -> Option<Strin
     None
 }
 
+/// Asynchronously post `WM_DEVICECHANGE(DBT_DEVNODES_CHANGED)` to the game window so wrappers
+/// that patch out FFXI's periodic controller-polling loop (such as XIris) register connected
+/// controllers on boot or on manual reconnect without requiring a physical replug.
+pub(crate) fn post_device_change(raw_hwnd: isize) -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::HWND;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_DEVICECHANGE};
+        const DBT_DEVNODES_CHANGED: usize = 0x0007;
+        if raw_hwnd == 0 {
+            return false;
+        }
+        unsafe { PostMessageW(raw_hwnd as HWND, WM_DEVICECHANGE, DBT_DEVNODES_CHANGED, 0) != 0 }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = raw_hwnd;
+        false
+    }
+}
+
 impl GfxRuntimeState {
     /// Align Win32 window visibility with `eco.should_hide_window()` via non-blocking
     /// `ShowWindowAsync` so IPC commands hide/reveal Ghost windows immediately.

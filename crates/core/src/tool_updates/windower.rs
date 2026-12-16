@@ -3,7 +3,7 @@
 use super::ashita::parse_iso_date_to_epoch;
 use super::{
     curl_https_get_with_headers, fetch_github_commit, find_case_insensitive_dir,
-    find_case_insensitive_file, format_dotted_version, is_safe_manifest_token, parse_windower_manifest,
+    find_case_insensitive_file, is_safe_manifest_token, parse_windower_manifest,
     parse_dotted_version, parse_windower_resources_manifest, read_pe_file_version,
     read_windower_stamp, write_windower_stamp, WindowerStamp,
     WindowerUpdatePlan, MAX_MANIFEST_BYTES,
@@ -190,7 +190,6 @@ pub fn check_windower_updates(windower_dir: &Path) -> Result<WindowerUpdatePlan,
 
     let plan = WindowerUpdatePlan {
         windower_dir: windower_dir.to_path_buf(),
-        hook_version_local: local_hook_ver.map(format_dotted_version),
         hook_version_remote: manifest.hook_version,
         update_hook,
         launcher_version_remote: manifest.launcher_version,

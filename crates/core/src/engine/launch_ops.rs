@@ -473,11 +473,60 @@ pub(super) fn auto_relaunch_block_reason(
         return Some("PlayOnline maintenance detected");
     }
     for code in extract_pol_error_codes(reason) {
-        if matches!(code, 202 | 203 | 204 | 205 | 1039 | 5312) {
+        if matches!(
+            code,
+            202..=205 | 221..=252 | 1039 | 5311..=5365
+        ) {
             return Some("authentication or account lockout error detected");
         }
     }
     None
+}
+
+/// True when `reason` reports a PlayOnline / Square Enix password or OTP refusal that counts
+/// toward Square Enix's temporary account lockout threshold.
+pub(super) fn reason_indicates_auth_refusal(reason: &str) -> bool {
+    extract_pol_error_codes(reason)
+        .into_iter()
+        .any(|c| matches!(c, 202..=204 | 221..=252 | 5311 | 5312))
+}
+
+/// True when `reason` indicates an in-game or PlayOnline network disconnect (`FFXI-4001`,
+/// `FFXI-3001`, `POL-0011`, R0 drop, connection timeout) that should reconnect with backoff.
+pub(super) fn reason_indicates_network_disconnect(reason: &str) -> bool {
+    let lower = reason.to_ascii_lowercase();
+    if [
+        "ffxi-4001",
+        "ffxi-3001",
+        "ffxi-3305",
+        "ffxi-3322",
+        "disconnected",
+        "connection lost",
+        "session ended during gameplay",
+        "timed out",
+        "unreachable",
+        "failed to connect",
+        "connection reset",
+        "network error",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+    {
+        return true;
+    }
+    extract_pol_error_codes(reason)
+        .into_iter()
+        .any(|c| matches!(c, 11 | 19 | 33 | 1160 | 1161 | 3001 | 3305 | 3322 | 4001))
+}
+
+/// Escalating reconnect delay (`5s -> 1m -> 2m -> 5m`) for in-game network disconnects.
+pub(super) const fn network_disconnect_backoff_secs(streak: u8) -> u64 {
+    match streak {
+        0 => 5,
+        1 => 60,
+        2 => 120,
+        _ => 300,
+    }
 }
 
 /// Order pre-sign-in candidates in `75ms` SYN-spaced waves grouped by canonical OTP pacing

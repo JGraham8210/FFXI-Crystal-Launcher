@@ -1,7 +1,9 @@
 //! Confinement-checked staging, atomic replacement, permissions, and Viewer boot copy sync.
 
 use super::manifest::resolve_safe_path;
-use crate::util::{is_real_file, join_case_insensitive, reject_if_symlink, rename_with_retry};
+use crate::util::{
+    create_dirs_confined, is_real_file, join_case_insensitive, reject_if_symlink, rename_with_retry,
+};
 use std::fs::{self, File};
 use std::path::{Component, Path, PathBuf};
 
@@ -70,28 +72,6 @@ pub(super) fn reject_symlink_ancestors(root: &Path, target: &Path) -> std::io::R
     Ok(())
 }
 
-/// Ensure every directory between `root` and `dir` exists without crossing a symlink.
-fn create_dirs_confined(root: &Path, dir: &Path) -> std::io::Result<()> {
-    let rel = dir.strip_prefix(root).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!("target parent escaped root '{}'", root.display()),
-        )
-    })?;
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        if let Component::Normal(seg) = comp {
-            cur.push(seg);
-            reject_if_symlink(&cur)?;
-            if !cur.exists() {
-                fs::create_dir(&cur)?;
-            }
-            reject_if_symlink(&cur)?;
-        }
-    }
-    Ok(())
-}
-
 /// Create parent directories under `root` while verifying no component from `root` to `target`
 /// is a symlink, then atomically replace `target` with `staged`.
 pub(super) fn clear_readonly_and_replace_under(
@@ -120,14 +100,29 @@ pub(super) fn clear_readonly_and_replace(staged: &Path, target: &Path) -> std::i
     rename_with_retry(staged, target)
 }
 
-/// Write a patched file atomically via a sibling `.crystal-stage.tmp` file + rename.
+/// Write a patched file atomically via an exclusive randomized sibling temp file + rename.
 pub fn stage_and_commit_atomic(target: &Path, payload: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    crate::util::reject_ancestor_symlinks(target)?;
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
+        reject_if_symlink(parent)?;
     }
-    let tmp = sibling_with_suffix(target, ".crystal-stage.tmp");
-    fs::write(&tmp, payload)?;
-    clear_readonly_and_replace(&tmp, target)?;
+    let tmp = sibling_with_suffix(target, &format!(".{:016x}.crystal-stage.tmp", rand::random::<u64>()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(payload)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = clear_readonly_and_replace(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }
 

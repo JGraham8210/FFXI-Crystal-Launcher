@@ -165,7 +165,9 @@ fn pol_lzss_and_olc_delta_decode_accurately() {
     }
     std::fs::write(&delta_p, &dpacked).unwrap();
 
-    let dn = apply_olc_file(&delta_p, &base_p, &out_p, 64, &cancel).unwrap();
+    let (dn, _, _) =
+        apply_olc_with_metrics(std::fs::File::open(&delta_p).unwrap(), &base_p, &out_p, 64, &cancel)
+            .unwrap();
     assert_eq!(dn, 9);
     assert_eq!(std::fs::read(&out_p).unwrap(), b"2345-2345");
 
@@ -174,7 +176,13 @@ fn pol_lzss_and_olc_delta_decode_accurately() {
     let mut raw = vec![1u8];
     raw.extend_from_slice(b"CrystalWirePayload");
     std::fs::write(&wire_stored, &raw).unwrap();
-    let wn = decode_slc_wire_file(&wire_stored, &wire_out, 64, &cancel).unwrap();
+    let (wn, _, _) = decode_slc_wire_with_metrics(
+        std::fs::File::open(&wire_stored).unwrap(),
+        &wire_out,
+        64,
+        &cancel,
+    )
+    .unwrap();
     assert_eq!(wn, 18);
     assert_eq!(std::fs::read(&wire_out).unwrap(), b"CrystalWirePayload");
 }

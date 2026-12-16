@@ -1,4 +1,5 @@
-use super::addons::{validate_safe_browser_url, AddonsInputField, AddonsUiState};
+use super::addons::{AddonsInputField, AddonsUiState};
+use crate::runtime::validate_safe_browser_url;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, bold_txt, card, flat_toggle_row, hairline, hbetween, hstack, icon,

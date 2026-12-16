@@ -8,7 +8,7 @@ use crate::com::HostControl;
 use crate::d3d8::GfxRuntimeState;
 use crate::eco::EcoController;
 use crate::sibling_spawn::{spawn_sibling_process, SecretEnvList};
-use crate::{audio, com, dsound_proxy, polcore_bridge, runtime};
+use crate::{com, dsound_proxy, polcore_bridge, runtime};
 use crystal_ipc::{
     accept_server_handshake, read_frame, write_frame, zeroize_byte_slice, zeroize_string_in_place,
     HostCommand, HostEvent, LogLevel, RuntimeStage,
@@ -265,13 +265,12 @@ fn sibling_spawn_event(request_id: u64, res: Result<u32, String>) -> HostEvent {
 }
 
 /// Shared graceful stop path for `HostCommand::Shutdown` and `HostCommand::SignOut`.
-/// Returns `true` when a live game window exists and `crystal-ipc-rx` MUST stay open to
-/// process a follow-up `HostCommand::ForceTerminate` while the 3.5 s watchdog runs.
+/// Arms the 4 s hard-exit watchdog while keeping `crystal-ipc-rx` open to accept `ForceTerminate`.
 fn initiate_graceful_stop(
     ctx: &IpcRxContext,
     control: HostControl,
     watchdog_armed: &mut bool,
-) -> bool {
+) {
     ctx.eco.set_mute_in_background(false);
     dsound_proxy::notify_audio_state_changed();
     ctx.shutdown_requested.store(true, Ordering::Release);
@@ -281,21 +280,20 @@ fn initiate_graceful_stop(
         ctx.gfx.set_window_visible(true);
         send_event(&ctx.writer, &HostEvent::Stage(RuntimeStage::SigningOut));
         let _ = ctx.gfx.post_close();
-        if !*watchdog_armed {
-            *watchdog_armed = true;
-            let wd_writer = ctx.writer.clone();
-            let _ = std::thread::Builder::new()
-                .name("crystal-shutdown-watchdog".into())
-                .spawn(move || {
-                    std::thread::sleep(Duration::from_millis(3500));
-                    audio::force_unmute_current_process();
-                    send_exit_and_close(&wd_writer, 0);
-                    com::force_exit();
-                });
-        }
-        return true;
     }
-    false
+    // Always arm a bounded hard-exit watchdog and keep the IPC RX loop alive so `ForceTerminate`
+    // remains reachable even if `polcore` stalls during pre-game `SLOT_PUMP_LOGOUT`.
+    if !*watchdog_armed {
+        *watchdog_armed = true;
+        let wd_writer = ctx.writer.clone();
+        let _ = std::thread::Builder::new()
+            .name("crystal-shutdown-watchdog".into())
+            .spawn(move || {
+                std::thread::sleep(Duration::from_millis(4000));
+                send_exit_and_close(&wd_writer, 0);
+                com::force_exit();
+            });
+    }
 }
 
 fn take_launch_spec(spec: &mut crystal_ipc::LaunchSpec) -> crystal_ipc::LaunchSpec {
@@ -392,11 +390,7 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         }
                         HostCommand::SignOut => {
                             explicit_stop = true;
-                            if initiate_graceful_stop(&ctx, HostControl::SignOut, &mut watchdog_armed)
-                            {
-                                continue;
-                            }
-                            break;
+                            initiate_graceful_stop(&ctx, HostControl::SignOut, &mut watchdog_armed);
                         }
                         HostCommand::SetKeepSignedIn { enabled } => {
                             ctx.keep_signed_in.store(*enabled, Ordering::Release);
@@ -444,6 +438,9 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         }
                         HostCommand::ReconnectController => {
                             runtime::request_controller_reconnect();
+                            let _ = crate::window::post_device_change(
+                                ctx.gfx.game_hwnd.load(Ordering::Acquire),
+                            );
                         }
                         HostCommand::SetMuteInBackground { enabled } => {
                             ctx.eco.set_mute_in_background(*enabled);
@@ -502,24 +499,20 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         HostCommand::ResizeWindow { width, height } => {
                             ctx.gfx.resize_window_only(*width, *height);
                         }
-                        HostCommand::SetWindowVisible { visible } => {
-                            ctx.gfx.set_window_visible(*visible);
-                        }
                         HostCommand::Shutdown => {
                             explicit_stop = true;
-                            if initiate_graceful_stop(
+                            initiate_graceful_stop(
                                 &ctx,
                                 HostControl::Shutdown,
                                 &mut watchdog_armed,
-                            ) {
-                                continue;
-                            }
-                            break;
+                            );
                         }
                         HostCommand::ForceTerminate => {
+                            // Never initialize COM/WASAPI during emergency terminate (risks
+                            // deadlocking on wedged audio/loader locks); OS/Wine tears down the
+                            // process audio session immediately upon TerminateProcess.
                             ctx.eco.set_mute_in_background(false);
                             dsound_proxy::notify_audio_state_changed();
-                            audio::force_unmute_current_process();
                             send_exit_and_close(&ctx.writer, 0);
                             com::force_exit();
                         }

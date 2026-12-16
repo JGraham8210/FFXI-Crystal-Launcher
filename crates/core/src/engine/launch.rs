@@ -152,6 +152,7 @@ impl Engine {
                     idx,
                     due: Instant::now() + Duration::from_secs(2),
                     auto_presign,
+                    anchor_wait_started: None,
                 });
             }
             return;
@@ -253,6 +254,7 @@ impl Engine {
         match res {
             Ok(used_ashita_cli) => {
                 session.bootstrapped_with_ashita = used_ashita_cli;
+                session.attached_hook = None;
                 session.host_wrapper = inst.wrapper;
                 session.pre_signing_in = true;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
@@ -408,6 +410,19 @@ impl Engine {
             false
         };
         let ashita_hook_mismatch = has_host && prev_ashita_bootstrapped != wants_ashita_cli;
+        let desired_windower_profile = (acc_probe.hook == HookLayer::Windower4)
+            .then(|| acc_probe.windower_profile.clone())
+            .flatten();
+        let attached_hook_mismatch = has_host
+            && self
+                .sessions
+                .get(&acc_probe.id)
+                .and_then(|s| s.attached_hook.as_ref())
+                .is_some_and(|(prev_hook, prev_profile)| {
+                    *prev_hook != acc_probe.hook
+                        || (acc_probe.hook == HookLayer::Windower4
+                            && *prev_profile != desired_windower_profile)
+                });
         let desired_wrapper = self
             .config
             .installations
@@ -417,7 +432,7 @@ impl Engine {
             .unwrap_or_default();
         let prev_wrapper = self.sessions.get(&acc_probe.id).map(|s| s.host_wrapper);
         let wrapper_mismatch = has_host && prev_wrapper != Some(desired_wrapper);
-        let host_mismatch = ashita_hook_mismatch || wrapper_mismatch;
+        let host_mismatch = ashita_hook_mismatch || attached_hook_mismatch || wrapper_mismatch;
         let is_pre_signing = has_host
             && !host_mismatch
             && self
@@ -444,11 +459,11 @@ impl Engine {
         // queued OTP timers BEFORE building the new launch spec so a deferred launch never
         // leaves both the old and new lifecycles alive for the same account.
         let detached_mismatch = if has_host && host_mismatch {
-            if ashita_hook_mismatch {
+            if ashita_hook_mismatch || attached_hook_mismatch {
                 self.logs.info(
                     "engine",
                     format!(
-                        "Hook changed to {} — restarting '{}' host cleanly",
+                        "Hook configuration changed ({}) — restarting '{}' host cleanly",
                         acc_probe.hook.label(),
                         acc_probe.name
                     ),
@@ -476,6 +491,7 @@ impl Engine {
                     s.pre_signing_in = false;
                     s.signed_in = false;
                     s.parked = false;
+                    s.attached_hook = None;
                     let inflight = std::mem::take(&mut s.totp_auth_in_flight);
                     (b, inflight)
                 })
@@ -613,6 +629,7 @@ impl Engine {
         match res {
             Ok(used_ashita_cli) => {
                 session.bootstrapped_with_ashita = used_ashita_cli;
+                session.attached_hook = Some((acc.hook, desired_windower_profile));
                 session.host_wrapper = inst.wrapper;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
                 session.totp_auth_in_flight = spec_had_initial_otp;
@@ -635,6 +652,7 @@ impl Engine {
             }
             Err(err) => {
                 session.bootstrapped_with_ashita = false;
+                session.attached_hook = None;
                 session.deferred_sqex_otp_bucket_key = None;
                 session.totp_auth_in_flight = false;
                 session.lamp = AccountLamp::Error;
@@ -772,6 +790,10 @@ impl Engine {
     }
 
     pub(super) fn is_maintenance_active_for_account(&self, account_id: &str) -> bool {
+        let acc = self.config.accounts.iter().find(|a| a.id == account_id);
+        if acc.is_some_and(|a| a.target.is_private()) {
+            return false;
+        }
         if self
             .maintenance_detected_until
             .is_some_and(|until| Instant::now() < until)
@@ -779,15 +801,11 @@ impl Engine {
         {
             return true;
         }
-        self.config
-            .accounts
-            .iter()
-            .find(|a| a.id == account_id)
-            .is_some_and(|acc| {
-                self.install_update_status
-                    .get(&acc.install_id)
-                    .is_some_and(InstallUpdateStatus::needs_update)
-            })
+        acc.is_some_and(|acc| {
+            self.install_update_status
+                .get(&acc.install_id)
+                .is_some_and(InstallUpdateStatus::needs_update)
+        })
     }
 }
 

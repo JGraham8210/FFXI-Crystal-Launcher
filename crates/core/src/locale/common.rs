@@ -103,7 +103,6 @@ pub(super) const ENTRIES: &[(&str, &str)] = &[
     ("Enabled", "有効"),
     ("Disabled", "無効"),
     ("Off", "オフ"),
-    ("On", "オン"),
     ("on", "オン"),
     ("off", "オフ"),
     ("Default", "既定"),

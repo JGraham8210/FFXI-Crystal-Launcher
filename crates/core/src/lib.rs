@@ -54,7 +54,7 @@ pub use locale::{fmt as i18n_fmt, is_japanese, phrase, t, UiLanguage};
 pub use market::{format_gil, MarketQuote, MarketSearchResult};
 pub use discovery::{
     compute_layout_rects, compute_multi_monitor_layout_rects, detect_linux_compositor,
-    has_live_ffxi_window_for_account, monitor_for_point, snap_resize_edge, snap_resize_rect,
+    has_live_ffxi_window_for_account, monitor_for_point, snap_resize_edge,
     snap_window_rect, ComponentHealth, GameCompatReport, LinuxCompositor, MonitorInfo, ResizeEdge,
     SnapResult, SystemHealth, WindowControlMode,
 };
@@ -96,7 +96,7 @@ pub use release::{
     clean_stale_apply_helpers, run_apply_helper_if_requested, start_apply_update, ReleaseCheck,
     ReleaseUpdateState, SignedRelease,
 };
-pub use sky::{local_greeting, SkyPhase, VanaClock, VanaWeekday};
+pub use sky::{SkyPhase, VanaClock, VanaWeekday};
 pub use supervisor::{SessionEvent, Supervisor, SupervisorError};
 pub use tool_updates::{AshitaUpdatePlan, HookUpdateState, WindowerUpdatePlan};
 pub use updater::{InstallUpdateStatus, UpdateJobProgress};

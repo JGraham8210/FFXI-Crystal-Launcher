@@ -347,6 +347,40 @@ pub fn run_official_setup(
     tx: Sender<InstallJobProgress>,
 ) -> Result<(), InstallerError> {
     let dir = resolve_installer_dir(region, custom_installer_dir);
+    let existing_setup_dir = find_setup_exe_for_region(&dir, region)
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+
+    // Fast clean-room direct MSI + parallel LZX:21 CAB + concurrent POLP installer.
+    // Bypasses `FFXISetup.exe` / `msiexec.exe` on both Windows and Linux/Proton while using
+    // 100% official Square Enix endpoints.
+    if let Some(summary) = super::direct_install::try_run_direct_official_setup(
+        region,
+        &dir,
+        existing_setup_dir.as_deref(),
+        custom_prefix_dir,
+        &cancel,
+        &tx,
+    )? {
+        InstallJobProgress::emit(
+            &tx,
+            InstallJobProgress {
+                region,
+                stage: InstallStage::Completed,
+                active: false,
+                percent: 100,
+                step: "Official setup & patch completed".into(),
+                detail: summary,
+                parts_done: 1,
+                parts_total: 1,
+                bytes_done: 0,
+                bytes_total: 0,
+                rescan_installs: true,
+                part_percents: Vec::new(),
+            },
+        );
+        return Ok(());
+    }
+
     let setup_exe = if let Some(found) = find_setup_exe_for_region(&dir, region) {
         found
     } else if find_part1_exe(&dir, region).is_some() || detect_fxpk_archive(&dir, region).is_some()

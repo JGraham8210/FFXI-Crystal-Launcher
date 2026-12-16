@@ -15,7 +15,7 @@ use crystal_ipc::{
 use drive::{accept_and_drive, SessionDriveCtx};
 use process::{
     canonical_prefix_key, force_terminate_host_pid, reap_child_without_blocking_siblings,
-    signal_host_exited,
+    signal_host_exited, terminate_spawned_child,
 };
 use rand::RngCore;
 use std::collections::HashMap;
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -130,6 +130,17 @@ pub(super) type PendingSiblingsMap = Arc<Mutex<HashMap<u64, PendingSiblingReques
 pub(super) type SiblingAnchorHandle = (String, u64, Sender<Option<HostCommand>>, Arc<AtomicBool>);
 
 #[cfg(not(target_os = "windows"))]
+pub(super) enum SiblingSpawnAttempt {
+    Spawned {
+        anchor_id: String,
+        win32_pid: Option<u32>,
+        used_ashita_cli: bool,
+    },
+    Declined,
+    TimedOut,
+}
+
+#[cfg(not(target_os = "windows"))]
 pub(super) const SIBLING_SPAWN_TIMEOUT: Duration = Duration::from_millis(2500);
 
 /// Direct 2-tier supervisor: owns one authenticated `127.0.0.1` loopback connection per 32-bit `pol.exe`.
@@ -171,16 +182,6 @@ impl Supervisor {
         self
     }
 
-    pub fn attach_lsb_proxy(&self, account_id: &str, proxy: LsbLobbyProxy) -> bool {
-        if let Ok(mut guard) = self.hosts.lock()
-            && let Some(host) = guard.get_mut(account_id)
-        {
-            host.lsb_proxy = Some(proxy);
-            return true;
-        }
-        false
-    }
-
     pub fn detach_and_sign_out(&self, account_id: &str) -> bool {
         let removed = self.hosts.lock().ok().and_then(|mut g| g.remove(account_id));
         if let Some(mut host) = removed {
@@ -194,43 +195,83 @@ impl Supervisor {
         }
     }
 
-    pub fn stop_and_wait(&self, account_id: &str, timeout: Duration) -> bool {
-        let removed = self.hosts.lock().ok().and_then(|mut g| g.remove(account_id));
-        let Some(mut host) = removed else {
-            return false;
-        };
-        host.detached.store(true, Ordering::Release);
-        host.connected.store(false, Ordering::Release);
-        let _ = host.cmd_tx.send(Some(HostCommand::SignOut));
+    /// Gracefully stop multiple hosts in parallel against one shared `timeout` deadline so
+    /// shutting down N accounts never freezes the UI for `N * timeout`.
+    pub fn stop_and_wait_many(
+        &self,
+        account_ids: &[String],
+        make_cmd: impl Fn() -> HostCommand,
+        timeout: Duration,
+    ) -> usize {
+        if account_ids.is_empty() {
+            return 0;
+        }
+        let mut hosts: Vec<ActiveHost> = Vec::with_capacity(account_ids.len());
+        if let Ok(mut guard) = self.hosts.lock() {
+            for id in account_ids {
+                if let Some(host) = guard.remove(id) {
+                    hosts.push(host);
+                }
+            }
+        }
+        let count = hosts.len();
+        if count == 0 {
+            return 0;
+        }
+        for host in &hosts {
+            host.detached.store(true, Ordering::Release);
+            host.connected.store(false, Ordering::Release);
+            let _ = host.cmd_tx.send(Some(make_cmd()));
+        }
 
         let grace = ((timeout * 2) / 3)
             .max(Duration::from_millis(200))
             .min(timeout);
-        let (lock, cvar) = &*host.exited;
-        let exited_gracefully = if let Ok(guard) = lock.lock() {
-            cvar.wait_timeout_while(guard, grace, |done| !*done)
-                .map(|(g, _)| *g)
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if !exited_gracefully {
-            let _ = host.cmd_tx.send(Some(HostCommand::ForceTerminate));
-            drop(host.cmd_tx);
-            if let Some(pid) = host.child_pid {
-                force_terminate_host_pid(pid);
+        let started = Instant::now();
+        let grace_deadline = started + grace;
+        let final_deadline = started + timeout;
+
+        let mut pending_force: Vec<ActiveHost> = Vec::new();
+        for mut host in hosts {
+            let remaining = grace_deadline.saturating_duration_since(Instant::now());
+            let (lock, cvar) = &*host.exited;
+            let exited_gracefully = if let Ok(guard) = lock.lock() {
+                if *guard || remaining.is_zero() {
+                    *guard
+                } else {
+                    cvar.wait_timeout_while(guard, remaining, |done| !*done)
+                        .map(|(g, _)| *g)
+                        .unwrap_or(false)
+                }
+            } else {
+                false
+            };
+            if exited_gracefully {
+                drop(host.cmd_tx);
+                drop(host.lsb_proxy.take());
+            } else {
+                let _ = host.cmd_tx.send(Some(HostCommand::ForceTerminate));
+                if let Some(pid) = host.child_pid {
+                    force_terminate_host_pid(pid);
+                }
+                pending_force.push(host);
             }
-            let remaining = timeout.saturating_sub(grace);
-            if !remaining.is_zero()
-                && let Ok(guard) = lock.lock()
-            {
-                let _ = cvar.wait_timeout_while(guard, remaining, |done| !*done);
-            }
-        } else {
-            drop(host.cmd_tx);
         }
-        drop(host.lsb_proxy.take());
-        true
+        for mut host in pending_force {
+            drop(host.cmd_tx);
+            let remaining = final_deadline.saturating_duration_since(Instant::now());
+            if !remaining.is_zero()
+                && let Ok(guard) = host.exited.0.lock()
+                && !*guard
+            {
+                let _ = host
+                    .exited
+                    .1
+                    .wait_timeout_while(guard, remaining, |done| !*done);
+            }
+            drop(host.lsb_proxy.take());
+        }
+        count
     }
 
     pub(super) fn lock_hosts(
@@ -316,41 +357,75 @@ impl Supervisor {
                 }
         };
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?.to_string();
-
-        let mut token = [0u8; 32];
-        rand::rng().fill_bytes(&mut token);
-        let token_hex = encode_token_hex(&token);
         let effective_host = host_override.unwrap_or(&self.host_exe);
+        let (listener, addr, token, token_hex, sibling_spawned) = {
+            let mut listener = TcpListener::bind("127.0.0.1:0")?;
+            let mut addr = listener.local_addr()?.to_string();
+            let mut token = [0u8; 32];
+            rand::rng().fill_bytes(&mut token);
+            let mut token_hex = encode_token_hex(&token);
 
-        #[cfg(not(target_os = "windows"))]
-        let sibling_spawned: Option<(String, Option<u32>, bool)> = match &start {
-            SessionStart::Launch(spec) => {
-                let plan = runner::plan_linux_sibling_launch(
-                    effective_host,
-                    spec,
-                    install,
-                    &addr,
-                    &token_hex,
-                )?;
-                let disallow_ashita_anchor =
-                    spec.hook == crystal_ipc::HookLayer::Ashita4 && !plan.used_ashita_cli;
-                self.try_spawn_via_sibling_anchor(
-                    &target_prefix_key,
-                    install.wrapper,
-                    disallow_ashita_anchor,
-                    plan,
-                )
-            }
-            SessionStart::Park(_) => {
-                let plan =
-                    runner::plan_linux_sibling_park(effective_host, install, &addr, &token_hex)?;
-                self.try_spawn_via_sibling_anchor(&target_prefix_key, install.wrapper, false, plan)
-            }
+            #[cfg(not(target_os = "windows"))]
+            let sibling_spawned: Option<(String, Option<u32>, bool)> = {
+                let sibling_attempt = match &start {
+                    SessionStart::Launch(spec) => {
+                        let plan = runner::plan_linux_sibling_launch(
+                            effective_host,
+                            spec,
+                            install,
+                            &addr,
+                            &token_hex,
+                        )?;
+                        let disallow_ashita_anchor =
+                            spec.hook == crystal_ipc::HookLayer::Ashita4 && !plan.used_ashita_cli;
+                        self.try_spawn_via_sibling_anchor(
+                            &target_prefix_key,
+                            install.wrapper,
+                            disallow_ashita_anchor,
+                            plan,
+                        )
+                    }
+                    SessionStart::Park(_) => {
+                        let plan = runner::plan_linux_sibling_park(
+                            effective_host,
+                            install,
+                            &addr,
+                            &token_hex,
+                        )?;
+                        self.try_spawn_via_sibling_anchor(
+                            &target_prefix_key,
+                            install.wrapper,
+                            false,
+                            plan,
+                        )
+                    }
+                };
+                match sibling_attempt {
+                    SiblingSpawnAttempt::Spawned {
+                        anchor_id,
+                        win32_pid,
+                        used_ashita_cli,
+                    } => Some((anchor_id, win32_pid, used_ashita_cli)),
+                    SiblingSpawnAttempt::TimedOut => {
+                        // Drop the timed-out listener and allocate a fresh loopback port + token so any
+                        // late-arriving sibling process fails fast instead of racing the direct fallback.
+                        drop(listener);
+                        listener = TcpListener::bind("127.0.0.1:0")?;
+                        addr = listener.local_addr()?.to_string();
+                        rand::rng().fill_bytes(&mut token);
+                        token_hex = encode_token_hex(&token);
+                        None
+                    }
+                    SiblingSpawnAttempt::Declined => None,
+                }
+            };
+            #[cfg(target_os = "windows")]
+            let sibling_spawned: Option<(String, Option<u32>, bool)> = {
+                let _ = (&mut listener, &mut addr, &mut token_hex);
+                None
+            };
+            (listener, addr, token, token_hex, sibling_spawned)
         };
-        #[cfg(target_os = "windows")]
-        let sibling_spawned: Option<(String, Option<u32>, bool)> = None;
 
         let (mut child_opt, used_ashita_cli, sibling_anchor_info) =
             if let Some((anchor_id, win32_pid, ashita_cli)) = sibling_spawned {
@@ -419,6 +494,12 @@ impl Supervisor {
         let prefix_key_for_reap = target_prefix_key.clone();
         {
             let mut guard = self.lock_hosts()?;
+            if guard.contains_key(&account_id) {
+                if let Some(ref mut proc_child) = child_opt {
+                    terminate_spawned_child(proc_child);
+                }
+                return Err(SupervisorError::AlreadyRunning(account_id));
+            }
             guard.insert(
                 account_id.clone(),
                 ActiveHost {
@@ -633,5 +714,26 @@ impl Supervisor {
         guard
             .values()
             .any(|h| h.matches_anchor(&target, install.wrapper, false))
+    }
+
+    /// True only when a non-detached host matching this prefix and graphics wrapper is still
+    /// booting (has not completed its `Hello` handshake yet). Prevents `wait_for_cold_anchor`
+    /// from starving indefinitely behind a connected host that lacks sibling-spawn support or
+    /// runs under a different wrapper.
+    pub fn has_connecting_anchor_in_prefix(&self, install: &Installation) -> bool {
+        let target = canonical_prefix_key(install);
+        let Ok(guard) = self.hosts.lock() else {
+            return false;
+        };
+        guard.values().any(|h| {
+            let prefix_ok = match &target {
+                Some(key) => h.prefix_key.as_ref() == Some(key),
+                None => true,
+            };
+            prefix_ok
+                && h.wrapper == install.wrapper
+                && !h.connected.load(Ordering::Acquire)
+                && !h.detached.load(Ordering::Acquire)
+        })
     }
 }

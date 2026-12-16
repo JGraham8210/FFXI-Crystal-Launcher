@@ -272,17 +272,9 @@ pub fn parts_saved_resume(done: usize, total: usize, bytes_str: &str) -> String 
 
 pub fn step2_ready_exe(exe_name: &str) -> String {
     if is_japanese() {
-        format!("準備完了: {exe_name} — 手順 3 へ進んでください。")
+        format!("準備完了: {exe_name} — インストールボタンから開始できます。")
     } else {
-        format!("Ready: {exe_name} — proceed to Step 3.")
-    }
-}
-
-pub fn step3_dxvk_prefix(prefix_display: &str) -> String {
-    if is_japanese() {
-        format!("DXVK プレフィックス {prefix_display} 内で FFXISetup.exe を実行します。")
-    } else {
-        format!("Runs FFXISetup.exe inside DXVK prefix {prefix_display}.")
+        format!("Ready: {exe_name} — click Install FFXI to continue.")
     }
 }
 
@@ -509,10 +501,6 @@ pub fn pressed_button(btn: &str) -> String {
     if is_japanese() { format!("{} を入力しました", t(btn)) } else { format!("Pressed {btn}") }
 }
 
-pub fn hardware_input(btns: &str) -> String {
-    if is_japanese() { format!("ハードウェア入力: {btns}") } else { format!("Hardware: {btns}") }
-}
-
 pub fn listening_for_slot(action: &str) -> String {
     if is_japanese() {
         format!("「{}」の入力待ち — コントローラーのボタンを押すか上の図をクリックしてください（Esc: 中止 / Backspace: 解除）。", t(action))
@@ -547,16 +535,6 @@ pub fn pad_number(num: u32) -> String {
 
 pub fn trigger_pct(label: &str, pct: u32) -> String {
     if is_japanese() { format!("{}: {pct}%", t(label)) } else { format!("{label}: {pct}%") }
-}
-
-pub fn stick_coords(left: bool, x: f32, y: f32) -> String {
-    if is_japanese() {
-        if left { format!("左スティック ({x:+.2}, {y:+.2})") } else { format!("右スティック ({x:+.2}, {y:+.2})") }
-    } else if left {
-        format!("Left Stick ({x:+.2}, {y:+.2})")
-    } else {
-        format!("Right Stick ({x:+.2}, {y:+.2})")
-    }
 }
 
 // ─── Windower 4 & Ashita v4 Addon, Plugin & Profile Manager ──────────────────
@@ -613,14 +591,6 @@ pub fn hook_script_badge(script_name: &str) -> String {
         format!("起動スクリプト: scripts/{script_name}")
     } else {
         format!("Script: scripts/{script_name}")
-    }
-}
-
-pub fn hook_boot_ini_badge(ini_name: &str) -> String {
-    if is_japanese() {
-        format!("ブート設定: config/boot/{ini_name}")
-    } else {
-        format!("Boot: config/boot/{ini_name}")
     }
 }
 

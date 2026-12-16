@@ -582,6 +582,11 @@ impl Engine {
             }
             self.crashed.retain(|c| c.account_id != id);
             if let Some(idx) = self.config.accounts.iter().position(|a| a.id == id) {
+                self.sessions
+                    .entry(id.clone())
+                    .or_default()
+                    .auto_relaunch_times
+                    .push(now_inst);
                 self.logs.warn(
                     "recovery",
                     format!(
@@ -654,20 +659,25 @@ impl Engine {
                         idx,
                         due: now_inst + Duration::from_secs(2),
                         auto_presign: item.auto_presign,
+                        anchor_wait_started: item.anchor_wait_started,
                     });
                 } else {
-                    // On Linux, if a cold Wine/Proton host is already booting on this prefix
-                    // (not yet connected via `Hello`), hold sibling pre-sign-ins briefly so they
-                    // launch via instant `HostCommand::SpawnSibling` once the anchor connects.
+                    // On Linux, if a cold Wine/Proton host with the same graphics wrapper is still
+                    // booting on this prefix (not yet connected via `Hello`), hold sibling
+                    // pre-sign-ins briefly (capped at 15s) so they launch via instant
+                    // `HostCommand::SpawnSibling` once the anchor connects.
                     #[cfg(not(target_os = "windows"))]
                     let wait_for_cold_anchor = !self.supervisor.has_host(&acc.id)
+                        && item
+                            .anchor_wait_started
+                            .is_none_or(|t| now_inst.duration_since(t) < Duration::from_secs(15))
                         && self
                             .config
                             .installations
                             .iter()
                             .find(|i| i.id == acc.install_id)
                             .is_some_and(|inst| {
-                                self.supervisor.has_active_host_in_prefix(inst)
+                                self.supervisor.has_connecting_anchor_in_prefix(inst)
                                     && !self.supervisor.has_connected_anchor_in_prefix(inst)
                             });
                     #[cfg(target_os = "windows")]
@@ -677,6 +687,7 @@ impl Engine {
                             idx,
                             due: now_inst + Duration::from_millis(100),
                             auto_presign: item.auto_presign,
+                            anchor_wait_started: Some(item.anchor_wait_started.unwrap_or(now_inst)),
                         });
                     } else {
                         self.pre_sign_in_index(idx, item.auto_presign);

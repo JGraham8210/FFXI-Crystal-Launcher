@@ -27,7 +27,7 @@ const DIEDFL_ATTACHEDONLY: u32 = 0x0000_0001;
 const DIEDFL_FORCEFEEDBACK: u32 = 0x0000_0100;
 const GAMECTRL_POLL_FLAGS_MASK: u32 = DIEDFL_ATTACHEDONLY | DIEDFL_FORCEFEEDBACK;
 
-pub use super::{notify_device_change, set_skip_gamepad_enum};
+pub use super::{notify_device_change, set_bypass_poll_gate, set_skip_gamepad_enum};
 
 type FnDirectInput8Create = unsafe extern "system" fn(
     *mut c_void,
@@ -143,7 +143,7 @@ pub unsafe fn install_in_module(module: *mut c_void) {
             patch_iat_in_module(module, "DINPUT8.dll", "DirectInput8Create", replacement)
             && orig != replacement
         {
-            ORIG_DINPUT8_CREATE.store(orig as usize, Ordering::SeqCst);
+            crate::iat::store_orig_once(&ORIG_DINPUT8_CREATE, orig);
         }
     }
 }

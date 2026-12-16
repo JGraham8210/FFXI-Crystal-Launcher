@@ -8,22 +8,16 @@ use super::{is_japanese, t};
 use crate::discord::DiscordStatus;
 use crate::engine::PadPreset;
 use crate::gamepad::ffxi_slot_label;
-use crate::pol::{FriendEntry, FriendStatus, MailFolder, PresenceMode};
+use crate::pol::{FriendEntry, MailFolder, PresenceMode};
 use crate::prereqs::PrereqComponent;
-use crate::updater::InstallUpdateStatus;
 use crystal_ipc::{
-    AnisoMode, AssetPoolSize, EcoMode, EcoRuntimeState, GraphicsWrapper, HookLayer, NativeFpsMode,
-    Region,
+    AnisoMode, AssetPoolSize, EcoMode, EcoRuntimeState, HookLayer, NativeFpsMode, Region,
 };
 
 // ─── Typed Enum Label Helpers ────────────────────────────────────────────────
 
 pub fn presence_label(mode: PresenceMode) -> &'static str {
     t(mode.label())
-}
-
-pub fn friend_status_label(status: FriendStatus) -> &'static str {
-    t(status.label())
 }
 
 pub fn friend_subtitle(friend: &FriendEntry) -> String {
@@ -43,24 +37,6 @@ pub fn friend_subtitle(friend: &FriendEntry) -> String {
 
 pub fn mail_folder_label(folder: MailFolder) -> &'static str {
     t(folder.label())
-}
-
-pub fn install_update_label(status: &InstallUpdateStatus) -> String {
-    let raw = status.short_label();
-    if !is_japanese() {
-        return raw;
-    }
-    match raw.as_str() {
-        "Not checked" => "未確認".into(),
-        "Checking…" => "確認中…".into(),
-        "Up to date" => "最新".into(),
-        "Update available (POL + FFXI)" => "更新あり（POL + FFXI）".into(),
-        "PlayOnline update available" => "プレイオンラインの更新あり".into(),
-        "FFXI update available" => "FFXI の更新あり".into(),
-        "Update available" => "更新あり".into(),
-        "Check failed" => "確認失敗".into(),
-        _ => raw,
-    }
 }
 
 pub fn prereq_title(comp: PrereqComponent) -> &'static str {
@@ -95,31 +71,12 @@ pub fn hook_layer_label(hook: HookLayer) -> &'static str {
     t(hook.label())
 }
 
-pub fn graphics_wrapper_label(wrapper: GraphicsWrapper) -> &'static str {
-    t(wrapper.label())
-}
-
 pub fn asset_pool_label(size: AssetPoolSize) -> &'static str {
     t(size.label())
 }
 
-pub fn asset_pool_short_label(size: AssetPoolSize) -> &'static str {
-    if !is_japanese() {
-        return size.short_label();
-    }
-    match size {
-        AssetPoolSize::Stock => "標準 192 MiB",
-        AssetPoolSize::Mb512 => "512 MiB",
-        AssetPoolSize::Gb1 => "1 GiB",
-    }
-}
-
 pub fn native_fps_label(mode: NativeFpsMode) -> &'static str {
     t(mode.label())
-}
-
-pub fn native_fps_short_label(mode: NativeFpsMode) -> &'static str {
-    t(mode.short_label())
 }
 
 pub fn aniso_mode_label(mode: AnisoMode) -> &'static str {

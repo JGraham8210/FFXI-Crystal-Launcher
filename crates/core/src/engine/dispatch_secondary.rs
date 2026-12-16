@@ -127,7 +127,6 @@ impl Engine {
                     self.save_config();
                 }
             }
-            EngineAction::SetAccountWindowPos { idx, pos } => self.set_account_window_pos(idx, pos),
             EngineAction::SetAccountDword { idx, key, value } => {
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
                     if key == "0003" {
@@ -220,6 +219,7 @@ impl Engine {
                 if let Some(acc) = self.config.accounts.get(idx) {
                     let acc_id = acc.id.clone();
                     self.pending_otp_resends.retain(|(id, _)| id != &acc_id);
+                    self.record_manual_otp_submission(&acc_id, &code);
                     if self
                         .supervisor
                         .send(&acc_id, HostCommand::SubmitOtp { code })
@@ -227,8 +227,11 @@ impl Engine {
                     {
                         let sess = self.sessions.entry(acc_id).or_default();
                         sess.needs_otp = false;
+                        sess.totp_auth_in_flight = true;
                         sess.lamp = AccountLamp::Working;
                         sess.status_text = "Signing in".into();
+                    } else {
+                        self.rollback_totp_claim(&acc_id);
                     }
                 }
             }
@@ -293,7 +296,6 @@ impl Engine {
                 self.save_config();
             }
             EngineAction::AddStarterRetailAccount => self.add_starter_retail_account(),
-            EngineAction::AddStarterPrivateAccount => self.add_starter_private_account(),
             EngineAction::VerifyInstall(inst_id) => self.verify_install(&inst_id),
             EngineAction::CheckRetailUpdates => self.spawn_retail_update_checks(),
             EngineAction::UpdateInstall {

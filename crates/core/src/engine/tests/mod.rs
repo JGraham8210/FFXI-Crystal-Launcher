@@ -1,5 +1,9 @@
-use super::import_merge::{heal_windows_legacy_dxvk_config, seed_starter_workspace};
-use super::launch_ops::{auto_relaunch_block_reason, plan_presign_order};
+use super::accounts::starter_profile;
+use super::import_merge::heal_windows_legacy_dxvk_config;
+use super::launch_ops::{
+    auto_relaunch_block_reason, network_disconnect_backoff_secs, plan_presign_order,
+    reason_indicates_network_disconnect,
+};
 use super::totp_pacing::claim_fresh_totp_at;
 use super::types::TotpClaim;
 mod b2_fixes;
@@ -10,7 +14,7 @@ mod sweep_r2;
 mod totp_pacing;
 
 use super::*;
-use crate::config::AccountProfile;
+use crate::config::{AccountProfile, Installation};
 use crate::discovery::compute_multi_monitor_layout_rects;
 use crate::hotkeys::{HotkeyAction, HotkeyEvent, KeyBinding, PadBinding};
 use crate::pol::PresenceMode;
@@ -23,6 +27,74 @@ use crystal_ipc::{
 };
 use std::path::Path;
 use std::time::Duration;
+
+pub(super) fn seed_starter_workspace(config: &mut LauncherConfig) {
+    config.installations = vec![
+        Installation {
+            id: "retail-us".into(),
+            name: "PlayOnline US (Retail)".into(),
+            region: Region::Us,
+            ffxi_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI".into(),
+            pol_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer".into(),
+            patch_locked: false,
+            wrapper: GraphicsWrapper::DxvkD3d8,
+            wine_prefix: None,
+            proton_path: None,
+        },
+        Installation {
+            id: "lsb-private".into(),
+            name: "LandSandBoat (Private)".into(),
+            region: Region::Us,
+            ffxi_dir: r"C:\Games\FFXI-LSB".into(),
+            pol_dir: r"C:\Games\FFXI-LSB\PlayOnlineViewer".into(),
+            patch_locked: true,
+            wrapper: GraphicsWrapper::DxvkD3d8,
+            wine_prefix: None,
+            proton_path: None,
+        },
+    ];
+    let mut main = starter_profile(
+        "main".into(),
+        "Main".into(),
+        "retail-us".into(),
+        ServerTarget::Retail { region: Region::Us },
+        HookLayer::Windower4,
+        EcoMode::Full,
+        1,
+    );
+    main.pol_id = "ABCD1234".into();
+    let mut alt = starter_profile(
+        "alt-1".into(),
+        "Support Box".into(),
+        "retail-us".into(),
+        ServerTarget::Retail { region: Region::Us },
+        HookLayer::Windower4,
+        EcoMode::default_zero_gpu(),
+        2,
+    );
+    alt.pol_id = "EFGH5678".into();
+    alt.mute_in_background = false;
+    let mut priv_acc = starter_profile(
+        "lsb-1".into(),
+        "Private Server".into(),
+        "lsb-private".into(),
+        ServerTarget::LandSandBoat {
+            name: "LandSandBoat".into(),
+            host: "127.0.0.1".into(),
+            auth_port: 54231,
+            data_port: 54230,
+            view_port: 54001,
+            tls: true,
+            hairpin: false,
+            fingerprint_sha256: None,
+        },
+        HookLayer::Ashita4,
+        EcoMode::default_ghost(),
+        3,
+    );
+    priv_acc.mute_in_background = false;
+    config.accounts = vec![main, alt, priv_acc];
+}
 
 pub(super) fn new_seeded_for_test(dir: &Path) -> Engine {
     let mut engine = Engine::new(dir.to_path_buf(), PathBuf::from("nonexistent-pol.exe"));
@@ -94,9 +166,13 @@ fn layout_undo_companions_game_settings_and_dgvoodoo_gating() {
     let mut engine = new_seeded_for_test(&dir);
 
     // 1. Layout preset captures undo and RestorePreviousLayout reverts it.
-    engine.dispatch(EngineAction::SetAccountWindowPos {
+    engine.dispatch(EngineAction::SetAccountWindowRect {
         idx: 0,
-        pos: Some((123, 456)),
+        x: 123,
+        y: 456,
+        width: 1920,
+        height: 1080,
+        resize_live: false,
     });
     assert!(!engine.snapshot().can_undo_layout);
     engine.dispatch(EngineAction::SetLayoutPreset("main_large".into()));
@@ -317,9 +393,13 @@ fn smart_vault_merge_preserves_existing_secrets_and_layout_actions_persist() {
     assert_eq!(saved.se_password, "se-secret-1");
     assert_eq!(saved.totp_secret.as_deref(), Some("KRUGS4ZANFZSAYJA"));
 
-    engine.dispatch(EngineAction::SetAccountWindowPos {
+    engine.dispatch(EngineAction::SetAccountWindowRect {
         idx: 0,
-        pos: Some((1920, 0)),
+        x: 1920,
+        y: 0,
+        width: 1920,
+        height: 1080,
+        resize_live: false,
     });
     engine.dispatch(EngineAction::ToggleGlobalHotkeys);
     engine.dispatch(EngineAction::AddStarterRetailAccount);
@@ -342,7 +422,11 @@ fn saved_groups_selection_filters_and_range_pick_work_cleanly() {
     ));
     assert_eq!(engine.snapshot().picked_count, 0);
 
-    engine.dispatch(EngineAction::SelectAccountRange { from: 0, to: 1 });
+    engine.dispatch(EngineAction::SetAccountCheckedRange {
+        from: 0,
+        to: 1,
+        checked: true,
+    });
     assert_eq!(engine.snapshot().picked_count, 2);
 
     engine.dispatch(EngineAction::SaveAccountGroup("Main Duo".into()));
@@ -697,7 +781,6 @@ fn fast_launch_toggles_persist_and_signed_in_state_keeps_play_enabled() {
     assert!(!s_optin.settings.pre_sign_in);
     assert!(s_optin.accounts[0].effective_pre_sign_in);
     assert!(!s_optin.accounts[1].effective_pre_sign_in);
-    assert!(reloaded.has_any_auto_presign_for_install(&s_optin.accounts[0].install_id));
 
     let mut reloaded2 = Engine::new(dir.path().to_path_buf(), PathBuf::from("nonexistent-pol.exe"));
     let sr2 = reloaded2.snapshot();

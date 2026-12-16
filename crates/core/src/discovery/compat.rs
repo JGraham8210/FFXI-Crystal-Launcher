@@ -5,8 +5,6 @@ use crate::config::Installation;
 use crate::util::{join_case_insensitive, parse_pe32_header, pe32_imports_dll_symbol};
 use std::ffi::OsStr;
 use std::path::Path;
-#[cfg(windows)]
-use std::path::PathBuf;
 
 /// Read-only Windows runtime component health check (zero admin, zero mutations).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -62,9 +60,8 @@ pub fn probe_system_health() -> SystemHealth {
     let checked_at = chrono::Local::now().format("%H:%M:%S").to_string();
     #[cfg(windows)]
     {
-        let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        let syswow = PathBuf::from(&windir).join("SysWOW64");
-        let sys32 = PathBuf::from(&windir).join("System32");
+        let syswow = crate::util::system_wow64_dir();
+        let sys32 = crate::util::windows_system32_dir();
         // FFXI, PlayOnline, Windower, and Ashita are 32-bit x86 processes: on 64-bit Windows
         // (`SysWOW64` present), probe 32-bit `SysWOW64` exclusively so 64-bit `System32` DLLs
         // never mask missing x86 runtimes.

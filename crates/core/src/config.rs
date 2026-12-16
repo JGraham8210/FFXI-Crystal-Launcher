@@ -584,7 +584,6 @@ ah_server = "Asura"
         assert_eq!(parsed.eco_policy.zone_fps_cap, Some(60));
         assert!(parsed.eco_policy.uncap_cutscenes);
         assert!(parsed.eco_policy.hover_to_peek);
-        assert!(parsed.eco_policy.cpu_render_skip);
         assert!(parsed.eco_policy.trim_ghost_memory);
         assert_eq!(parsed.asset_pool, AssetPoolSize::Stock);
     }

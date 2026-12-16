@@ -80,16 +80,6 @@ impl SessionAudioMuter {
     }
 }
 
-/// Synchronously unmute this process on any thread right before `TerminateProcess` so Windows'
-/// per-app Volume Mixer policy store never persists a sticky mute across force-terminated launches.
-pub fn force_unmute_current_process() {
-    #[cfg(windows)]
-    unsafe {
-        let _com = crate::com_util::win::ComInitGuard::init_mta().ok();
-        let _ = win32_audio::set_current_process_muted(false);
-    }
-}
-
 impl Drop for SessionAudioMuter {
     fn drop(&mut self) {
         self.restore_unmuted();

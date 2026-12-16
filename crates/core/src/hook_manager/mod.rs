@@ -40,9 +40,6 @@ impl HookItemKind {
     pub const fn label(self) -> &'static str {
         match self { Self::Plugin => "Plugin", Self::Addon => "Addon", Self::PolPlugin => "POL Plugin" }
     }
-    pub const fn plural_label(self) -> &'static str {
-        match self { Self::Plugin => "Plugins", Self::Addon => "Addons", Self::PolPlugin => "POL Plugins" }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

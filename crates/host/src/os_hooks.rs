@@ -72,7 +72,6 @@ pub static PRELOADED_FFXI_MAIN: AtomicUsize = AtomicUsize::new(0);
 pub static SESSION_POOL_TARGET: AtomicU8 = AtomicU8::new(0);
 pub static SESSION_POOL_PREPARED: AtomicBool = AtomicBool::new(false);
 pub static ACTIVE_XINPUT_SLOT: AtomicU8 = AtomicU8::new(u8::MAX);
-pub static SUPPRESS_IDLE_DLL_HOOKS: AtomicBool = AtomicBool::new(false);
 static HOOKED_MODULES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub fn encode_pool_size(pool: AssetPoolSize) -> u8 {
@@ -117,16 +116,10 @@ pub fn try_claim_hooked_module(module: *mut c_void) -> bool {
     true
 }
 
-pub fn evict_unloaded_module(module: *mut c_void) {
+pub(crate) fn evict_unloaded_module(module: *mut c_void) {
     let addr = module as usize;
     if let Ok(mut list) = HOOKED_MODULES.lock() {
         list.retain(|&m| m != addr);
-    }
-}
-
-pub fn clear_hooked_modules() {
-    if let Ok(mut list) = HOOKED_MODULES.lock() {
-        list.clear();
     }
 }
 
@@ -432,9 +425,6 @@ unsafe fn on_dll_loaded(module: *mut c_void, raw_path: &str) {
             .unwrap_or_else(|| raw_path.to_string());
         let is_ffxi = is_ffxi_hook_target_basename(&resolved);
         let is_hook_plugin = crate::config_guard::win32::is_under_hook_root(&resolved);
-        if is_ffxi && SUPPRESS_IDLE_DLL_HOOKS.load(Ordering::Acquire) {
-            return;
-        }
         if !is_ffxi && !is_hook_plugin {
             return;
         }

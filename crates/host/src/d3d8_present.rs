@@ -89,12 +89,28 @@ pub unsafe fn arm_ffxi_runtime_probes(probes: FfxiRuntimeProbes) -> RuntimeProbe
     RuntimeProbeGuard { _armed: () }
 }
 
+static LAST_TITLE_POLL_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static XIRIS_PAD_WAKE_SENT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn should_refresh_window_title(now_ms: u64) -> bool {
+    let prev = LAST_TITLE_POLL_MS.load(Ordering::Relaxed);
+    if now_ms.saturating_sub(prev) >= 500 {
+        LAST_TITLE_POLL_MS.store(now_ms, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn reset_present_state() {
     if let Ok(mut guard) = DEVICE_LOST_GUARD.lock() {
         guard.reset();
     }
     IN_2D_UI.store(false, Ordering::Release);
     STAGE_LINEAR_MASK.store(0, Ordering::Release);
+    LAST_TITLE_POLL_MS.store(0, Ordering::Relaxed);
+    XIRIS_PAD_WAKE_SENT.store(false, Ordering::Release);
     if let Ok(mut tracker) = DIVISOR_TRACKER.lock() {
         tracker.reset();
     }
@@ -371,7 +387,7 @@ pub(crate) unsafe extern "system" fn hook_present(
             } else if !passthrough {
                 state.eco.set_hovered(false);
             }
-            if frames == 1 || frames.is_multiple_of(30) {
+            if frames == 1 || should_refresh_window_title(monotonic_now_ms()) {
                 let mut title_buf = [0u16; 256];
                 let n = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) as usize;
                 if n > 0 && n < title_buf.len() {
@@ -389,6 +405,14 @@ pub(crate) unsafe extern "system" fn hook_present(
                     state.desired_window_size(),
                     false,
                 );
+            }
+            if passthrough
+                && frames >= 120
+                && !XIRIS_PAD_WAKE_SENT.load(Ordering::Relaxed)
+                && !crate::runtime::is_gamepad_enum_skipped()
+                && !XIRIS_PAD_WAKE_SENT.swap(true, Ordering::AcqRel)
+            {
+                let _ = crate::window::post_device_change(hwnd as isize);
             }
         }
 
@@ -433,9 +457,6 @@ pub(crate) unsafe extern "system" fn hook_present(
                     now,
                     pacing_cap,
                 );
-                let dt = frame_end.saturating_duration_since(prev_wall).as_secs_f32().max(0.0001);
-                let fps_x10 = ((1.0 / dt) * 10.0).min(if passthrough { 6000.0 } else { 2400.0 }) as u64;
-                state.last_fps_x10.store(fps_x10, Ordering::Relaxed);
                 cell.set(Some((frame_end, next_anchor)));
             } else {
                 cell.set(Some((now, now)));

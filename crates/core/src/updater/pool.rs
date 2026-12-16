@@ -39,6 +39,7 @@ fn run_net_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
     let mut budget = PipelineBudget::new(ctx.config.max_pipeline_depth);
     let mut in_flight: VecDeque<InFlightChunk> = VecDeque::with_capacity(ctx.config.max_pipeline_depth);
     let mut send_buf: Vec<u8> = Vec::with_capacity(2048);
+    let mut last_rx_at = Instant::now();
     let mut consec_errs: u32 = 0;
 
     loop {
@@ -152,6 +153,7 @@ fn run_net_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                 send_buf.extend_from_slice(&frame);
             }
 
+            let was_empty = in_flight.is_empty();
             let sent_at = Instant::now();
             if let Err(err) = conn.send_all(&send_buf) {
                 link = None;
@@ -170,9 +172,12 @@ fn run_net_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                 }
                 continue;
             }
+            if was_empty {
+                last_rx_at = sent_at;
+            }
 
             for ticket in batch {
-                in_flight.push_back(InFlightChunk { ticket, sent_at });
+                in_flight.push_back(InFlightChunk { ticket });
             }
         }
 
@@ -232,8 +237,12 @@ fn run_net_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                         break;
                     };
                     consec_errs = 0;
-                    let rtt = completed.sent_at.elapsed();
-                    budget.on_frame(rtt, ctx.shared.global_max_depth.load(Ordering::Acquire));
+                    let inter_frame_gap = last_rx_at.elapsed();
+                    last_rx_at = Instant::now();
+                    budget.on_frame(
+                        inter_frame_gap,
+                        ctx.shared.global_max_depth.load(Ordering::Acquire),
+                    );
                     let data = payload_slice.to_vec();
                     ctx.shared
                         .record_net_bytes(data.len() as u64, &completed.ticket.display_name);
@@ -252,8 +261,15 @@ fn run_net_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                 }
                 Err(proto_err) => {
                     if was_pipelined || ctx.shared.global_max_depth.load(Ordering::Acquire) > 1 {
-                        ctx.shared.global_max_depth.store(1, Ordering::Release);
-                        budget.current_depth = 1;
+                        let errs = ctx
+                            .shared
+                            .pipelined_proto_errs
+                            .fetch_add(1, Ordering::AcqRel)
+                            + 1;
+                        let cur = ctx.shared.global_max_depth.load(Ordering::Acquire);
+                        let next = if errs >= 2 { 1 } else { (cur / 2).max(1) };
+                        ctx.shared.global_max_depth.store(next, Ordering::Release);
+                        budget.current_depth = budget.current_depth.min(next);
                     }
                     link = None;
                     consec_errs = consec_errs.saturating_add(1);
@@ -385,6 +401,7 @@ where
                 precompleted_decodes.push(DecodeTask {
                     job_id,
                     generation: 0,
+                    inline_wire: None,
                 });
             } else {
                 for c in 0..total_chunks {
@@ -456,8 +473,8 @@ where
         .clamp(1, POLP_MAX_CONNECTIONS)
         .min(initial_chunk_count.max(1));
     let decode_worker_count = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4))
-        .unwrap_or(2)
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
         .min(files_total.max(1));
 
     let shared = SharedPool {
@@ -470,6 +487,7 @@ where
         sched_cv: Condvar::new(),
         aborted: AtomicBool::new(false),
         global_max_depth: AtomicUsize::new(config.max_pipeline_depth.max(1)),
+        pipelined_proto_errs: AtomicUsize::new(0),
         bytes_done: AtomicU64::new(initial_done_bytes),
         total_bytes: AtomicU64::new(total_bytes),
         net_bytes_received: AtomicU64::new(0),
@@ -477,6 +495,7 @@ where
         files_total,
         last_net_activity: Mutex::new(Instant::now()),
         first_err: Mutex::new(None),
+        inline_bytes: AtomicUsize::new(0),
         progress: Mutex::new(SpeedTracker::new(on_progress)),
         jobs,
     };

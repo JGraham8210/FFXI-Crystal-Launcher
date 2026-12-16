@@ -5,23 +5,25 @@ use super::fs_ops::{
     sync_viewer_boot_copies,
 };
 use super::manifest::{
-    decide_file_plan, parse_full_patch_cfg,
-    parse_patch_list, resolve_safe_path, serialize_patch_cfg,
-    unescape_pol_path, FilePlan, FilePlanKind, PatchFileBlock, PatchManifestEntry,
+    parse_full_patch_cfg, parse_patch_list, resolve_safe_path, serialize_patch_cfg,
+    unescape_pol_path, FileMetrics, FilePlan, FilePlanKind, PatchFileBlock, PatchManifestEntry,
 };
 use super::pool::{
-    check_product_version, polp_manifest_request, polp_verify_frame, run_polp_download_pool, PolpDownloadConfig, PolpLink,
-    PolpProduct, PoolRunArgs, POLP_CMD_MANIFEST_DATA,
+    check_product_version, polp_manifest_request, polp_verify_frame, run_polp_download_pool,
+    PolpDownloadConfig, PolpLink, PolpProduct, PoolRunArgs, POLP_CMD_MANIFEST_DATA,
+};
+use super::scan_cache::{
+    normalize_cache_key, split_safe_manifest_path, system_time_to_pair, ConfinedDirListing,
+    DirPlanOpts, VerifyCache,
 };
 use super::{
-    check_staged_viewer_env, lock_product_roots, ActiveProgress,
-    InstallUpdateStatus, ProgressEmitter, UpdateJobProgress, UpdaterError, VerifyReport,
-    POLP_MAX_MANIFEST_LEN,
+    check_staged_viewer_env, lock_product_roots, ActiveProgress, InstallUpdateStatus,
+    ProgressEmitter, UpdateJobProgress, UpdaterError, VerifyReport, POLP_MAX_MANIFEST_LEN,
 };
 use crate::config::Installation;
 use crate::pol_codecs::decode_lzss;
 use crate::util::join_case_insensitive;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -29,21 +31,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-fn update_one_product(
-    emitter: &ProgressEmitter<'_>,
+fn fetch_polp_manifest_payload(
     product: &PolpProduct,
-    force_verify: bool,
+    endpoint: std::net::SocketAddr,
     cancel: &Arc<AtomicBool>,
-) -> Result<(String, usize), UpdaterError> {
-    emitter.send_phase(format!("Checking {} version…", product.name), 0.02);
-    let check = check_product_version(product)?;
-    let has_ver = product.folder.join("patch.ver").is_file();
-    if !force_verify && check.up_to_date() && has_ver {
-        return Ok((check.server, 0));
-    }
-
-    emitter.send_phase(format!("Fetching {} manifest…", product.name), 0.05);
-    let mut link = PolpLink::connect_addr(check.endpoint)?;
+) -> Result<(Vec<u8>, Vec<PatchFileBlock>), UpdaterError> {
+    let mut link = PolpLink::connect_addr(endpoint)?;
     let m_req = polp_manifest_request(product.tag_wire, product.product_code);
     let m_rep = link.exchange(&m_req)?;
     polp_verify_frame(&m_rep, POLP_CMD_MANIFEST_DATA)?;
@@ -61,74 +54,165 @@ fn update_one_product(
         POLP_MAX_MANIFEST_LEN,
         cancel,
     )?;
-    stage_and_commit_atomic(&product.folder.join("patch.cfg"), &cfg_bytes)?;
-    let _ = fs::remove_file(product.folder.join("patch2.cfg"));
-
     let cfg_text: String = cfg_bytes.iter().map(|&b| b as char).collect();
     let manifest = parse_full_patch_cfg(&cfg_text, product.tag_filter)?;
+    Ok((cfg_bytes, manifest))
+}
+
+fn update_one_product(
+    emitter: &ProgressEmitter<'_>,
+    product: &PolpProduct,
+    force_verify: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<(String, usize), UpdaterError> {
+    emitter.send_phase(format!("Checking {} version…", product.name), 0.02);
+    let check = check_product_version(product)?;
+    let has_ver = product.folder.join("patch.ver").is_file();
+    if !force_verify && check.up_to_date() && has_ver {
+        return Ok((check.server, 0));
+    }
+
+    emitter.send_phase(format!("Fetching {} manifest…", product.name), 0.05);
+    let (cfg_bytes, manifest) = fetch_polp_manifest_payload(product, check.endpoint, cancel)?;
+    stage_and_commit_atomic(&product.folder.join("patch.cfg"), &cfg_bytes)?;
+    let _ = fs::remove_file(product.folder.join("patch2.cfg"));
     let total_files = manifest.len();
 
+    // Group manifest entries by normalized parent directory so workers walk directories in sorted
+    // order (49,313 -> ~744 directory transitions) with ONE symlink check and ONE `read_dir` per
+    // directory and a single reusable 128 KiB scratch buffer per thread.
+    type DirGroup = (Vec<String>, Vec<(usize, String)>);
+    let mut dir_groups_map: BTreeMap<String, DirGroup> = BTreeMap::new();
+    for (i, block) in manifest.iter().enumerate() {
+        let (dir_segs, file_name) = split_safe_manifest_path(&block.name)?;
+        let key = dir_segs
+            .iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        dir_groups_map
+            .entry(key)
+            .or_insert_with(|| (dir_segs, Vec::new()))
+            .1
+            .push((i, file_name));
+    }
+    let dir_groups: Vec<DirGroup> = dir_groups_map.into_values().collect();
+    let verify_cache = VerifyCache::load_for_root(&product.folder);
+    let use_cache = !force_verify;
+
     let scan_workers = std::thread::available_parallelism()
-        .map(|n| n.get().clamp(2, 8))
-        .unwrap_or(4);
-    let scan_cursor = AtomicUsize::new(0);
+        .map(|n| n.get().clamp(2, 16))
+        .unwrap_or(4)
+        .min(dir_groups.len().max(1));
+    let group_cursor = AtomicUsize::new(0);
     let scan_done = AtomicUsize::new(0);
-    let plans: Vec<Mutex<Option<Result<FilePlan, UpdaterError>>>> =
-        (0..total_files).map(|_| Mutex::new(None)).collect();
     let stride = (total_files / 60).max(32);
 
-    std::thread::scope(|scope| {
+    type WorkerScanOut = (
+        Vec<(usize, Result<FilePlan, UpdaterError>)>,
+        Vec<(String, (i64, u32), FileMetrics)>,
+    );
+    let worker_outputs: Vec<WorkerScanOut> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(scan_workers);
         for _ in 0..scan_workers {
             let m_ref = &manifest;
-            let p_ref = &plans;
-            let cur_ref = &scan_cursor;
+            let g_ref = &dir_groups;
+            let cur_ref = &group_cursor;
             let done_ref = &scan_done;
             let local_ref = check.local.as_str();
+            let cache_ref = &verify_cache;
             let root = product.folder.as_path();
             let tx_w = emitter.tx.clone();
             let inst_ref = emitter.install;
             let pct_base = emitter.pct_base;
             let pct_span = emitter.pct_span;
-            scope.spawn(move || {
+            handles.push(scope.spawn(move || {
                 let w_emit = ProgressEmitter {
                     tx: &tx_w,
                     install: inst_ref,
                     pct_base,
                     pct_span,
                 };
+                let opts = DirPlanOpts {
+                    manifest_scan: !force_verify,
+                    local_ver: local_ref,
+                    use_cache,
+                    cache: cache_ref,
+                };
+                let mut scratch_buf = vec![0u8; 128 * 1024];
+                let mut local_plans = Vec::new();
+                let mut fresh_updates = Vec::new();
                 loop {
                     if cancel.load(Ordering::Relaxed) {
                         break;
                     }
-                    let i = cur_ref.fetch_add(1, Ordering::Relaxed);
-                    let Some(block) = m_ref.get(i) else {
+                    let g_idx = cur_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some((dir_segs, items)) = g_ref.get(g_idx) else {
                         break;
                     };
-                    let res = decide_file_plan(root, block, !force_verify, local_ref);
-                    if let Ok(mut slot) = p_ref[i].lock() {
-                        *slot = Some(res);
-                    }
-                    let d = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
-                    if d.is_multiple_of(stride) || d == total_files {
-                        let frac = 0.05 + 0.15 * (d as f64 / total_files.max(1) as f64);
-                        w_emit.send(ActiveProgress {
-                            step: format!("Scanning {} files ({d} / {total_files})", product.name),
-                            current_file: unescape_pol_path(&block.name).into_owned(),
-                            checked: d,
-                            total: total_files,
-                            bytes_done: 0,
-                            bytes_total: 0,
-                            speed_bps: 0,
-                            frac,
-                        });
+                    let listing = match ConfinedDirListing::open(root, dir_segs) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            if let Some(&(first_i, _)) = items.first() {
+                                local_plans.push((first_i, Err(err)));
+                            }
+                            break;
+                        }
+                    };
+                    for (i, fname) in items {
+                        if cancel.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let block = &m_ref[*i];
+                        let res = listing.decide_file_plan(
+                            block,
+                            fname,
+                            &opts,
+                            &mut scratch_buf,
+                            &mut fresh_updates,
+                        );
+                        local_plans.push((*i, res));
+                        let d = done_ref.fetch_add(1, Ordering::Relaxed) + 1;
+                        if d.is_multiple_of(stride) || d == total_files {
+                            let frac = 0.05 + 0.15 * (d as f64 / total_files.max(1) as f64);
+                            w_emit.send(ActiveProgress {
+                                step: format!("Scanning {} files ({d} / {total_files})", product.name),
+                                current_file: unescape_pol_path(&block.name).into_owned(),
+                                checked: d,
+                                total: total_files,
+                                bytes_done: 0,
+                                bytes_total: 0,
+                                speed_bps: 0,
+                                frac,
+                            });
+                        }
                     }
                 }
-            });
+                (local_plans, fresh_updates)
+            }));
         }
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok())
+            .collect()
     });
 
     if cancel.load(Ordering::Relaxed) {
         return Err(UpdaterError::Cancelled);
+    }
+
+    let mut plans: Vec<Option<Result<FilePlan, UpdaterError>>> =
+        (0..total_files).map(|_| None).collect();
+    let mut updated_cache = verify_cache;
+    let mut cache_dirty = false;
+    for (local_plans, fresh_updates) in worker_outputs {
+        for (i, res) in local_plans {
+            plans[i] = Some(res);
+        }
+        for (k, mtime, sig) in fresh_updates {
+            updated_cache.insert_entry(k, mtime, sig);
+            cache_dirty = true;
+        }
     }
 
     let mut work: Vec<(usize, FilePlan)> = Vec::new();
@@ -136,11 +220,17 @@ fn update_one_product(
     let mut any_staged = false;
     let mut seen_targets = HashSet::new();
 
+    // Surface any real worker scan error (symlink/IO) before mapping missing slots to Cancelled.
+    for slot in &mut plans {
+        if matches!(slot, Some(Err(_)))
+            && let Some(Err(err)) = slot.take()
+        {
+            return Err(err);
+        }
+    }
+
     for (i, slot) in plans.into_iter().enumerate() {
-        let plan = slot
-            .into_inner()
-            .unwrap_or(None)
-            .ok_or(UpdaterError::Cancelled)??;
+        let plan = slot.ok_or(UpdaterError::Cancelled)??;
         match plan.kind {
             FilePlanKind::Direct | FilePlanKind::Indirect => {
                 let target = resolve_safe_path(&product.folder, &manifest[i].name)?;
@@ -169,6 +259,9 @@ fn update_one_product(
     );
 
     if work.is_empty() && !any_staged {
+        if cache_dirty {
+            updated_cache.save_for_root(&product.folder);
+        }
         product.write_patch_ver(&check.server)?;
         return Ok((check.server, 0));
     }
@@ -229,6 +322,24 @@ fn update_one_product(
 
     let applied = commit_verified_staged_files(&product.folder, &manifest, &commit_indices)?;
 
+    for &idx in &commit_indices {
+        let block = &manifest[idx];
+        if let Ok(target) = resolve_safe_path(&product.folder, &block.name)
+            && let Ok(meta) = fs::metadata(&target)
+            && let Ok(mt) = meta.modified()
+        {
+            updated_cache.insert_entry(
+                normalize_cache_key(&block.name),
+                system_time_to_pair(mt),
+                block.latest().sig,
+            );
+            cache_dirty = true;
+        }
+    }
+    if cache_dirty {
+        updated_cache.save_for_root(&product.folder);
+    }
+
     product.write_patch_ver(&check.server)?;
     let _ = fs::remove_file(product.folder.join("patch2.cfg"));
     if product.id == 1000 {
@@ -238,25 +349,157 @@ fn update_one_product(
     Ok((check.server, applied))
 }
 
+/// Live `POLP` manifest snapshot fetched before direct CAB extraction so outdated base files
+/// can be skipped and streamed concurrently from Square Enix's official patch servers.
+pub(crate) struct DirectManifestSnapshot {
+    pub(crate) product: PolpProduct,
+    pub(crate) server_version: String,
+    pub(crate) endpoint: std::net::SocketAddr,
+    pub(crate) cfg_bytes: Vec<u8>,
+    pub(crate) manifest: Vec<PatchFileBlock>,
+}
+
+/// Fetch live `POLP` version + `patch.cfg` manifest for PlayOnline Viewer (`is_viewer = true`)
+/// or FINAL FANTASY XI (`is_viewer = false`) without reading any existing local files.
+pub(crate) fn fetch_polp_manifest_for_install(
+    install: &Installation,
+    is_viewer: bool,
+    cancel: &Arc<AtomicBool>,
+) -> Result<DirectManifestSnapshot, UpdaterError> {
+    let product = if is_viewer {
+        PolpProduct::viewer(install)
+    } else {
+        PolpProduct::ffxi(install)
+    };
+    let check = check_product_version(&product)?;
+    let (cfg_bytes, manifest) = fetch_polp_manifest_payload(&product, check.endpoint, cancel)?;
+    Ok(DirectManifestSnapshot {
+        product,
+        server_version: check.server,
+        endpoint: check.endpoint,
+        cfg_bytes,
+        manifest,
+    })
+}
+
+/// Download a pre-planned set of direct manifest indices via Crystal's 16-stream `POLP` pool
+/// (used concurrently with CAB extraction during direct installs) and commit verified `.tmp2` files.
+pub(crate) fn run_polp_direct_work<F>(
+    snap: &DirectManifestSnapshot,
+    manifest_indices: &[usize],
+    cancel: &Arc<AtomicBool>,
+    on_progress: F,
+) -> Result<usize, UpdaterError>
+where
+    F: FnMut(usize, usize, u64, u64, u64, &str) + Send,
+{
+    fs::create_dir_all(&snap.product.folder)?;
+    stage_and_commit_atomic(&snap.product.folder.join("patch.cfg"), &snap.cfg_bytes)?;
+    let _ = fs::remove_file(snap.product.folder.join("patch2.cfg"));
+
+    let mut work: Vec<(usize, FilePlan)> = manifest_indices
+        .iter()
+        .map(|&idx| {
+            let latest = snap.manifest[idx].latest();
+            (
+                idx,
+                FilePlan {
+                    kind: FilePlanKind::Direct,
+                    from_idx: 0,
+                    bytes: latest.slc_len,
+                    from_tmp2: false,
+                },
+            )
+        })
+        .collect();
+    if work.is_empty() {
+        return Ok(0);
+    }
+    work.sort_by_key(|a| std::cmp::Reverse(a.1.bytes));
+    run_polp_download_pool(
+        PoolRunArgs {
+            endpoint: snap.endpoint,
+            product: &snap.product,
+            manifest: &snap.manifest,
+            work,
+            config: PolpDownloadConfig::default(),
+            cancel,
+        },
+        on_progress,
+    )?;
+    check_staged_viewer_env(&snap.product, &snap.manifest, manifest_indices)?;
+    let applied =
+        commit_verified_staged_files(&snap.product.folder, &snap.manifest, manifest_indices)?;
+    Ok(applied)
+}
+
 /// Commit only manifest indices that were verified staged in the current run (`Direct`/`Indirect`
 /// jobs completed by the download pool, or `Current` entries verified from `.tmp2`), so stale or
 /// corrupt `.tmp2` files for `Skip`ped entries can never overwrite healthy live files.
-pub(super) fn commit_verified_staged_files(
+pub(crate) fn commit_verified_staged_files(
     root: &Path,
     manifest: &[PatchFileBlock],
     commit_indices: &[usize],
 ) -> Result<usize, UpdaterError> {
-    let mut applied = 0usize;
-    for &idx in commit_indices {
-        let block = &manifest[idx];
-        let target = resolve_safe_path(root, &block.name)?;
-        let tmp2 = sibling_with_suffix(&target, ".tmp2");
-        if tmp2.is_file() {
-            clear_readonly_and_replace_under(root, &tmp2, &target)?;
-            applied += 1;
+    if commit_indices.len() <= 16 {
+        let mut applied = 0usize;
+        for &idx in commit_indices {
+            let block = &manifest[idx];
+            let target = resolve_safe_path(root, &block.name)?;
+            let tmp2 = sibling_with_suffix(&target, ".tmp2");
+            if tmp2.is_file() {
+                clear_readonly_and_replace_under(root, &tmp2, &target)?;
+                applied += 1;
+            }
         }
+        return Ok(applied);
     }
-    Ok(applied)
+
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 8))
+        .unwrap_or(4)
+        .min(commit_indices.len());
+    let cursor = AtomicUsize::new(0);
+    let applied = AtomicUsize::new(0);
+    let first_err: Mutex<Option<UpdaterError>> = Mutex::new(None);
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let cur_ref = &cursor;
+            let app_ref = &applied;
+            let err_ref = &first_err;
+            scope.spawn(move || loop {
+                if err_ref.lock().ok().is_some_and(|g| g.is_some()) {
+                    break;
+                }
+                let pos = cur_ref.fetch_add(1, Ordering::Relaxed);
+                let Some(&idx) = commit_indices.get(pos) else {
+                    break;
+                };
+                let block = &manifest[idx];
+                let res = resolve_safe_path(root, &block.name).and_then(|target| {
+                    let tmp2 = sibling_with_suffix(&target, ".tmp2");
+                    if tmp2.is_file() {
+                        clear_readonly_and_replace_under(root, &tmp2, &target)?;
+                        app_ref.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(())
+                });
+                if let Err(err) = res
+                    && let Ok(mut g) = err_ref.lock()
+                    && g.is_none()
+                {
+                    *g = Some(err);
+                    break;
+                }
+            });
+        }
+    });
+
+    if let Some(err) = first_err.into_inner().ok().flatten() {
+        return Err(err);
+    }
+    Ok(applied.load(Ordering::Relaxed))
 }
 
 /// Update BOTH PlayOnline Viewer (`1000`) and FINAL FANTASY XI (`0001`) directly against
@@ -316,6 +559,11 @@ fn run_retail_polp_job(
         };
         let (ffxi_ver, ffxi_files) =
             update_one_product(&ffxi_emit, &ffxi_prod, force_verify, &cancel)?;
+        if force_verify {
+            // Repair mode also verifies/restores 32-bit HKLM/COM/TypeLib/DirectPlay/DX9 entries
+            // without overwriting existing user display settings.
+            let _ = crate::installer::repair_installation_registration(install);
+        }
         Ok((pol_ver, pol_files, ffxi_ver, ffxi_files))
     })();
 

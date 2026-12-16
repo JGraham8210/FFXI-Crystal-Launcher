@@ -523,7 +523,7 @@ fn linux_sibling_spawn_reuses_connected_anchor_and_handles_ashita_and_fallback()
         false,
         plan,
     );
-    assert!(res.is_none());
+    assert!(matches!(res, SiblingSpawnAttempt::Declined));
     assert!(
         !sup.has_connected_anchor_in_prefix(&install),
         "unavailable anchor must be marked ineligible for subsequent sibling spawns"
@@ -627,7 +627,11 @@ fn linux_reattach_does_not_store_win32_pid_in_child_pid() {
         assert_eq!(guard["wine-1"].wrapper, GraphicsWrapper::XIris);
         assert!(guard["wine-1"].used_ashita_cli);
     }
-    let _ = sup.stop_and_wait("wine-1", Duration::from_millis(400));
+    let _ = sup.stop_and_wait_many(
+        &["wine-1".into()],
+        || HostCommand::SignOut,
+        Duration::from_millis(400),
+    );
     fake_host.join().unwrap();
 }
 
@@ -683,8 +687,20 @@ fn attached_lsb_proxy_shuts_down_cleanly_when_host_stops() {
         host_wrapper: GraphicsWrapper::default(),
     })
     .unwrap();
-    assert!(sup.attach_lsb_proxy("lsb-1", proxy));
-    assert!(sup.stop_and_wait("lsb-1", Duration::from_millis(500)));
+    sup.hosts
+        .lock()
+        .unwrap()
+        .get_mut("lsb-1")
+        .unwrap()
+        .lsb_proxy = Some(proxy);
+    assert_eq!(
+        sup.stop_and_wait_many(
+            &["lsb-1".into()],
+            || HostCommand::SignOut,
+            Duration::from_millis(500),
+        ),
+        1
+    );
     fake_host.join().unwrap();
 
     assert!(

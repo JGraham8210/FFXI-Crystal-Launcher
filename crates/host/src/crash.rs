@@ -58,7 +58,7 @@ pub struct VaSpaceStats {
 }
 
 /// Decoded `FFXiMain` `GnNMemException` payload (`sub_101085B0`).
-#[cfg(any(test, windows))]
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GnNMemExceptionInfo {
     /// `0` = OS pool block expansion failed; `1` = sub-block allocation failed.
@@ -149,7 +149,7 @@ pub fn format_va_space_summary(stats: VaSpaceStats) -> String {
 }
 
 /// Format decoded `GnNMemException` fields into an actionable OOM diagnostic line.
-#[cfg(any(test, windows))]
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 pub fn format_gnn_mem_exception(info: &GnNMemExceptionInfo) -> String {
     let reason = match info.flag {
         0 => "pool block expansion failed",
@@ -164,7 +164,7 @@ pub fn format_gnn_mem_exception(info: &GnNMemExceptionInfo) -> String {
 
 /// Demangle common 32-bit MSVC RTTI `TypeDescriptor::name` strings
 /// (e.g., `.?AVGnNMemException@@` -> `GnNMemException`, `.?AVbad_alloc@std@@` -> `std::bad_alloc`).
-#[cfg(any(test, windows))]
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 pub fn demangle_msvc_rtti_name(raw: &str) -> String {
     let trimmed = raw.trim_matches('\0').trim();
     let body = trimmed
@@ -383,24 +383,36 @@ unsafe fn install_filter_hook_with(
     }
 }
 
-/// Hook `KERNEL32.dll!SetUnhandledExceptionFilter` in one loaded module so child CRTs/hooks
-/// chain behind `unhandled_filter` instead of replacing it.
+/// Clear any chained child `SetUnhandledExceptionFilter` pointer when `FFXiMain.dll` unloads
+/// between Keep-Signed-In cycles so a later fault can never jump into an unmapped module.
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) fn clear_child_unhandled_filter() {
+    CHILD_UNHANDLED_FILTER.store(0, Ordering::Release);
+}
+
+/// Hook `KERNEL32.dll` and `KERNELBASE.dll` `SetUnhandledExceptionFilter` in one loaded module so
+/// child CRTs/hooks chain behind `unhandled_filter` instead of replacing it.
 #[cfg(all(windows, target_arch = "x86"))]
 pub unsafe fn install_filter_hook_in_module(module: *mut std::ffi::c_void) {
     unsafe {
-        install_filter_hook_with(|h| {
-            crate::iat::patch_iat_in_module(module, "KERNEL32.dll", "SetUnhandledExceptionFilter", h)
-        });
+        for dll in ["KERNEL32.dll", "KERNELBASE.dll"] {
+            install_filter_hook_with(|h| {
+                crate::iat::patch_iat_in_module(module, dll, "SetUnhandledExceptionFilter", h)
+            });
+        }
     }
 }
 
-/// Hook `KERNEL32.dll!SetUnhandledExceptionFilter` across all currently loaded non-kernel modules.
+/// Hook `KERNEL32.dll` and `KERNELBASE.dll` `SetUnhandledExceptionFilter` across all currently
+/// loaded non-kernel modules.
 #[cfg(all(windows, target_arch = "x86"))]
 pub unsafe fn install_filter_hook_all() {
     unsafe {
-        install_filter_hook_with(|h| {
-            crate::iat::patch_iat_all_modules("KERNEL32.dll", "SetUnhandledExceptionFilter", h)
-        });
+        for dll in ["KERNEL32.dll", "KERNELBASE.dll"] {
+            install_filter_hook_with(|h| {
+                crate::iat::patch_iat_all_modules(dll, "SetUnhandledExceptionFilter", h)
+            });
+        }
     }
 }
 
@@ -787,7 +799,7 @@ unsafe fn format_exception_summary(
 
 #[cfg(windows)]
 fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) {
-    unsafe {
+    let exc_code = unsafe {
         if info.is_null() || (*info).ExceptionRecord.is_null() {
             return;
         }
@@ -795,13 +807,24 @@ fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPT
         if !is_fatal_exception_code(code) {
             return;
         }
-    }
+        code
+    };
     if REPORTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
-        let summary = unsafe { format_exception_summary(info) };
-        let dump_path = unsafe { maybe_write_minidump(info) };
+        // On stack overflow (0xC00000FD) avoid calling into dbghelp.dll which needs substantial
+        // stack space and would double-fault before IPC notification is delivered.
+        let summary = if exc_code == 0xC000_00FD {
+            "[Blame: Unknown] Unhandled STATUS_STACK_OVERFLOW (0xC00000FD)".to_string()
+        } else {
+            unsafe { format_exception_summary(info) }
+        };
+        let dump_path = if exc_code == 0xC000_00FD {
+            None
+        } else {
+            unsafe { maybe_write_minidump(info) }
+        };
         if let Some(cb) = CRASH_CALLBACK.get() {
             cb(summary, dump_path);
         }

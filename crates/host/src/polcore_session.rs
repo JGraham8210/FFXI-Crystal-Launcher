@@ -148,7 +148,7 @@ impl PolCoreSession {
             }
 
             // Initialize install-folder, language, interface, storage, and region globals
-            // in PlayOnline Viewer's exact `CPolWinApp` boot order (`app.dll.c:700433-700490`).
+            // in PlayOnline Viewer's exact `CPolWinApp` boot order.
             let non_jp: i32 = i32::from(actual_region != Region::Jp);
             let lang_code: u32 = match actual_region {
                 Region::Jp => 0,
@@ -256,29 +256,47 @@ impl PolCoreSession {
     }
 
     /// Finish an in-flight `begin_game_status_transition` RPC before entering `IFFXiEntry::GameStart`.
-    pub(crate) unsafe fn finish_game_status_transition(&mut self) {
+    pub(crate) unsafe fn finish_game_status_transition(&mut self) -> Result<(), String> {
         let Some(handle) = self.pending_game_status_handle.take() else {
-            return;
+            return Ok(());
         };
         if !self.logged_in || self.fn_table.is_null() {
-            return;
+            return Ok(());
         }
         unsafe {
             if !self.has_slot(SLOT_PUMP_CHANGE_MY_STATUS) {
-                return;
+                return Ok(());
             }
             let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 for _ in 0..4 {
-                    if pol_call!(self.fn_table, SLOT_PUMP_BACKGROUND, () -> i32) < 0
-                        || pol_call!(self.fn_table, SLOT_PUMP_CHANGE_MY_STATUS, (handle => i32) -> i32) != 0
-                    {
-                        return;
+                    let bg = pol_call!(self.fn_table, SLOT_PUMP_BACKGROUND, () -> i32);
+                    if bg < 0 {
+                        self.logged_in = false;
+                        return Err(format!(
+                            "PlayOnline session lost before GameStart: {}",
+                            describe_pol_error(bg)
+                        ));
+                    }
+                    let st = pol_call!(
+                        self.fn_table,
+                        SLOT_PUMP_CHANGE_MY_STATUS,
+                        (handle => i32) -> i32
+                    );
+                    if st < 0 {
+                        return Err(format!(
+                            "FFXI game status registration failed: {}",
+                            describe_pol_error(st)
+                        ));
+                    }
+                    if st > 0 {
+                        return Ok(());
                     }
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
+        Ok(())
     }
 
     /// Read the active handle's PlayOnline availability status (`app.dll!sub_102E1D9F`, slot 206).
@@ -415,8 +433,9 @@ impl PolCoreSession {
             return (0, String::new());
         }
         unsafe {
-            let code = pol_call!(self.fn_table, SLOT_GET_EXIT_CODE, () -> i32);
-            let ptr = pol_call!(self.fn_table, SLOT_GET_EXIT_MESSAGE, () -> *const std::ffi::c_char);
+            let code = pol_call_if!(self.fn_table, SLOT_GET_EXIT_CODE, () -> i32).unwrap_or(0);
+            let ptr = pol_call_if!(self.fn_table, SLOT_GET_EXIT_MESSAGE, () -> *const std::ffi::c_char)
+                .unwrap_or(std::ptr::null());
             let msg = if !ptr.is_null() {
                 CStr::from_ptr(ptr).to_string_lossy().trim().to_string()
             } else {

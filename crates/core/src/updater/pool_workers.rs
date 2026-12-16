@@ -1,7 +1,8 @@
 //! `POLP` disk store thread, parallel SLC/OLC decode workers, and solo depth-1 serial fallback.
 
 use super::fs_ops::clear_readonly_and_replace;
-use super::manifest::{compute_file_metrics, unescape_pol_path, PatchFileBlock};
+use super::manifest::{unescape_pol_path, FileMetrics, PatchFileBlock};
+use crate::util::open_sequential_read;
 use super::polp_wire::{
     atomic_sub_saturating, backoff_delay, parse_polp_range_reply, polp_range_request,
     PolpDownloadConfig, PolpLink, POLP_MAX_CHUNK_NET_RETRIES, POLP_MAX_RANGE,
@@ -12,13 +13,55 @@ use super::pool_state::{
     SharedPool, StoreMsg,
 };
 use super::UpdaterError;
-use crate::pol_codecs::{apply_olc_file, decode_slc_wire_file};
+use crate::pol_codecs::{apply_olc_with_metrics, decode_slc_wire_with_metrics};
 use crate::util::write_all_at;
 use std::collections::HashMap;
 use std::fs::{self};
+use std::io::Cursor;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
+
+const INLINE_MAX_WIRE_BYTES: u64 = 256 * 1024;
+const INLINE_MAX_CHUNKS: usize = 4;
+const INLINE_POOL_CAP_BYTES: usize = 32 * 1024 * 1024;
+
+struct InMemPart {
+    generation: u32,
+    buf: Vec<u8>,
+    done_mask: u8,
+    total_chunks: usize,
+}
+
+fn try_reserve_inline_bytes(counter: &std::sync::atomic::AtomicUsize, bytes: usize) -> bool {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let Some(next) = cur.checked_add(bytes) else {
+            return false;
+        };
+        if next > INLINE_POOL_CAP_BYTES {
+            return false;
+        }
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+fn release_inline_bytes(counter: &std::sync::atomic::AtomicUsize, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        let next = cur.saturating_sub(bytes);
+        match counter.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Relaxed) {
+            Ok(_) => return,
+            Err(observed) => cur = observed,
+        }
+    }
+}
 
 pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
     store_rx: Receiver<StoreMsg>,
@@ -28,12 +71,48 @@ pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
     cancel: &AtomicBool,
 ) {
     let mut open_parts: HashMap<usize, OpenPartFile> = HashMap::new();
+    let mut in_mem_parts: HashMap<usize, InMemPart> = HashMap::new();
 
     while let Ok(msg) = store_rx.recv() {
         if cancel.load(Ordering::Relaxed) || shared.is_aborted() {
             continue;
         }
         let job_id = msg.job_id;
+
+        // Fast path: continue an already-buffered small in-memory file.
+        if let Some(mem) = in_mem_parts.get_mut(&job_id) {
+            if mem.generation != msg.generation {
+                release_inline_bytes(&shared.inline_bytes, mem.buf.len());
+                in_mem_parts.remove(&job_id);
+            } else {
+                let start = msg.offset as usize;
+                let end = start.saturating_add(msg.data.len());
+                if end > mem.buf.len() || msg.chunk_idx >= mem.total_chunks {
+                    shared.fail_fatal(format!("chunk offset out of bounds for job {job_id}"));
+                    continue;
+                }
+                mem.buf[start..end].copy_from_slice(&msg.data);
+                mem.done_mask |= 1u8 << msg.chunk_idx;
+                let full_mask = (1u8 << mem.total_chunks) - 1;
+                if mem.done_mask == full_mask
+                    && let Some(finished) = in_mem_parts.remove(&job_id)
+                {
+                    let len = finished.buf.len();
+                    if decode_tx
+                        .send(DecodeTask {
+                            job_id,
+                            generation: finished.generation,
+                            inline_wire: Some(finished.buf),
+                        })
+                        .is_err()
+                    {
+                        release_inline_bytes(&shared.inline_bytes, len);
+                    }
+                }
+                continue;
+            }
+        }
+
         if let std::collections::hash_map::Entry::Vacant(vacant) = open_parts.entry(job_id) {
             let meta = {
                 let Ok(guard) = shared.jobs[job_id].lock() else {
@@ -47,13 +126,70 @@ pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                     guard.state_path.clone(),
                     guard.remote_path.clone(),
                     guard.wire_size,
+                    guard.total_chunks,
                     guard.display_name.clone(),
                 )
             };
-            let (tmp_path, state_path, remote_path, wire_size, display_name) = meta;
+            let (tmp_path, state_path, remote_path, wire_size, total_chunks, display_name) = meta;
+
+            // Bypass `.tmp` on disk entirely for small files (<= 256 KiB / <= 4 chunks) that have
+            // no prior on-disk resume state — avoids thousands of NTFS create/close/Defender scans.
+            let has_resume = msg.generation == 0 && initial_resumes.contains_key(&job_id);
+            if !has_resume
+                && wire_size <= INLINE_MAX_WIRE_BYTES
+                && (1..=INLINE_MAX_CHUNKS).contains(&total_chunks)
+                && try_reserve_inline_bytes(&shared.inline_bytes, wire_size as usize)
+            {
+                let reserved = wire_size as usize;
+                if total_chunks == 1 {
+                    if msg.offset == 0 && msg.data.len() == reserved {
+                        if decode_tx
+                            .send(DecodeTask {
+                                job_id,
+                                generation: msg.generation,
+                                inline_wire: Some(msg.data),
+                            })
+                            .is_err()
+                        {
+                            release_inline_bytes(&shared.inline_bytes, reserved);
+                        }
+                    } else {
+                        release_inline_bytes(&shared.inline_bytes, reserved);
+                        shared.fail_fatal(format!(
+                            "single-chunk wire size mismatch for job {job_id} (offset={}, got {}, expected {reserved})",
+                            msg.offset,
+                            msg.data.len()
+                        ));
+                    }
+                    continue;
+                }
+                let start = msg.offset as usize;
+                let end = start.saturating_add(msg.data.len());
+                if end > reserved || msg.chunk_idx >= total_chunks {
+                    release_inline_bytes(&shared.inline_bytes, reserved);
+                    shared.fail_fatal(format!("chunk offset out of bounds for job {job_id}"));
+                    continue;
+                }
+                let mut buf = vec![0u8; reserved];
+                buf[start..end].copy_from_slice(&msg.data);
+                in_mem_parts.insert(
+                    job_id,
+                    InMemPart {
+                        generation: msg.generation,
+                        buf,
+                        done_mask: 1u8 << msg.chunk_idx,
+                        total_chunks,
+                    },
+                );
+                continue;
+            }
+
             let open_res = (|| -> std::io::Result<OpenPartFile> {
+                crate::util::reject_ancestor_symlinks(&tmp_path)?;
+                crate::util::reject_if_symlink(&state_path)?;
                 if let Some(parent) = tmp_path.parent() {
                     fs::create_dir_all(parent)?;
+                    crate::util::reject_if_symlink(parent)?;
                 }
                 let resumed = if msg.generation == 0 {
                     initial_resumes
@@ -62,6 +198,7 @@ pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
                 } else {
                     None
                 };
+                crate::util::reject_if_symlink(&tmp_path)?;
                 let file = fs::OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -129,9 +266,16 @@ pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
         if complete && let Some(part) = open_parts.remove(&job_id) {
             let state_path = part.state_path;
             let generation = part.generation;
+            let had_state = part.resume.total_chunks >= POLP_MIN_RESUME_CHUNKS;
             drop(part.file);
-            let _ = fs::remove_file(&state_path);
-            let _ = decode_tx.send(DecodeTask { job_id, generation });
+            if had_state {
+                let _ = fs::remove_file(&state_path);
+            }
+            let _ = decode_tx.send(DecodeTask {
+                job_id,
+                generation,
+                inline_wire: None,
+            });
         }
     }
 
@@ -165,6 +309,21 @@ pub(super) fn run_decode_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
         let Some(task) = task else {
             break;
         };
+        let inline_wire = task.inline_wire;
+        let inline_len = inline_wire.as_ref().map_or(0, Vec::len);
+        struct InlineRelease<'a> {
+            counter: &'a std::sync::atomic::AtomicUsize,
+            bytes: usize,
+        }
+        impl Drop for InlineRelease<'_> {
+            fn drop(&mut self) {
+                release_inline_bytes(self.counter, self.bytes);
+            }
+        }
+        let _inline_release = InlineRelease {
+            counter: &shared.inline_bytes,
+            bytes: inline_len,
+        };
         if cancel.load(Ordering::Relaxed) || shared.is_aborted() {
             continue;
         }
@@ -180,45 +339,90 @@ pub(super) fn run_decode_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
         };
 
         let block = &manifest[snapshot.manifest_idx];
-        let decode_res: Result<(), UpdaterError> = if snapshot.direct {
-            let latest = block.latest();
-            decode_slc_wire_file(&snapshot.tmp_path, &snapshot.tmp2_path, latest.sig.len, cancel)
-                .map_err(UpdaterError::from)
-                .and_then(|_| {
-                    let _ = fs::remove_file(&snapshot.tmp_path);
-                    let actual = compute_file_metrics(&snapshot.tmp2_path)?;
-                    if actual != latest.sig {
-                        let _ = fs::remove_file(&snapshot.tmp2_path);
-                        return Err(UpdaterError::Protocol(format!(
-                            "'{}' failed integrity check after download",
-                            snapshot.display_name
-                        )));
+        let decode_res: Result<(), UpdaterError> = (|| {
+            crate::util::reject_ancestor_symlinks(&snapshot.tmp2_path)?;
+            crate::util::reject_if_symlink(&snapshot.tmp3_path)?;
+            if let Some(parent) = snapshot.tmp2_path.parent() {
+                fs::create_dir_all(parent)?;
+                crate::util::reject_if_symlink(parent)?;
+            }
+            if snapshot.direct {
+                let latest = block.latest();
+                let (len, signed_sum, md5_word) = match inline_wire.as_deref() {
+                    Some(bytes) => decode_slc_wire_with_metrics(
+                        Cursor::new(bytes),
+                        &snapshot.tmp2_path,
+                        latest.sig.len,
+                        cancel,
+                    )?,
+                    None => {
+                        let res = decode_slc_wire_with_metrics(
+                            open_sequential_read(&snapshot.tmp_path)?,
+                            &snapshot.tmp2_path,
+                            latest.sig.len,
+                            cancel,
+                        );
+                        let _ = fs::remove_file(&snapshot.tmp_path);
+                        res?
                     }
-                    Ok(())
-                })
-        } else {
-            let step = &block.lines[snapshot.step_idx];
-            let base = if snapshot.base_from_tmp2 {
-                &snapshot.tmp2_path
+                };
+                let actual = FileMetrics {
+                    len,
+                    signed_sum,
+                    md5_word,
+                };
+                if actual != latest.sig {
+                    let _ = fs::remove_file(&snapshot.tmp2_path);
+                    return Err(UpdaterError::Protocol(format!(
+                        "'{}' failed integrity check after download",
+                        snapshot.display_name
+                    )));
+                }
+                Ok(())
             } else {
-                &snapshot.target_path
-            };
-            apply_olc_file(&snapshot.tmp_path, base, &snapshot.tmp3_path, step.sig.len, cancel)
-                .map_err(UpdaterError::from)
-                .and_then(|_| {
-                    let _ = fs::remove_file(&snapshot.tmp_path);
-                    clear_readonly_and_replace(&snapshot.tmp3_path, &snapshot.tmp2_path)?;
-                    let actual = compute_file_metrics(&snapshot.tmp2_path)?;
-                    if actual != step.sig {
-                        let _ = fs::remove_file(&snapshot.tmp2_path);
-                        return Err(UpdaterError::Protocol(format!(
-                            "'{}' failed integrity check after delta step",
-                            snapshot.display_name
-                        )));
+                let step = &block.lines[snapshot.step_idx];
+                let base = if snapshot.base_from_tmp2 {
+                    &snapshot.tmp2_path
+                } else {
+                    &snapshot.target_path
+                };
+                let (len, signed_sum, md5_word) = match inline_wire.as_deref() {
+                    Some(bytes) => apply_olc_with_metrics(
+                        Cursor::new(bytes),
+                        base,
+                        &snapshot.tmp3_path,
+                        step.sig.len,
+                        cancel,
+                    )?,
+                    None => {
+                        let res = apply_olc_with_metrics(
+                            open_sequential_read(&snapshot.tmp_path)?,
+                            base,
+                            &snapshot.tmp3_path,
+                            step.sig.len,
+                            cancel,
+                        );
+                        let _ = fs::remove_file(&snapshot.tmp_path);
+                        res?
                     }
-                    Ok(())
-                })
-        };
+                };
+                let actual = FileMetrics {
+                    len,
+                    signed_sum,
+                    md5_word,
+                };
+                if actual != step.sig {
+                    let _ = fs::remove_file(&snapshot.tmp3_path);
+                    let _ = fs::remove_file(&snapshot.tmp2_path);
+                    return Err(UpdaterError::Protocol(format!(
+                        "'{}' failed integrity check after delta step",
+                        snapshot.display_name
+                    )));
+                }
+                clear_readonly_and_replace(&snapshot.tmp3_path, &snapshot.tmp2_path)?;
+                Ok(())
+            }
+        })();
 
         if cancel.load(Ordering::Relaxed) {
             let _ = fs::remove_file(&snapshot.tmp_path);

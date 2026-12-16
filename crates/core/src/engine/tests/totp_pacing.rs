@@ -360,11 +360,12 @@ fn boundary_arrival_stale_events_double_slot_wake_and_auto_presign_toggle() {
     let port2 = listener2.local_addr().unwrap().port();
     let tok2 = [0xa2u8; 32];
     let hex2 = crystal_ipc::encode_token_hex(&tok2);
+    let (tx2_done, rx2_done) = std::sync::mpsc::channel::<()>();
     let mock2 = std::thread::spawn(move || {
         let (mut s, _) = listener2.accept().unwrap();
         crystal_ipc::accept_server_handshake(&mut s, &tok2).unwrap();
         crystal_ipc::write_frame(&mut s, &HostEvent::ReadyForSqexAuth).unwrap();
-        std::thread::sleep(Duration::from_millis(80));
+        let _ = rx2_done.recv_timeout(Duration::from_secs(2));
     });
     reattach_mock(&engine, "box-2", "Box 2", port2, &hex2);
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -376,6 +377,7 @@ fn boundary_arrival_stale_events_double_slot_wake_and_auto_presign_toggle() {
     assert_eq!(engine.pending_deferred_sqex_auth[0].0, "box-1");
     assert_eq!(engine.pending_deferred_sqex_auth[1].0, "box-2");
     let _ = tx1_done.send(());
+    let _ = tx2_done.send(());
     mock1.join().unwrap();
     mock2.join().unwrap();
 

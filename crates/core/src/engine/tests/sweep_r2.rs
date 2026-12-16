@@ -1,4 +1,4 @@
-use super::super::import_merge::seed_starter_workspace;
+use super::seed_starter_workspace;
 use super::super::types::HookUpdateMsg;
 use super::*;
 use crate::config::{AccountGroup, Installation};
@@ -55,8 +55,11 @@ fn dead_signed_in_and_warm_standby_hosts_fall_back_to_cold_launch_and_presign() 
     engine.config.accounts[0].pol_id = "ABCD1234".into();
     engine.config.accounts[0].hook = HookLayer::Vanilla;
     let inst_wrapper = engine.config.installations[0].wrapper;
-    // Use Native wrapper so `resolve_wrapper_host_or_fail` succeeds without requiring staged dgVoodoo/XIris DLLs.
+    // Use isolated non-existent dirs + Native wrapper so live host installs never gate pre-sign-in.
+    engine.config.installations[0].ffxi_dir = dir.join("FFXI").to_string_lossy().into_owned();
+    engine.config.installations[0].pol_dir = dir.join("POL").to_string_lossy().into_owned();
     engine.config.installations[0].wrapper = GraphicsWrapper::Native;
+    engine.refresh_fs_probe_cache();
     engine.vault.set(
         "acct-1",
         make_creds("hero_se", "SePass123", "PolPass123", Some("JBSWY3DPEHPK3PXP")),

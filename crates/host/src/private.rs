@@ -65,76 +65,7 @@ mod runtime {
     pub const CHAR_SLOT_TABLE_COUNT: usize = 16;
     pub const IXFF_0X20_ENTRY_BYTES: usize = 140;
 
-    const MD5_SHIFTS: [u32; 64] = [
-        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
-        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
-        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
-        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
-    ];
-
-    const MD5_K: [u32; 64] = [
-        0xD76AA478, 0xE8C7B756, 0x242070DB, 0xC1BDCEEE, 0xF57C0FAF, 0x4787C62A, 0xA8304613, 0xFD469501,
-        0x698098D8, 0x8B44F7AF, 0xFFFF5BB1, 0x895CD7BE, 0x6B901122, 0xFD987193, 0xA679438E, 0x49B40821,
-        0xF61E2562, 0xC040B340, 0x265E5A51, 0xE9B6C7AA, 0xD62F105D, 0x02441453, 0xD8A1E681, 0xE7D3FBC8,
-        0x21E1CDE6, 0xC33707D6, 0xF4D50D87, 0x455A14ED, 0xA9E3E905, 0xFCEFA3F8, 0x676F02D9, 0x8D2A4C8A,
-        0xFFFA3942, 0x8771F681, 0x6D9D6122, 0xFDE5380C, 0xA4BEEA44, 0x4BDECFA9, 0xF6BB4B60, 0xBEBFBC70,
-        0x289B7EC6, 0xEAA127FA, 0xD4EF3085, 0x04881D05, 0xD9D4D039, 0xE6DB99E5, 0x1FA27CF8, 0xC4AC5665,
-        0xF4292244, 0x432AFF97, 0xAB9423A7, 0xFC93A039, 0x655B59C3, 0x8F0CCC92, 0xFFEFF47D, 0x85845DD1,
-        0x6FA87E4F, 0xFE2CE6E0, 0xA3014314, 0x4E0811A1, 0xF7537E82, 0xBD3AF235, 0x2AD7D2BB, 0xEB86D391,
-    ];
-
-    fn md5_compress(state: &mut [u32; 4], block: &[u8; 64]) {
-        let mut m = [0u32; 16];
-        for (i, word) in m.iter_mut().enumerate() {
-            let off = i * 4;
-            *word = u32::from_le_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
-        }
-        let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
-        for i in 0..64 {
-            let (f, g) = match i {
-                0..=15 => ((b & c) | (!b & d), i),
-                16..=31 => ((d & b) | (!d & c), (5 * i + 1) & 15),
-                32..=47 => (b ^ c ^ d, (3 * i + 5) & 15),
-                _ => (c ^ (b | !d), (7 * i) & 15),
-            };
-            let next_b = b.wrapping_add(
-                a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g]).rotate_left(MD5_SHIFTS[i]),
-            );
-            (a, d, c, b) = (d, c, b, next_b);
-        }
-        for word in &mut m {
-            unsafe { std::ptr::write_volatile(word, 0) };
-        }
-        for (dst, add) in state.iter_mut().zip([a, b, c, d]) {
-            *dst = dst.wrapping_add(add);
-        }
-    }
-
-    /// Pure-Rust RFC 1321 MD5 digest (`MD5(session_hash)` drives `polcore` Slot 1003 -> `xi_map` Blowfish key).
-    pub fn md5(data: &[u8]) -> [u8; 16] {
-        let mut state: [u32; 4] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476];
-        let bit_len = (data.len() as u64).wrapping_mul(8);
-        let (blocks, rem) = data.as_chunks::<64>();
-        for block in blocks {
-            md5_compress(&mut state, block);
-        }
-        let mut tail = [0u8; 64];
-        tail[..rem.len()].copy_from_slice(rem);
-        tail[rem.len()] = 0x80;
-        if rem.len() >= 56 {
-            md5_compress(&mut state, &tail);
-            tail.fill(0);
-        }
-        tail[56..64].copy_from_slice(&bit_len.to_le_bytes());
-        md5_compress(&mut state, &tail);
-        zeroize_byte_slice(&mut tail);
-
-        let mut out = [0u8; 16];
-        for (i, word) in state.iter().enumerate() {
-            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
-        }
-        out
-    }
+    pub use crystal_ipc::md5_digest as md5;
 
     /// Disposition for `WS2_32!gethostbyname` during a private-server session.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,9 +89,8 @@ mod runtime {
         }
     }
 
-    /// Parse an inbound `IXFF` `0x20` character-list frame (`FFXiMain!sub_10116F30:227011`) and
-    /// populate up to 16 104-byte `polcore` Slot 177 character content-ID records (`sub_100EFEE0` /
-    /// `sub_100EE2A0:194169` with handle-linked bit 15 = `0x8000` set).
+    /// Parse an inbound `IXFF` `0x20` character-list frame and populate up to 16 104-byte
+    /// `polcore` Slot 177 character content-ID records (with handle-linked bit 15 = `0x8000` set).
     pub fn parse_ixff_0x20_char_slots(
         pkt: &[u8],
         out: &mut [[u8; CHAR_SLOT_RECORD_BYTES]; CHAR_SLOT_TABLE_COUNT],

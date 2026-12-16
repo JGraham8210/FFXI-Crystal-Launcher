@@ -214,12 +214,12 @@ pub enum EngineAction {
     TogglePickAll,
     SelectAccountsFilter(AccountSelectionFilter),
     SelectAccountsFilterAdd(AccountSelectionFilter),
-    SelectAccountRange { from: usize, to: usize },
     SetAccountCheckedRange { from: usize, to: usize, checked: bool },
     SaveAccountGroup(String),
     RenameAccountGroup { group_id: String, new_name: String },
     ApplyAccountGroup(String),
     ApplyAccountGroupAdd(String),
+    LaunchAccountGroup(String),
     DeleteAccountGroup(String),
     CycleAccountEco(usize),
     SetAccountEco { idx: usize, mode: EcoMode },
@@ -250,7 +250,6 @@ pub enum EngineAction {
     ResetAccountSoundDefaults(usize),
     SetAccountPortrait { idx: usize, portrait: Option<String> },
     SetAccountWindowMode { idx: usize, mode: u32 },
-    SetAccountWindowPos { idx: usize, pos: Option<(i32, i32)> },
     SetAccountDword { idx: usize, key: String, value: u32 },
     SetInstallWrapper { install_id: String, wrapper: GraphicsWrapper },
     SetCustomGameDir(PathBuf),
@@ -283,7 +282,6 @@ pub enum EngineAction {
     RestoreBackup(String),
     AddAccount(Box<AccountProfile>),
     AddStarterRetailAccount,
-    AddStarterPrivateAccount,
     VerifyInstall(String),
     CheckRetailUpdates,
     UpdateInstall {
@@ -493,7 +491,6 @@ pub struct LastUpdateResult {
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub settings: AppSettings,
-    pub greeting: &'static str,
     pub clock: VanaClock,
     pub accounts: Vec<AccountView>,
     pub groups: Vec<AccountGroup>,
@@ -510,7 +507,6 @@ pub struct AppSnapshot {
     pub picked_hook_label: &'static str,
     pub social: SocialSnapshot,
     pub news: Vec<NewsItem>,
-    pub total_news_count: usize,
     pub news_filter: NewsFilter,
     pub news_is_live: bool,
     pub news_loading: bool,
@@ -571,6 +567,7 @@ pub(super) struct PendingPresign {
     pub(super) idx: usize,
     pub(super) due: Instant,
     pub(super) auto_presign: bool,
+    pub(super) anchor_wait_started: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -583,6 +580,7 @@ pub(super) struct LiveSession {
     pub(super) pre_signing_in: bool,
     pub(super) pending_start_after_signin: bool,
     pub(super) bootstrapped_with_ashita: bool,
+    pub(super) attached_hook: Option<(HookLayer, Option<String>)>,
     pub(super) host_wrapper: GraphicsWrapper,
     pub(super) telemetry: Telemetry,
     pub(super) started_at: Option<Instant>,
@@ -593,6 +591,8 @@ pub(super) struct LiveSession {
     pub(super) logged_d3d_milestone: bool,
     pub(super) shutdown_requested: bool,
     pub(super) auto_relaunch_times: Vec<Instant>,
+    pub(super) consecutive_auth_failures: u8,
+    pub(super) disconnect_backoff_streak: u8,
     pub(super) pending_window_rect: Option<(i32, i32, u32, u32)>,
     pub(super) last_wayland_remember_poll: Option<Instant>,
     pub(super) reattach_port: Option<u16>,
@@ -619,6 +619,8 @@ impl LiveSession {
             launch_mode_tag: self.launch_mode_tag,
             shutdown_requested: self.shutdown_requested,
             auto_relaunch_times: std::mem::take(&mut self.auto_relaunch_times),
+            consecutive_auth_failures: self.consecutive_auth_failures,
+            disconnect_backoff_streak: self.disconnect_backoff_streak,
             ..Self::default()
         };
     }
@@ -635,6 +637,7 @@ impl Default for LiveSession {
             pre_signing_in: false,
             pending_start_after_signin: false,
             bootstrapped_with_ashita: false,
+            attached_hook: None,
             host_wrapper: GraphicsWrapper::Native,
             telemetry: Telemetry::default(),
             started_at: None,
@@ -645,6 +648,8 @@ impl Default for LiveSession {
             logged_d3d_milestone: false,
             shutdown_requested: false,
             auto_relaunch_times: Vec::new(),
+            consecutive_auth_failures: 0,
+            disconnect_backoff_streak: 0,
             pending_window_rect: None,
             last_wayland_remember_poll: None,
             reattach_port: None,

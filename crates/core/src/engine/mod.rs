@@ -47,7 +47,7 @@ use crate::discovery::{
     detect_linux_compositor, discover_ashita_inis, discover_environment_with_hints,
     discover_monitors, discover_windower_profiles,
     has_polcore_dll, probe_pol_dir, probe_system_health, DiscoveredEnvironment, GameCompatReport, LinuxCompositor,
-    MonitorInfo, SystemHealth,
+    MonitorInfo, SystemHealth, WaylandWindowTarget,
 };
 use crate::game_settings::{self, GameSettingsBackup};
 use crate::graphics::{self, DgVoodooProgress, XIrisAddonStatus, XIrisUpdateState};
@@ -79,6 +79,20 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::Instant;
+
+pub(super) enum CompositorFocusReq {
+    Compositor {
+        comp: LinuxCompositor,
+        monitors: Vec<MonitorInfo>,
+        all_names: Vec<String>,
+    },
+    X11Active,
+}
+
+pub(super) enum CompositorFocusProbe {
+    Compositor(Option<Vec<WaylandWindowTarget>>),
+    X11Active(Option<u32>),
+}
 
 /// UI-agnostic Crystal V2 Engine.
 ///
@@ -113,6 +127,11 @@ pub struct Engine {
     pub(super) test_clock_unix_ms: Option<u64>,
     pending_wayland_arranges: Vec<(usize, Instant)>,
     last_compositor_focus_poll: Instant,
+    compositor_focus_req_tx: Option<Sender<CompositorFocusReq>>,
+    compositor_focus_tx: Sender<CompositorFocusProbe>,
+    compositor_focus_rx: Receiver<CompositorFocusProbe>,
+    compositor_focus_in_flight: bool,
+    compositor_focus_force_pending: bool,
     last_external_window_poll: Instant,
     update_job: Option<UpdateJobProgress>,
     last_update_result: Option<LastUpdateResult>,
@@ -503,6 +522,7 @@ impl Engine {
         let (release_tx, release_rx) = mpsc::channel();
         let (release_apply_tx, release_apply_rx) = mpsc::channel();
         let (prereq_tx, prereq_rx) = mpsc::channel();
+        let (compositor_focus_tx, compositor_focus_rx) = mpsc::channel();
         let (discord_tx, discord_rx) = mpsc::channel();
         let discord_worker =
             DiscordRpcWorker::spawn(DEFAULT_DISCORD_APP_ID, discord_tx, logs.clone());
@@ -544,6 +564,11 @@ impl Engine {
             test_clock_unix_ms: None,
             pending_wayland_arranges: Vec::new(),
             last_compositor_focus_poll: Instant::now(),
+            compositor_focus_req_tx: None,
+            compositor_focus_tx,
+            compositor_focus_rx,
+            compositor_focus_in_flight: false,
+            compositor_focus_force_pending: false,
             last_external_window_poll: Instant::now(),
             update_job: None,
             last_update_result: None,

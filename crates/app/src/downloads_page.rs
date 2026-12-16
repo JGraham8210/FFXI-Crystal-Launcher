@@ -128,8 +128,13 @@ pub fn render_downloads_page(
                     } else {
                         String::new()
                     };
-                    let cancel = (ij.active && ij.stage != InstallStage::RunningSetup).then(|| {
-                        action_btn("dl-cancel-install-job", t("× Pause"), false, theme, cx.listener(|this, _, _, cx| {
+                    let cancel = ij.active.then(|| {
+                        let label = if ij.stage == InstallStage::RunningSetup {
+                            t("× Cancel")
+                        } else {
+                            t("× Pause")
+                        };
+                        action_btn("dl-cancel-install-job", label, false, theme, cx.listener(|this, _, _, cx| {
                             this.dispatch(EngineAction::CancelInstallJob, cx);
                         }))
                     });
@@ -435,25 +440,41 @@ pub fn render_downloads_page(
                                         ),
                                 ),
                         )
-                        .child(dl_folder_row(
-                            DlFolderProps {
-                                slug: "inst",
-                                label: t("Installer folder"),
-                                path_display: installer_dir,
-                                has_custom: snap.settings.installer_dir.is_some(),
-                            },
-                            theme,
-                            cx.listener(|this, _, _, cx| this.dispatch(EngineAction::SetInstallerDir(None), cx)),
-                            cx.listener(|_, _, _, cx| {
-                                spawn_path_picker(false, true, t("Choose installer download folder"), cx, |app, dir, cx| {
-                                    app.dispatch(EngineAction::SetInstallerDir(Some(dir.to_string_lossy().into_owned())), cx);
-                                });
-                            }),
-                            move |_, _, cx| {
-                                let _ = std::fs::create_dir_all(&installer_dir_open);
-                                open_folder_in_system(&installer_dir_open, cx);
-                            },
-                        ))
+                        .child({
+                            let expected_parts = inst_status.parts_expected.max(1);
+                            let has_local = inst_status.setup_exe.is_some()
+                                || (inst_status.is_fxpk_format && inst_status.parts_downloaded >= expected_parts);
+                            let install_desc: SharedString = if has_local {
+                                t("Uses your downloaded local files and patches to the latest version.").into()
+                            } else {
+                                t("Streams official Square Enix files and patches to the latest version (~15 GB free).").into()
+                            };
+                            let install_btn = t(if inst_busy && install_job.is_some_and(|j| j.stage == InstallStage::RunningSetup) {
+                                "Installing…"
+                            } else {
+                                "▶ Install FFXI"
+                            });
+                            hbetween(12.0)
+                                .p(px(12.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(theme.line)
+                                .bg(theme.field)
+                                .child(
+                                    vstack(2.0)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(bold_txt(13.5, theme.ink, t("Install & patch FFXI")))
+                                        .child(txt(12.0, theme.sub, install_desc)),
+                                )
+                                .child(
+                                    action_btn("dl-step-3", install_btn, true, theme, cx.listener(|this, _, _, cx| {
+                                        this.dispatch(EngineAction::StartRunOfficialSetup, cx);
+                                    }))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap(),
+                                )
+                        })
                         .when_some(inst_status.linux_prefix.clone(), |el, pfx| {
                             let pfx_display = redact_user_path(&pfx.to_string_lossy(), privacy_on);
                             el.child(dl_folder_row(
@@ -476,6 +497,26 @@ pub fn render_downloads_page(
                                 },
                             ))
                         })
+                        .child(txt(11.5, theme.faint, t("Offline archive (optional)")).pt(px(2.0)))
+                        .child(dl_folder_row(
+                            DlFolderProps {
+                                slug: "inst",
+                                label: t("Installer folder"),
+                                path_display: installer_dir,
+                                has_custom: snap.settings.installer_dir.is_some(),
+                            },
+                            theme,
+                            cx.listener(|this, _, _, cx| this.dispatch(EngineAction::SetInstallerDir(None), cx)),
+                            cx.listener(|_, _, _, cx| {
+                                spawn_path_picker(false, true, t("Choose installer download folder"), cx, |app, dir, cx| {
+                                    app.dispatch(EngineAction::SetInstallerDir(Some(dir.to_string_lossy().into_owned())), cx);
+                                });
+                            }),
+                            move |_, _, cx| {
+                                let _ = std::fs::create_dir_all(&installer_dir_open);
+                                open_folder_in_system(&installer_dir_open, cx);
+                            },
+                        ))
                         .child({
                             let expected_parts = inst_status.parts_expected.max(1);
                             let step1_desc = if inst_status.parts_downloaded >= expected_parts {
@@ -546,21 +587,6 @@ pub fn render_downloads_page(
                             });
                             install_step_row("2", t("Extract"), step2_desc, "dl-step-2", step2_btn, theme, cx.listener(|this, _, _, cx| {
                                 this.dispatch(EngineAction::StartExtractOfficialInstaller, cx);
-                            }))
-                        })
-                        .child({
-                            let step3_desc = if let Some(ref prefix) = inst_status.linux_prefix {
-                                fmt::step3_dxvk_prefix(&redact_user_path(&prefix.to_string_lossy(), privacy_on))
-                            } else {
-                                t("Select PlayOnline Viewer and FINAL FANTASY XI.").into()
-                            };
-                            let step3_btn = t(if inst_busy && install_job.is_some_and(|j| j.stage == InstallStage::RunningSetup) {
-                                "Running…"
-                            } else {
-                                "▶ Run setup"
-                            });
-                            install_step_row("3", t("Run official setup"), step3_desc, "dl-step-3", step3_btn, theme, cx.listener(|this, _, _, cx| {
-                                this.dispatch(EngineAction::StartRunOfficialSetup, cx);
                             }))
                         }),
                 ),

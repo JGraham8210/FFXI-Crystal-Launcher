@@ -142,7 +142,6 @@ pub struct WindowerManifest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WindowerUpdatePlan {
     pub windower_dir: PathBuf,
-    pub hook_version_local: Option<String>,
     pub hook_version_remote: String,
     pub update_hook: bool,
     pub launcher_version_remote: String,

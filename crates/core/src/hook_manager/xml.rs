@@ -55,15 +55,7 @@ pub fn strip_xml_comments(xml: &str) -> String {
 }
 
 pub(crate) fn decode_xml_entities(raw: &str) -> String {
-    let decoded = raw
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&#39;", "'")
-        .replace("&#34;", "\"")
-        .replace("&amp;", "&");
-    sanitize_meta_text(&decoded)
+    sanitize_meta_text(&crate::news::decode_xml_entities(raw))
 }
 
 pub(super) fn escape_xml(raw: &str) -> String {

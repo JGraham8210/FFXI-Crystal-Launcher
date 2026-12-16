@@ -20,7 +20,7 @@ fn add_lsb_test_account(
     view_port: u16,
     tls: bool,
 ) -> String {
-    if engine.config.installations.is_empty() {
+    if !engine.config.installations.iter().any(|i| i.id == "lsb-inst") {
         engine.config.installations.push(Installation {
             id: "lsb-inst".into(),
             name: "Private FFXI".into(),
@@ -33,7 +33,7 @@ fn add_lsb_test_account(
             proton_path: None,
         });
     }
-    let inst_id = engine.config.installations[0].id.clone();
+    let inst_id = "lsb-inst".to_string();
     let acc_id = "lsb-acc-1".to_string();
     engine.dispatch(EngineAction::AddAccount(Box::new(AccountProfile {
         id: acc_id.clone(),

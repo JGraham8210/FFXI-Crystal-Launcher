@@ -137,21 +137,9 @@ impl VanaClock {
         format!("{:02}:{:02}", self.hour, self.minute)
     }
 
-    pub fn moon_string(&self) -> String {
-        format!("{} {}%", self.moon_name, self.moon_percent)
-    }
-
     pub fn earth_time_string(&self) -> String {
         chrono::Local::now().format("%H:%M").to_string()
     }
-}
-
-/// Skyline greeting shown over Vana'diel's sky on Home.
-pub fn local_greeting() -> &'static str {
-    crate::locale::phrase(
-        "Welcome back to Vana'diel.",
-        "お帰りなさい、ヴァナ・ディールへ。",
-    )
 }
 
 #[cfg(test)]

@@ -205,9 +205,13 @@ unsafe fn cstr_matches_bounded(
     }
 }
 
+static IAT_PROTECT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Temporarily mark a pointer-sized slot writable (preserving `PAGE_EXECUTE_*`), run `write`,
-/// and restore its prior page protection.
+/// and restore its prior page protection under a global mutex so concurrent `LoadLibrary` hooks
+/// on the same 4 KiB page cannot restore `PAGE_READONLY` mid-write.
 unsafe fn with_writable_slot<R>(slot: *mut usize, write: impl FnOnce() -> R) -> Option<R> {
+    let _guard = IAT_PROTECT_LOCK.lock().ok();
     unsafe {
         let mut mbi: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
         let got = VirtualQuery(
@@ -388,9 +392,9 @@ pub unsafe fn patch_iat_in_module(
                         && name_ptr_rva < image_size
                         && cstr_matches_bounded(base.add(name_ptr_rva), end_ptr, fn_name, false)
                         && let Some(prev) = overwrite_ptr_slot(iat, replacement)
+                        && found.is_none()
                     {
                         found = Some(prev);
-                        return true;
                     }
                     ilt = ilt.add(1);
                     iat = iat.add(1);

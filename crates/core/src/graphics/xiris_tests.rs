@@ -3,21 +3,11 @@ use super::xiris_install::*;
 use super::*;
 
     
+    use super::tests::fake_pe_bytes_tagged;
     use crate::util::TestDir;
 
     fn fake_pe_bytes() -> Vec<u8> {
         fake_pe_bytes_tagged(b"")
-    }
-
-    fn fake_pe_bytes_tagged(tag: &[u8]) -> Vec<u8> {
-        let mut buf = vec![0u8; 0x90];
-        buf[0] = b'M';
-        buf[1] = b'Z';
-        let copy_len = tag.len().min(0x38);
-        buf[2..2 + copy_len].copy_from_slice(&tag[..copy_len]);
-        buf[0x3c..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
-        buf
     }
 
     #[test]

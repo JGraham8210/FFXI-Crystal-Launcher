@@ -10,7 +10,7 @@ mod legacy_forest;
 mod legacy_v1;
 mod legacy_v1_parse;
 #[cfg(test)]
-mod legacy_v1_tests;
+pub(crate) mod legacy_v1_tests;
 mod pol_member;
 #[cfg(test)]
 mod pol_member_tests;

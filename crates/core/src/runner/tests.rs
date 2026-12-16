@@ -384,7 +384,7 @@ fn linux_perf_env_sets_ntsync_laa_dxvk_cache_and_gates_dxvk_config_file() {
             ("PROTON_USE_NTSYNC", "1".into()),
             ("WINE_NTSYNC", "1".into()),
             ("WINE_LARGE_ADDRESS_AWARE", "1".into()),
-            ("DXVK_STATE_CACHE_PATH", "/tmp/crystal-data/cache/dxvk".into()),
+            ("DXVK_STATE_CACHE_PATH", data_dir.join("cache").join("dxvk").to_string_lossy().into_owned()),
             ("DXVK_CONFIG_FILE", "/tmp/crystal-data/graphics/dxvk.conf".into()),
         ]
     );
@@ -484,7 +484,11 @@ fn sibling_launch_plan_handles_pol_and_linux_ashita_without_trampoline_and_trans
     )
     .unwrap();
     assert!(!direct.used_ashita_cli);
-    assert!(direct.exe.starts_with("Z:\\") && direct.exe.ends_with("\\pol.exe"));
+    assert!(
+        (direct.exe.starts_with("Z:\\")
+            || (cfg!(windows) && direct.exe.as_bytes().get(1) == Some(&b':')))
+            && direct.exe.ends_with("\\pol.exe")
+    );
     assert!(direct.args.is_empty());
     assert!(direct.env.iter().any(|(k, v)| k == ENV_IPC_ADDR && v == "127.0.0.1:41234"));
     assert!(direct.env.iter().any(|(k, v)| k == ENV_IPC_TOKEN && v == "deadbeef"));
@@ -509,8 +513,13 @@ fn sibling_launch_plan_handles_pol_and_linux_ashita_without_trampoline_and_trans
     )
     .unwrap();
     assert!(ash.used_ashita_cli);
-    assert_eq!(ash.exe, r"C:\Ashita\Ashita-cli.exe");
-    assert_eq!(ash.cwd, r"C:\Ashita");
+    if cfg!(windows) {
+        assert_eq!(ash.exe, ashita_dir.join("Ashita-cli.exe").to_string_lossy());
+        assert_eq!(ash.cwd, ashita_dir.to_string_lossy());
+    } else {
+        assert_eq!(ash.exe, r"C:\Ashita\Ashita-cli.exe");
+        assert_eq!(ash.cwd, r"C:\Ashita");
+    }
     assert_eq!(ash.args, vec!["crystal-v2-box-2.ini".to_string()]);
     assert!(ash.env.iter().any(|(k, v)| k == ENV_ASHITA_INJECTED && v == "1"));
     assert!(ashita_dir.join("config/boot/crystal-v2-box-2.ini").is_file());
@@ -518,9 +527,10 @@ fn sibling_launch_plan_handles_pol_and_linux_ashita_without_trampoline_and_trans
     // 3. prepare_spec_for_wine translates crash_dir to Win32 path
     prepare_spec_for_wine(&mut spec, &install);
     assert!(
-        spec.crash_dir
-            .as_deref()
-            .is_some_and(|d| d.starts_with("Z:\\") && d.ends_with("\\crashes")),
+        spec.crash_dir.as_deref().is_some_and(|d| {
+            (d.starts_with("Z:\\") || (cfg!(windows) && d.as_bytes().get(1) == Some(&b':')))
+                && d.ends_with("\\crashes")
+        }),
         "crash_dir must translate to Win32 path for Wine host, got {:?}",
         spec.crash_dir
     );

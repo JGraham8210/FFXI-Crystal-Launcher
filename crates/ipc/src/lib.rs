@@ -187,7 +187,6 @@ mod tests {
                 uncap_cutscenes: true,
                 zone_fps_cap: Some(60),
                 hover_to_peek: true,
-                cpu_render_skip: true,
                 trim_ghost_memory: true,
             }),
             HostCommand::SetNativeFps {
@@ -217,7 +216,6 @@ mod tests {
                 width: 3840,
                 height: 2160,
             },
-            HostCommand::SetWindowVisible { visible: false },
             HostCommand::SetPreventIdlePriority { prevent: true },
             HostCommand::ConsumePadButtons { mask: 0x0300 },
             HostCommand::Shutdown,

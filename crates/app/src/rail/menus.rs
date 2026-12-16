@@ -5,7 +5,9 @@ use crate::widgets::{
     text_input_box, txt, TextInput, WindowerLaunchState,
 };
 use crate::{CrystalApp, Page, RailMenu};
-use crystal_core::{is_japanese, t, AccountSelectionFilter, AppSnapshot, EngineAction};
+use crystal_core::{
+    is_japanese, t, AccountLamp, AccountSelectionFilter, AppSnapshot, EngineAction,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -28,6 +30,7 @@ pub(super) fn render_select_menu(
     ];
 
     let privacy_mode = snap.settings.privacy_mode;
+    let update_active = snap.update_job.as_ref().is_some_and(|j| j.active);
 
     popover_menu("rail-select-popover", theme)
         .top(px(86.0))
@@ -79,7 +82,8 @@ pub(super) fn render_select_menu(
                             )
                             .into_any_element();
                     }
-                    let (id_apply, id_ren, init_ren_draft, id_del, id_ask) = (
+                    let (id_apply, id_launch, id_ren, init_ren_draft, id_del, id_ask) = (
+                        grp.id.clone(),
                         grp.id.clone(),
                         grp.id.clone(),
                         if privacy_mode {
@@ -90,15 +94,13 @@ pub(super) fn render_select_menu(
                         grp.id.clone(),
                         grp.id.clone(),
                     );
-                    let grp_display = if privacy_mode {
-                        if is_japanese() {
-                            format!("グループ {}", grp_idx + 1)
-                        } else {
-                            format!("Group {}", grp_idx + 1)
-                        }
-                    } else {
-                        sanitize_ui_text(&grp.name, 48, false)
-                    };
+                    let grp_display = format_group_display(&grp.name, grp_idx, privacy_mode, 48);
+                    let member_count = snap
+                        .accounts
+                        .iter()
+                        .filter(|a| grp.account_ids.iter().any(|id| id == &a.id))
+                        .count();
+                    let can_launch = !update_active && member_count > 0;
                     let confirming_del = ui.confirm_delete_group_id == Some(grp.id.as_str());
                     hbetween(6.0)
                         .px(px(10.0))
@@ -106,7 +108,7 @@ pub(super) fn render_select_menu(
                         .rounded(px(6.0))
                         .hover(|s| s.bg(theme.fill))
                         .child(
-                            bold_txt(13.0, theme.ice, format!("{grp_display} ({})", grp.account_ids.len()))
+                            bold_txt(13.0, theme.ice, format!("{grp_display} ({member_count})"))
                                 .id(SharedString::from(format!("apply-grp-{}", grp.id)))
                                 .flex_1()
                                 .min_w_0()
@@ -121,7 +123,29 @@ pub(super) fn render_select_menu(
                                 })),
                         )
                         .when(!confirming_del, |row| {
-                            row.child(
+                            row.when(can_launch, |r| {
+                                r.child(
+                                    icon_btn(
+                                        SharedString::from(format!("launch-grp-{}", grp.id)),
+                                        "icons/play-tri.svg",
+                                        (9.0, 9.0),
+                                        (22.0, 22.0),
+                                        theme.ice,
+                                        theme,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.rail_menu = RailMenu::None;
+                                            this.group_rename_edit = None;
+                                            this.confirm_delete_group_id = None;
+                                            this.dispatch(
+                                                EngineAction::LaunchAccountGroup(id_launch.clone()),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .hover(move |s| s.bg(theme.fill2)),
+                                )
+                            })
+                            .child(
                                 icon_btn(
                                     SharedString::from(format!("rename-grp-{}", grp.id)),
                                     "icons/edit.svg",
@@ -284,5 +308,163 @@ fn menu_item(
         .hover(move |s| s.bg(theme.fill))
         .cursor_pointer()
         .on_click(on_click)
+}
+
+fn format_group_display(name: &str, grp_idx: usize, privacy_mode: bool, max_chars: usize) -> String {
+    if privacy_mode {
+        if is_japanese() {
+            format!("グループ {}", grp_idx + 1)
+        } else {
+            format!("Group {}", grp_idx + 1)
+        }
+    } else {
+        sanitize_ui_text(name, max_chars, false)
+    }
+}
+
+/// Compact 1-click Account Groups pill bar shown below the Accounts header when saved groups
+/// exist or 2+ accounts are checked. Click selects the group, Ctrl+click adds, and the play
+/// badge launches the group immediately.
+pub(super) fn render_group_strip(
+    snap: &AppSnapshot,
+    theme: SkylineTheme,
+    small: bool,
+    cx: &mut Context<CrystalApp>,
+) -> impl IntoElement {
+    let privacy_mode = snap.settings.privacy_mode;
+    let update_active = snap.update_job.as_ref().is_some_and(|j| j.active);
+    let show_save_pill =
+        snap.picked_count >= 2 || (!snap.groups.is_empty() && snap.picked_count >= 1);
+    let compact_save = snap.groups.len() >= 2;
+
+    div()
+        .id("rail-group-strip")
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .gap(px(5.0))
+        .px(if small { px(12.0) } else { px(16.0) })
+        .pt(px(2.0))
+        .pb(px(6.0))
+        .children(snap.groups.iter().enumerate().map(|(grp_idx, grp)| {
+            let member_count = snap
+                .accounts
+                .iter()
+                .filter(|a| grp.account_ids.iter().any(|id| id == &a.id))
+                .count();
+            let is_exact_pick = member_count > 0
+                && snap.picked_count == member_count
+                && snap
+                    .accounts
+                    .iter()
+                    .filter(|a| grp.account_ids.iter().any(|id| id == &a.id))
+                    .all(|a| a.checked);
+            let can_launch = !update_active
+                && snap.accounts.iter().any(|a| {
+                    grp.account_ids.iter().any(|id| id == &a.id)
+                        && a.lamp != AccountLamp::Game
+                        && !(a.lamp == AccountLamp::Working && !a.pre_signing_in)
+                });
+            let grp_display = format_group_display(&grp.name, grp_idx, privacy_mode, 20);
+            let id_apply = grp.id.clone();
+            let id_launch = grp.id.clone();
+
+            hstack(3.0)
+                .id(SharedString::from(format!("rail-grp-pill-{}", grp.id)))
+                .h(px(24.0))
+                .pl(px(9.0))
+                .pr(if can_launch { px(3.0) } else { px(8.0) })
+                .rounded(px(999.0))
+                .border_1()
+                .border_color(if is_exact_pick {
+                    theme.ice.opacity(0.6)
+                } else {
+                    theme.hairline
+                })
+                .bg(if is_exact_pick {
+                    theme.badge
+                } else {
+                    theme.fill
+                })
+                .hover(move |s| {
+                    s.border_color(theme.ice.opacity(0.55))
+                        .bg(if is_exact_pick {
+                            theme.badge
+                        } else {
+                            theme.fill2
+                        })
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    this.rail_menu = RailMenu::None;
+                    let additive = ev.modifiers().control || ev.modifiers().platform;
+                    this.dispatch(
+                        if additive {
+                            EngineAction::ApplyAccountGroupAdd(id_apply.clone())
+                        } else {
+                            EngineAction::ApplyAccountGroup(id_apply.clone())
+                        },
+                        cx,
+                    );
+                }))
+                .child(
+                    bold_txt(
+                        11.5,
+                        if is_exact_pick { theme.ice_hi } else { theme.ink2 },
+                        grp_display,
+                    )
+                    .whitespace_nowrap(),
+                )
+                .child(txt(10.5, theme.faint, format!("{member_count}")).whitespace_nowrap())
+                .when(can_launch, |pill| {
+                    pill.child(
+                        div()
+                            .id(SharedString::from(format!("rail-grp-play-{}", grp.id)))
+                            .w(px(18.0))
+                            .h(px(18.0))
+                            .ml(px(2.0))
+                            .rounded(px(999.0))
+                            .bg(theme.ice.opacity(0.16))
+                            .hover(move |s| s.bg(theme.ice.opacity(0.32)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.rail_menu = RailMenu::None;
+                                this.dispatch(
+                                    EngineAction::LaunchAccountGroup(id_launch.clone()),
+                                    cx,
+                                );
+                            }))
+                            .child(icon("icons/play-tri.svg", 7.5, 7.5, theme.ice_hi)),
+                    )
+                })
+        }))
+        .when(show_save_pill, |strip| {
+            strip.child(
+                hstack(4.0)
+                    .id("rail-grp-save-btn")
+                    .h(px(24.0))
+                    .px(if compact_save { px(7.0) } else { px(9.0) })
+                    .rounded(px(999.0))
+                    .border_1()
+                    .border_color(theme.hairline)
+                    .hover(move |s| s.bg(theme.fill).border_color(theme.line))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.clear_transient_inputs();
+                        this.rail_menu = RailMenu::Select;
+                        this.group_input_active = true;
+                        cx.notify();
+                    }))
+                    .child(icon("icons/plus.svg", 10.5, 10.5, theme.sub))
+                    .when(!compact_save, |btn| {
+                        btn.child(txt(11.0, theme.sub, t("Save group")).whitespace_nowrap())
+                    }),
+            )
+        })
 }
 

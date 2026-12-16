@@ -2,9 +2,10 @@
 
 #[cfg(windows)]
 use super::win_relaunch::{
-    is_current_process_elevated, quote_win32_arg, spawn_deelevated_via_shell_token,
-    verify_open_file_sha256,
+    is_current_process_elevated, spawn_deelevated_via_shell_token, verify_open_file_sha256,
 };
+#[cfg(windows)]
+use crate::util::quote_win32_arg;
 use super::swap::{extract_release_archive, find_extracted_package_root, swap_package_dir};
 use super::{
     authenticate_envelope, feed_platform, fetch_https,
@@ -378,6 +379,25 @@ pub fn run_apply_helper_if_requested() -> Option<i32> {
         return match crate::util::verify_authenticode(target, true) {
             Ok(()) => Some(0),
             Err(_) => Some(0x800B_0100u32 as i32),
+        };
+    }
+    if args.get(1).map(String::as_str) == Some("--direct-install") {
+        let Some(spec) = args.get(2).map(Path::new) else {
+            return Some(2);
+        };
+        return match crate::installer::run_direct_install_cli_from_file(spec) {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
+        };
+    }
+    #[cfg(target_os = "windows")]
+    if args.get(1).map(String::as_str) == Some("--apply-install-reg") {
+        let Some(plan) = args.get(2).map(Path::new) else {
+            return Some(2);
+        };
+        return match crate::installer::run_apply_install_reg_cli_from_file(plan) {
+            Ok(()) => Some(0),
+            Err(_) => Some(1),
         };
     }
     if args.get(1).map(String::as_str) != Some("--apply-launcher-update") {

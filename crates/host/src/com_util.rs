@@ -72,9 +72,10 @@ pub(crate) use com_call;
 pub mod win {
     use super::ComGuid;
     use std::ffi::c_void;
+    #[cfg(target_arch = "x86")]
+    use windows_sys::Win32::System::Com::CoInitialize;
     use windows_sys::Win32::System::Com::{
-        CoCreateInstance, CoInitialize, CoInitializeEx, CoUninitialize, CLSCTX_ALL,
-        COINIT_MULTITHREADED,
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
     };
 
     const RPC_E_CHANGED_MODE: i32 = 0x8001_0106u32 as i32;

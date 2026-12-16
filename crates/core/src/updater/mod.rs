@@ -20,6 +20,7 @@ mod polp_wire;
 pub mod pool;
 mod pool_state;
 mod pool_workers;
+pub(crate) mod scan_cache;
 #[cfg(test)]
 mod tests;
 
@@ -40,6 +41,9 @@ use thiserror::Error;
 
 pub use fs_ops::{stage_and_commit_atomic, sync_viewer_boot_copies};
 pub use jobs::{run_parallel_retail_verify, run_retail_polp_repair, run_retail_polp_update};
+pub(crate) use jobs::{
+    fetch_polp_manifest_for_install, run_polp_direct_work, DirectManifestSnapshot,
+};
 pub use manifest::{
     FileMetrics, PatchBlockAttr, PatchFileBlock, PatchManifestEntry, PatchVersionLine,
     compute_file_metrics, has_patch_ver_files, is_version_up_to_date, parse_full_patch_cfg,
@@ -94,25 +98,6 @@ impl InstallUpdateStatus {
 
     pub fn is_up_to_date(&self) -> bool {
         matches!(self, Self::UpToDate { .. })
-    }
-
-    pub fn short_label(&self) -> String {
-        match self {
-            Self::Unknown => "Not checked".into(),
-            Self::Checking => "Checking…".into(),
-            Self::UpToDate { .. } => "Up to date".into(),
-            Self::UpdateAvailable {
-                pol_needs_update,
-                ffxi_needs_update,
-                ..
-            } => match (*pol_needs_update, *ffxi_needs_update) {
-                (true, true) => "Update available (POL + FFXI)".into(),
-                (true, false) => "PlayOnline update available".into(),
-                (false, true) => "FFXI update available".into(),
-                (false, false) => "Update available".into(),
-            },
-            Self::Error(_) => "Check failed".into(),
-        }
     }
 }
 
@@ -341,11 +326,6 @@ fn check_staged_viewer_env(
     Ok(())
 }
 
-/// Returns `true` if `dir` is an existing, non-symlink directory writable by the current user.
-pub fn is_dir_writable(dir: &Path) -> bool {
-    crate::util::is_dir_writable(dir)
-}
-
 /// Returns `true` if `path` resides under a Windows `Program Files` or `Program Files (x86)` root.
 pub fn is_protected_program_files_path(path: &Path) -> bool {
     let norm = path.to_string_lossy().replace('/', "\\").to_ascii_lowercase();
@@ -393,7 +373,7 @@ pub fn ensure_install_dirs_writable(pol_dir: &Path, ffxi_dir: &Path) -> Result<(
     let mut unwritable: Vec<&Path> = Vec::new();
     for dir in [pol_dir, ffxi_dir] {
         reject_if_symlink(dir)?;
-        if !is_dir_writable(dir) && !unwritable.contains(&dir) {
+        if !crate::util::is_dir_writable(dir) && !unwritable.contains(&dir) {
             unwritable.push(dir);
         }
     }
@@ -405,7 +385,7 @@ pub fn ensure_install_dirs_writable(pol_dir: &Path, ffxi_dir: &Path) -> Result<(
     {
         if unwritable.iter().all(|d| is_protected_program_files_path(d)) {
             let _ = try_grant_users_modify_acl_windows(&unwritable);
-            unwritable.retain(|d| !is_dir_writable(d));
+            unwritable.retain(|d| !crate::util::is_dir_writable(d));
             if unwritable.is_empty() {
                 return Ok(());
             }
@@ -440,8 +420,11 @@ fn try_grant_users_modify_acl_windows(dirs: &[&Path]) -> Result<(), String> {
             })
             .unwrap_or(d)
             .to_path_buf();
-        if target.components().count() < 3 {
-            return Err("Refusing ACL grant on shallow root directory.".into());
+        let target_str = target.to_string_lossy().trim_end_matches('\\').to_string();
+        let has_game_marker = d.join("pol.exe").is_file() || d.join("FFXiMain.dll").is_file();
+        let is_playonline_tree = crate::installer::direct_reg::is_allowed_acl_dir(&target_str);
+        if target.components().count() < 4 || (!is_playonline_tree && !has_game_marker) {
+            return Err("Refusing ACL grant on shallow or unrecognized Program Files directory.".into());
         }
         if !targets.contains(&target) {
             targets.push(target);
@@ -449,8 +432,12 @@ fn try_grant_users_modify_acl_windows(dirs: &[&Path]) -> Result<(), String> {
     }
 
     for target in targets {
+        crate::util::reject_ancestor_symlinks(&target).map_err(|e| e.to_string())?;
         let target_str = target.to_string_lossy().trim_end_matches('\\').to_string();
-        let args = format!("\"{target_str}\" /grant *S-1-5-32-545:(OI)(CI)M /Q");
+        let args = format!(
+            "{} /grant *S-1-5-32-545:(OI)(CI)M /Q /L",
+            crate::util::quote_win32_arg(&target_str)
+        );
         let code = crate::util::run_elevated_windows(&icacls, Some(&args), None, false, false)
             .map_err(|_| "UAC permission grant declined.".to_string())?;
         if code != 0 {

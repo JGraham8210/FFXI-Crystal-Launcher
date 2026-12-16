@@ -2,37 +2,9 @@
 //! and de-elevated relaunch via Explorer's Medium-integrity desktop shell token.
 
 use super::{integrity_error, ARCHIVE_LIMIT};
-use crate::util::{hex_lower, wide_nul};
+use crate::util::{hex_lower, quote_win32_arg, wide_nul};
 use std::fs;
 use std::path::Path;
-
-pub(super) fn quote_win32_arg(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    let mut backslashes = 0usize;
-    for ch in s.chars() {
-        if ch == '\\' {
-            backslashes += 1;
-        } else if ch == '"' {
-            for _ in 0..(backslashes * 2 + 1) {
-                out.push('\\');
-            }
-            out.push('"');
-            backslashes = 0;
-        } else {
-            for _ in 0..backslashes {
-                out.push('\\');
-            }
-            out.push(ch);
-            backslashes = 0;
-        }
-    }
-    for _ in 0..(backslashes * 2) {
-        out.push('\\');
-    }
-    out.push('"');
-    out
-}
 
 pub(super) fn verify_open_file_sha256(file: &mut fs::File, expected: &[u8; 32]) -> Result<(), String> {
     let meta = file

@@ -124,37 +124,6 @@ where
     (XINPUT_ERROR_DEVICE_NOT_CONNECTED, requested, None)
 }
 
-/// Cache key validating Pre-Sign-In idle DLL preloads (`d3d8.dll`, `FFXi.dll`, `FFXiMain.dll`)
-/// against the `LaunchSpec` received on `StartGame`.
-#[cfg(any(test, all(windows, target_arch = "x86")))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PreloadCacheKey {
-    wrapper: GraphicsWrapper,
-    ffxi_dir_norm: String,
-}
-
-#[cfg(any(test, all(windows, target_arch = "x86")))]
-impl PreloadCacheKey {
-    pub(crate) fn new(wrapper: GraphicsWrapper, ffxi_dir: &str) -> Self {
-        Self {
-            wrapper,
-            ffxi_dir_norm: ffxi_dir.trim_end_matches(['\\', '/']).to_string(),
-        }
-    }
-
-    pub(crate) fn matches(
-        &self,
-        wrapper: GraphicsWrapper,
-        ffxi_dir: &str,
-        hooks_attached: bool,
-    ) -> bool {
-        let dir_matches = self
-            .ffxi_dir_norm
-            .eq_ignore_ascii_case(ffxi_dir.trim_end_matches(['\\', '/']));
-        dir_matches && (hooks_attached || self.wrapper == wrapper)
-    }
-}
-
 /// Locate a `d3d8.dll` proxy inside `dir` (case-insensitive across Windows and Wine/Linux).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 pub(crate) fn find_d3d8_in_dir(dir: &Path) -> Option<PathBuf> {
@@ -323,7 +292,10 @@ where
 
     let skip_pad_enum = pad_config_disabled(&spec.virtual_config);
     #[cfg(all(windows, target_arch = "x86"))]
-    crate::runtime::win32_input::set_skip_gamepad_enum(skip_pad_enum);
+    {
+        crate::runtime::win32_input::set_skip_gamepad_enum(skip_pad_enum);
+        crate::runtime::win32_input::set_bypass_poll_gate(is_xiris);
+    }
 
     emit_log(
         LogLevel::Info,
@@ -661,15 +633,6 @@ mod tests {
 
         let (rc, active, next) = poll_xinput_with_failover(0, Some(2), |_| 1167);
         assert_eq!((rc, active, next), (1167, 0, None));
-    }
-
-    #[test]
-    fn preload_cache_key_invalidates_when_wrapper_or_install_changes() {
-        let key = PreloadCacheKey::new(GraphicsWrapper::DgVoodoo2, r"C:\Games\FFXI\");
-        assert!(key.matches(GraphicsWrapper::DgVoodoo2, r"c:\games\ffxi", false));
-        assert!(!key.matches(GraphicsWrapper::DxvkD3d8, r"C:\Games\FFXI", false));
-        assert!(!key.matches(GraphicsWrapper::DgVoodoo2, r"D:\Games\FFXI", true));
-        assert!(key.matches(GraphicsWrapper::DxvkD3d8, r"C:\Games\FFXI", true));
     }
 
     #[test]

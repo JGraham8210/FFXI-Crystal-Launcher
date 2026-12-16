@@ -16,7 +16,7 @@ param(
     [string]$SignThumbprint = $env:CRYSTAL_SIGN_THUMBPRINT,
     [string]$SignCertPath = $env:CRYSTAL_SIGN_CERT_PATH,
     [string]$SignCertPassword = $env:CRYSTAL_SIGN_CERT_PASSWORD,
-    [string]$SignTimestampUrl = "http://timestamp.digicert.com"
+    [string]$SignTimestampUrl = "https://timestamp.digicert.com"
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +30,8 @@ function Assert-ReleasePeBinary {
         [Parameter(Mandatory = $true)][string]$PePath,
         [Parameter(Mandatory = $true)][string]$Label,
         [bool]$RequireLaa = $false,
-        [bool]$RequireCfg = $false
+        [bool]$RequireCfg = $false,
+        [bool]$ForbidCfgCet = $false
     )
     $peBytes = [IO.File]::ReadAllBytes($PePath)
     if ($peBytes.Length -lt 0x100 -or $peBytes[0] -ne 0x4D -or $peBytes[1] -ne 0x5A) {
@@ -60,9 +61,24 @@ function Assert-ReleasePeBinary {
     if ($RequireCfg -and (($dllChars -band 0x4000) -eq 0)) {
         throw "$Label is missing /guard:cf GUARD_CF (DllCharacteristics=0x$($dllChars.ToString('X4'))): $PePath"
     }
+    if ($ForbidCfgCet -and (($dllChars -band 0x4000) -ne 0)) {
+        throw "$Label must NOT set GUARD_CF (breaks Windower/Ashita/external hooks; DllCharacteristics=0x$($dllChars.ToString('X4'))): $PePath"
+    }
     $numSections = [BitConverter]::ToUInt16($peBytes, $nt + 6)
     $optSize = [BitConverter]::ToUInt16($peBytes, $nt + 20)
-    $importRva = [BitConverter]::ToUInt32($peBytes, $ddBase + 8) # DataDirectory[1] (Import)
+    if (($optOff + $optSize) -gt $peBytes.Length -or ($ddBase - 4 + 4) -gt ($optOff + $optSize)) {
+        throw "$Label has truncated PE OptionalHeader: $PePath"
+    }
+    $numDirs = [BitConverter]::ToUInt32($peBytes, $ddBase - 4)
+    $importRva = if ($numDirs -gt 1 -and ($ddBase + 16) -le ($optOff + $optSize)) {
+        [BitConverter]::ToUInt32($peBytes, $ddBase + 8) # DataDirectory[1] (Import)
+    } else { 0 }
+    $debugRva = 0
+    $debugSize = 0
+    if ($numDirs -gt 6 -and ($ddBase + 56) -le ($optOff + $optSize)) {
+        $debugRva = [BitConverter]::ToUInt32($peBytes, $ddBase + 48) # DataDirectory[6] (Debug)
+        $debugSize = [BitConverter]::ToUInt32($peBytes, $ddBase + 52)
+    }
     $secOff = $optOff + $optSize
     $rvaToOff = {
         param([uint32]$rva)
@@ -81,6 +97,31 @@ function Assert-ReleasePeBinary {
             }
         }
         return -1
+    }
+    if ($ForbidCfgCet -and $debugRva -ne 0 -and $debugSize -ge 28) {
+        $dbgOff = & $rvaToOff $debugRva
+        if ($dbgOff -lt 0) {
+            throw "$Label has unmapped PE Debug Directory (RVA=0x$($debugRva.ToString('X'))): $PePath"
+        }
+        for ($i = 0; ($i + 28) -le $debugSize -and ($dbgOff + $i + 28) -le $peBytes.Length; $i += 28) {
+            $dbgType = [BitConverter]::ToUInt32($peBytes, $dbgOff + $i + 12)
+            if ($dbgType -eq 20) { # IMAGE_DEBUG_TYPE_EX_DLLCHARACTERISTICS
+                $exSize = [BitConverter]::ToUInt32($peBytes, $dbgOff + $i + 16)
+                $exRva = [BitConverter]::ToUInt32($peBytes, $dbgOff + $i + 20)
+                $exRawU = [BitConverter]::ToUInt32($peBytes, $dbgOff + $i + 24)
+                $exRaw = if ($exRawU -gt 0 -and $exRawU -le [uint32]$peBytes.Length) {
+                    [int]$exRawU
+                } elseif ($exRva -ne 0) {
+                    & $rvaToOff $exRva
+                } else { -1 }
+                if ($exSize -ge 4 -and $exRaw -gt 0 -and ($exRaw + 4) -le $peBytes.Length) {
+                    $exChars = [BitConverter]::ToUInt32($peBytes, $exRaw)
+                    if (($exChars -band 0x3) -ne 0) {
+                        throw "$Label must NOT set /CETCOMPAT (breaks legacy x86 hooks; ExDllCharacteristics=0x$($exChars.ToString('X'))): $PePath"
+                    }
+                }
+            }
+        }
     }
     if ($importRva -ne 0) {
         $impOff = & $rvaToOff $importRva
@@ -153,7 +194,7 @@ try {
     $hostBin = Join-Path $targetDir "i686-pc-windows-msvc\release\pol.exe"
 
     if (-not $SkipBuild) {
-        # Strip local user/build machine paths and enable static CRT + CFG + CET hardening.
+        # Strip local user/build machine paths and configure per-binary static CRT / hardening flags.
         [string[]]$baseFlags = @()
         if ($prevEncodedFlags) {
             $baseFlags = $prevEncodedFlags.Split([char]31)
@@ -164,29 +205,36 @@ try {
         if ($userProfile) { $baseFlags += "--remap-path-prefix=$userProfile=build" }
         $baseFlags += "--remap-path-prefix=$root=crystal-launcher"
         $baseFlags += "--remap-path-prefix=$targetDir=target"
-        [string[]]$msvcHardeningFlags = @(
+        # 32-bit pol.exe hosts 2002-era FFXiMain.dll plus Windower/Ashita/overlay/3rd-party hooks:
+        # link static CRT + LAA/ASLR/NX only (NO /guard:cf, NO /CETCOMPAT, matching stock SE
+        # pol.exe, Ashita's bootloader, and Crystal 1.2.9 so external detours/injectors work).
+        [string[]]$hostBuildFlags = @(
+            "-C", "target-feature=+crt-static"
+        )
+        # 64-bit Crystal-Launcher.exe owns the vault and network stack: keep full CFG + CET hardening.
+        [string[]]$launcherHardeningFlags = @(
             "-C", "target-feature=+crt-static",
             "-C", "control-flow-guard=yes",
             "-C", "link-arg=/guard:cf",
             "-C", "link-arg=/CETCOMPAT"
         )
 
-        Write-Host "[1/4] Building 32-bit static-CRT LAA pol.exe (i686-pc-windows-msvc release)..." -ForegroundColor Cyan
-        $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]31, $baseFlags + $msvcHardeningFlags)
+        Write-Host "[1/4] Building 32-bit static-CRT LAA pol.exe (i686-pc-windows-msvc release, hook-compatible)..." -ForegroundColor Cyan
+        $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]31, $baseFlags + $hostBuildFlags)
         cargo build --release -p crystal-host --target i686-pc-windows-msvc
         if ($LASTEXITCODE -ne 0) { throw "crystal-host i686 release build failed" }
         if (-not (Test-Path $hostBin)) { throw "Missing $hostBin" }
 
-        Assert-ReleasePeBinary -PePath $hostBin -Label "pol.exe" -RequireLaa $true -RequireCfg $true
+        Assert-ReleasePeBinary -PePath $hostBin -Label "pol.exe" -RequireLaa $true -ForbidCfgCet $true
         Invoke-AuthenticodeSign -FilePath $hostBin
 
         Write-Host "[2/4] Building 64-bit static-CRT Crystal-Launcher.exe (release, embedding pol.exe + assets)..." -ForegroundColor Cyan
-        $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]31, $baseFlags + $msvcHardeningFlags)
+        $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]31, $baseFlags + $launcherHardeningFlags)
         $env:CRYSTAL_HOST_EXE = $hostBin
         cargo build --release -p crystal-app
         if ($LASTEXITCODE -ne 0) { throw "crystal-app release build failed" }
     } elseif (Test-Path $hostBin) {
-        Assert-ReleasePeBinary -PePath $hostBin -Label "pol.exe" -RequireLaa $true -RequireCfg $false
+        Assert-ReleasePeBinary -PePath $hostBin -Label "pol.exe" -RequireLaa $true -ForbidCfgCet $true
     }
 
     $appBin = Join-Path $targetDir "release\crystal.exe"

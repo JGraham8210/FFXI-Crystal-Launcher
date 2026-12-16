@@ -16,12 +16,17 @@ pub use fs::{write_atomic, write_private_atomic};
 pub(crate) use fs::TestDir;
 pub(crate) use fs::{
     canonicalize_with_tail, canonicalize_with_tail_no_symlink, copy_file_atomic_retry,
-    copy_tree_with, find_case_insensitive_entry, is_dir_writable, is_real_dir, is_real_file,
-    join_case_insensitive, probe_dir_writable, reject_if_symlink, reject_symlinks_in_tree,
-    rename_with_retry, write_all_at, ScratchDir, TreeCopyAction, TreeCopyOpts,
+    copy_tree_with, create_dirs_confined, find_case_insensitive_entry, is_dir_writable,
+    is_real_dir, is_real_file, join_case_insensitive, probe_dir_writable,
+    reject_ancestor_symlinks, reject_if_symlink, reject_symlinks_in_tree, rename_with_retry,
+    split_safe_rel_path, write_all_at, ScratchDir, TreeCopyAction, TreeCopyOpts,
 };
+#[cfg(any(windows, test))]
+pub(crate) use tools_pe::quote_win32_arg;
 #[cfg(windows)]
-pub(crate) use tools_pe::{system_exe, system_powershell};
+pub(crate) use tools_pe::{
+    system_exe, system_powershell, system_wow64_dir, windows_system32_dir, windows_temp_dir,
+};
 pub(crate) use tools_pe::{
     find_on_path, inspect_pe32_file, is_valid_pe, parse_pe32_header, pe32_export_names,
     pe32_imports_dll_symbol, system_curl, system_curl_supports_http2, system_tar,
@@ -39,6 +44,23 @@ use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Open a file for sequential streaming reads (`FILE_FLAG_SEQUENTIAL_SCAN` on Windows).
+pub(crate) fn open_sequential_read(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+            .open(path)
+    }
+    #[cfg(not(windows))]
+    {
+        File::open(path)
+    }
+}
 
 /// Scrub `buf` in place using volatile byte writes and a `SeqCst` compiler fence.
 pub fn zeroize_bytes(buf: &mut [u8]) {

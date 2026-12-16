@@ -33,7 +33,7 @@ pub(super) const POLP_IO_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const POLP_READ_POLL: Duration = Duration::from_secs(2);
 pub(super) const POLP_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const POLP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(55);
-pub(super) const POLP_STORE_CHANNEL_CAP: usize = 64;
+pub(super) const POLP_STORE_CHANNEL_CAP: usize = 256;
 pub(super) const POLP_MIN_RESUME_CHUNKS: usize = 4;
 pub(super) const POLP_RESUME_SAVE_STRIDE: usize = 16;
 pub(super) const POLP_MAX_FILE_ATTEMPTS: u8 = 3;
@@ -42,15 +42,15 @@ pub(super) const POLP_MAX_CHUNK_NET_RETRIES: u8 = 4;
 // ─── `POLP` product metadata & binary TCP wire client ─────────────────────────
 
 #[derive(Debug, Clone)]
-pub(super) struct PolpProduct {
+pub(crate) struct PolpProduct {
     pub(super) name: &'static str,
-    pub(super) id: u32,
+    pub(crate) id: u32,
     pub(super) product_code: &'static str,
     pub(super) host: String,
     pub(super) port: u16,
     pub(super) tag_wire: &'static str,
     pub(super) tag_filter: &'static str,
-    pub(super) folder: PathBuf,
+    pub(crate) folder: PathBuf,
     pub(super) pol_dir: PathBuf,
     pub(super) region: Region,
     pub(super) wine_prefix: Option<String>,
@@ -133,7 +133,7 @@ impl PolpProduct {
             .unwrap_or_default()
     }
 
-    pub(super) fn write_patch_ver(&self, server_version: &str) -> Result<(), UpdaterError> {
+    pub(crate) fn write_patch_ver(&self, server_version: &str) -> Result<(), UpdaterError> {
         let iface = read_interface_value(
             self.region,
             self.id,
@@ -327,6 +327,9 @@ pub(super) struct PolpLink {
     pub(super) stream: TcpStream,
     pub(super) peer_ip: IpAddr,
     pub(super) last_io: Instant,
+    rx_buf: Vec<u8>,
+    rx_pos: usize,
+    rx_len: usize,
 }
 
 impl PolpLink {
@@ -359,6 +362,9 @@ impl PolpLink {
             stream,
             peer_ip: addr.ip(),
             last_io: Instant::now(),
+            rx_buf: vec![0u8; 64 * 1024],
+            rx_pos: 0,
+            rx_len: 0,
         })
     }
 
@@ -377,20 +383,45 @@ impl PolpLink {
         let mut filled = 0usize;
         let mut silent_since = Instant::now();
         while filled < buf.len() {
+            if self.rx_pos < self.rx_len {
+                let avail = self.rx_len - self.rx_pos;
+                let take = avail.min(buf.len() - filled);
+                buf[filled..filled + take]
+                    .copy_from_slice(&self.rx_buf[self.rx_pos..self.rx_pos + take]);
+                self.rx_pos += take;
+                filled += take;
+                if self.rx_pos == self.rx_len {
+                    self.rx_pos = 0;
+                    self.rx_len = 0;
+                }
+                continue;
+            }
             if cancel.load(Ordering::Relaxed)
                 || abort.is_some_and(|flag| flag.load(Ordering::Relaxed))
             {
                 return Err(UpdaterError::Cancelled);
             }
-            match self.stream.read(&mut buf[filled..]) {
-                Ok(0) => {
+            // Large remaining reads bypass the internal buffer directly into caller's slice.
+            let need = buf.len() - filled;
+            let res = if need >= self.rx_buf.len() {
+                self.stream.read(&mut buf[filled..]).map(|n| (n, true))
+            } else {
+                self.stream.read(&mut self.rx_buf).map(|n| (n, false))
+            };
+            match res {
+                Ok((0, _)) => {
                     return Err(UpdaterError::Io(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         "PlayOnline patch server closed connection",
                     )));
                 }
-                Ok(n) => {
+                Ok((n, true)) => {
                     filled += n;
+                    silent_since = Instant::now();
+                }
+                Ok((n, false)) => {
+                    self.rx_pos = 0;
+                    self.rx_len = n;
                     silent_since = Instant::now();
                 }
                 Err(e)

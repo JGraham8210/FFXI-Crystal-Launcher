@@ -6,7 +6,24 @@ fn rail_filters_crash_countdown_cancel_and_discord_status_work() {
     let mut engine = Engine::new(dir.path().to_path_buf(), PathBuf::from("nonexistent-pol.exe"));
     engine.dispatch(EngineAction::AddStarterRetailAccount);
     engine.dispatch(EngineAction::AddStarterRetailAccount);
-    engine.dispatch(EngineAction::AddStarterPrivateAccount);
+    engine.dispatch(EngineAction::AddAccount(Box::new(starter_profile(
+        "lsb-1".into(),
+        "Adventurer 3".into(),
+        "lsb-private".into(),
+        ServerTarget::LandSandBoat {
+            name: "LandSandBoat".into(),
+            host: "127.0.0.1".into(),
+            auth_port: 54231,
+            data_port: 54230,
+            view_port: 54001,
+            tls: true,
+            hairpin: false,
+            fingerprint_sha256: None,
+        },
+        HookLayer::Ashita4,
+        EcoMode::default_zero_gpu(),
+        3,
+    ))));
     let ids: Vec<String> = engine.config.accounts.iter().map(|a| a.id.clone()).collect();
 
     {
@@ -259,10 +276,7 @@ fn first_boot_automatically_migrates_v1_2_9_settings_once_and_preserves_subseque
 #[cfg(windows)]
 #[test]
 fn windows_dpapi_first_boot_migrates_v1_2_9_vault_and_settings_end_to_end() {
-    fn push_str(buf: &mut Vec<u8>, s: &str) {
-        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
-        buf.extend_from_slice(s.as_bytes());
-    }
+    use crate::import::legacy_v1_tests::push_str;
 
     let dir = TestDir::new("win-dpapi-v1");
     let v1_data = dir.join("Data");
