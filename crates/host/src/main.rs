@@ -63,7 +63,8 @@ use d3d8::init_gfx_state;
 use eco::EcoController;
 use ipc_loop::{
     make_hello_event, send_event, send_exit_and_close, spawn_ipc_rx_thread, spawn_telemetry_thread,
-    try_send_event, DeferredSqexMailbox, IpcRxContext, OtpMailbox,
+    try_send_event, try_send_exit_and_close, try_send_stack_crash_notice, try_send_stack_warn_log,
+    DeferredSqexMailbox, IpcRxContext, OtpMailbox,
 };
 use sibling_spawn::scrub_env_var;
 use std::net::{TcpListener, TcpStream};
@@ -159,20 +160,37 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
 
     {
         let crash_writer = writer.clone();
+        let shutdown_writer = writer.clone();
         let wine_tag = wine_version.clone();
-        crash::install_crash_handler_with_dump(move |summary, dump_path| {
-            let full = match &wine_tag {
-                Some(w) => format!("{summary} [Wine {w}]"),
-                None => summary,
-            };
-            try_send_event(
-                &crash_writer,
-                &HostEvent::CrashNotice {
-                    dump_path,
-                    summary: full,
-                },
-            );
-        });
+        let shutdown_wine_tag = wine_version.clone();
+        crash::install_crash_handler_with_dump(
+            move |summary, dump_path| {
+                if dump_path.is_none() && summary.len() <= 384 {
+                    try_send_stack_crash_notice(&crash_writer, summary, wine_tag.as_deref());
+                } else {
+                    let full = match &wine_tag {
+                        Some(w) => format!("{summary} [Wine {w}]"),
+                        None => summary.to_string(),
+                    };
+                    try_send_event(
+                        &crash_writer,
+                        &HostEvent::CrashNotice {
+                            dump_path: dump_path.map(str::to_string),
+                            summary: full,
+                        },
+                    );
+                }
+            },
+            move |summary| {
+                try_send_stack_warn_log(
+                    &shutdown_writer,
+                    "Shutdown-teardown fault suppressed (exiting cleanly with code 0): ",
+                    summary,
+                    shutdown_wine_tag.as_deref(),
+                );
+                try_send_exit_and_close(&shutdown_writer, 0);
+            },
+        );
     }
 
     send_event(

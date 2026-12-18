@@ -99,8 +99,9 @@ pub fn discover_environment_with_hints(extra_prefix_dirs: &[PathBuf]) -> Discove
                 .iter()
                 .any(|i| i.ffxi_dir.eq_ignore_ascii_case(ffxi))
         {
+            let unique_id = unique_install_id(id, &env.installations);
             env.installations.push(Installation {
-                id: id.into(),
+                id: unique_id,
                 name: name.into(),
                 region,
                 ffxi_dir: ffxi.into(),
@@ -308,20 +309,11 @@ fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs
             let ffxi = sq.join("FINAL FANTASY XI");
             let pol = sq.join("PlayOnlineViewer");
             if has_file_ci(&ffxi, "ffxi.dll") {
-                let id_slug: String = label
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() {
-                            c.to_ascii_lowercase()
-                        } else {
-                            '-'
-                        }
-                    })
-                    .collect();
                 let region = infer_linux_install_region(&pol, rel_base, pfx, &label);
+                let base_id = linux_install_base_id(&label, region);
                 push_linux_install(
                     env,
-                    &format!("linux-{id_slug}"),
+                    &base_id,
                     &format!("PlayOnline {} · {label}", region.label()),
                     region,
                     &ffxi,
@@ -392,11 +384,47 @@ fn infer_linux_install_region(
     }
 }
 
+/// Deduplicate an `Installation.id` against `existing` by appending `-2`, `-3`, ... on collision.
+pub(crate) fn unique_install_id(base_id: &str, existing: &[Installation]) -> String {
+    let mut candidate = base_id.to_string();
+    let mut suffix = 2usize;
+    while existing
+        .iter()
+        .any(|i| i.id.eq_ignore_ascii_case(&candidate))
+    {
+        candidate = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+#[cfg(any(not(windows), test))]
+fn linux_install_base_id(label: &str, region: Region) -> String {
+    let mut slug = String::with_capacity(label.len());
+    let mut prev_dash = true;
+    for c in label.chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = slug.trim_end_matches('-');
+    let region_tag = region.label().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        format!("linux-{region_tag}")
+    } else {
+        format!("linux-{trimmed}-{region_tag}")
+    }
+}
+
 fn has_file_ci(dir: &Path, needle: &str) -> bool {
     join_case_insensitive(dir, OsStr::new(needle)).is_file()
 }
 
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 fn push_linux_install(
     env: &mut DiscoveredEnvironment,
     id: &str,
@@ -419,8 +447,9 @@ fn push_linux_install(
     } else {
         ffxi_str.clone()
     };
+    let unique_id = unique_install_id(id, &env.installations);
     env.installations.push(Installation {
-        id: id.into(),
+        id: unique_id,
         name: name.into(),
         region,
         ffxi_dir: ffxi_str,

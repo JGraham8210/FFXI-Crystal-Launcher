@@ -49,6 +49,15 @@ pub(super) fn signal_host_exited(exited: &Arc<(Mutex<bool>, Condvar)>) {
     }
 }
 
+#[cfg(any(windows, test))]
+pub(super) fn is_pol_host_image_basename(base: &str) -> bool {
+    if base.eq_ignore_ascii_case("pol.exe") {
+        return true;
+    }
+    let lower = base.to_ascii_lowercase();
+    lower.starts_with(".crystal-inuse-pol-") && lower.ends_with(".exe")
+}
+
 pub(super) fn force_terminate_host_pid(pid: u32) {
     if pid == 0 {
         return;
@@ -73,7 +82,7 @@ pub(super) fn force_terminate_host_pid(pid: u32) {
             {
                 let full = String::from_utf16_lossy(&buf[..len as usize]);
                 let base = full.rsplit(['\\', '/']).next().unwrap_or("");
-                base.eq_ignore_ascii_case("pol.exe")
+                is_pol_host_image_basename(base)
                     || base.eq_ignore_ascii_case("ashita-cli.exe")
                     || base.eq_ignore_ascii_case("xiloader.exe")
             } else {
@@ -170,7 +179,7 @@ pub(super) fn verify_reattach_target_process(
                     let full = String::from_utf16_lossy(&buf[..len as usize]);
                     full.rsplit(['\\', '/'])
                         .next()
-                        .is_some_and(|b| b.eq_ignore_ascii_case("pol.exe"))
+                        .is_some_and(is_pol_host_image_basename)
                 };
             if !is_pol {
                 let _ = CloseHandle(handle);

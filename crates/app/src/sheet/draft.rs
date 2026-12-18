@@ -223,6 +223,40 @@ impl AccountSheetDraft {
         }
     }
 
+    pub fn toggle_show_pol_id(&mut self, privacy_on: bool) -> bool {
+        if privacy_on {
+            return false;
+        }
+        self.show_pol_id = !self.show_pol_id;
+        true
+    }
+
+    pub fn toggle_show_totp(&mut self, privacy_on: bool) -> bool {
+        if privacy_on {
+            return false;
+        }
+        self.show_totp = !self.show_totp;
+        true
+    }
+
+    /// Handles clicking the PlayOnline password accessory button (`Change` / `Show` / `Hide`).
+    /// Returns `Some(true)` to focus the password input, `Some(false)` when visibility toggled,
+    /// or `None` when Privacy Mode suppresses secret unmasking.
+    pub fn handle_pol_pass_button(
+        &mut self,
+        has_saved_credentials: bool,
+        privacy_on: bool,
+    ) -> Option<bool> {
+        if self.pol_password.is_empty() && has_saved_credentials {
+            Some(true)
+        } else if privacy_on {
+            None
+        } else {
+            self.show_pol_pass = !self.show_pol_pass;
+            Some(false)
+        }
+    }
+
     pub fn is_preserving_bootloader(&self) -> bool {
         if !self.is_private {
             return false;
@@ -502,7 +536,7 @@ impl AccountSheetDraft {
             ServerTarget::LandSandBoat {
                 name: next_name,
                 host,
-                auth_port: explicit_port.unwrap_or(auth_port),
+                auth_port: explicit_port.unwrap_or(54231),
                 data_port,
                 view_port,
                 tls,

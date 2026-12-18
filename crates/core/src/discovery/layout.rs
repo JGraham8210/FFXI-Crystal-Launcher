@@ -373,13 +373,13 @@ pub fn snap_resize_edge(
         }
         ResizeEdge::West => {
             let max_left = orig_right - MIN_W;
-            let min_left = (orig_right - MAX_W).max(min_x);
+            let min_left = (orig_right - MAX_W).max(min_x).min(max_left);
             x = (ox + dx).clamp(min_left, max_left);
             w = orig_right - x;
         }
         ResizeEdge::North => {
             let max_top = orig_bottom - MIN_H;
-            let min_top = (orig_bottom - MAX_H).max(min_y);
+            let min_top = (orig_bottom - MAX_H).max(min_y).min(max_top);
             y = (oy + dy).clamp(min_top, max_top);
             h = orig_bottom - y;
         }
@@ -666,5 +666,50 @@ mod tests {
 
         assert_eq!(monitor_for_point(&monitors, 4000, 100).map(|m| m.index), Some(1));
         assert_eq!(monitor_for_point(&monitors, 1000, -500).map(|m| m.index), Some(2));
+    }
+
+    #[test]
+    fn west_and_north_resize_never_panics_on_narrow_dwm_or_offscreen_windows() {
+        let mon = MonitorInfo {
+            index: 0,
+            output_name: Some("DP-1".into()),
+            label: "Display 1 (Primary)".into(),
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+            scale_percent: 150,
+            primary: true,
+        };
+        let mons = std::slice::from_ref(&mon);
+
+        // Windows DWM -7/-8 invisible border on a 640x480 remembered window.
+        for snap in [false, true] {
+            let dwm_w = snap_resize_edge((-7, -8, 640, 480), ResizeEdge::West, (-20, 0), mons, &[], 40, snap);
+            assert_eq!(dwm_w.rect.2, 640);
+            assert_eq!(dwm_w.rect.0 + dwm_w.rect.2, 633);
+
+            let dwm_n = snap_resize_edge((-7, -8, 640, 480), ResizeEdge::North, (0, -20), mons, &[], 40, snap);
+            assert_eq!(dwm_n.rect.3, 480);
+            assert_eq!(dwm_n.rect.1 + dwm_n.rect.3, 472);
+
+            // Narrow HiDPI logical window (< MIN_W x MIN_H).
+            let hidpi_w = snap_resize_edge((0, 0, 533, 400), ResizeEdge::West, (-50, 0), mons, &[], 40, snap);
+            assert_eq!(hidpi_w.rect.2, 640);
+            assert_eq!(hidpi_w.rect.0, 533 - 640);
+
+            let hidpi_n = snap_resize_edge((0, 0, 533, 400), ResizeEdge::North, (0, -50), mons, &[], 40, snap);
+            assert_eq!(hidpi_n.rect.3, 480);
+            assert_eq!(hidpi_n.rect.1, 400 - 480);
+
+            // Window left behind on an unplugged left/top monitor.
+            let off_w = snap_resize_edge((-1280, -720, 800, 600), ResizeEdge::West, (100, 0), mons, &[], 40, snap);
+            assert_eq!(off_w.rect.2, 640);
+            assert_eq!(off_w.rect.0 + off_w.rect.2, -480);
+
+            let off_n = snap_resize_edge((-1280, -720, 800, 600), ResizeEdge::North, (0, 100), mons, &[], 40, snap);
+            assert_eq!(off_n.rect.3, 480);
+            assert_eq!(off_n.rect.1 + off_n.rect.3, -120);
+        }
     }
 }

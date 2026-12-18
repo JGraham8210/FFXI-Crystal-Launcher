@@ -1,8 +1,8 @@
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 use crystal_ipc::EcoRuntimeState;
 use crystal_ipc::{EcoMode, EcoPolicy, NativeFpsMode};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const MODE_FULL: u8 = 0;
@@ -109,6 +109,8 @@ pub struct EcoController {
     auto_login_active: AtomicBool,
     prevent_idle_priority: AtomicBool,
     native_fps: AtomicU8,
+    pace_wake_lock: Mutex<bool>,
+    pace_wake_cvar: Condvar,
 }
 
 impl Default for EcoController {
@@ -143,6 +145,49 @@ impl EcoController {
             auto_login_active: AtomicBool::new(false),
             prevent_idle_priority: AtomicBool::new(true),
             native_fps: AtomicU8::new(NATIVE_FPS_OFF),
+            pace_wake_lock: Mutex::new(false),
+            pace_wake_cvar: Condvar::new(),
+        }
+    }
+
+    /// Interrupt any in-flight Eco/Ghost frame-pacing sleep immediately (on summon, mode change,
+    /// focus gain, or graceful shutdown).
+    pub fn wake_pacer(&self) {
+        if let Ok(mut woken) = self.pace_wake_lock.lock() {
+            *woken = true;
+            self.pace_wake_cvar.notify_all();
+        }
+    }
+
+    /// Sleep until `target`, waking immediately if [`Self::wake_pacer`] is called.
+    /// Returns `true` when interrupted early by a wake signal, `false` when `target` elapsed.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    fn sleep_interruptible(&self, target: Instant) -> bool {
+        let Ok(mut woken) = self.pace_wake_lock.lock() else {
+            if let Some(rem) = target.checked_duration_since(Instant::now()) {
+                std::thread::sleep(rem);
+            }
+            return false;
+        };
+        loop {
+            if *woken {
+                *woken = false;
+                return true;
+            }
+            let Some(rem) = target.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let Ok((next, wait_res)) = self.pace_wake_cvar.wait_timeout(woken, rem) else {
+                return false;
+            };
+            woken = next;
+            if *woken {
+                *woken = false;
+                return true;
+            }
+            if wait_res.timed_out() {
+                return false;
+            }
         }
     }
 
@@ -157,6 +202,7 @@ impl EcoController {
         self.mode.store(code, Ordering::Release);
         // Reset Peek schedule so mode changes take effect immediately on the next frame.
         self.next_peek_draw_ms.store(0, Ordering::Release);
+        self.wake_pacer();
     }
 
     pub fn set_policy(&self, policy: EcoPolicy) {
@@ -177,11 +223,17 @@ impl EcoController {
         self.trim_ghost_memory
             .store(policy.trim_ghost_memory, Ordering::Release);
         self.next_peek_draw_ms.store(0, Ordering::Release);
+        self.wake_pacer();
     }
 
     pub fn set_passthrough_only(&self, enabled: bool) { self.passthrough_only.store(enabled, Ordering::Release); }
     #[cfg(any(test, all(windows, target_arch = "x86")))]
-    pub fn set_focused(&self, focused: bool) { self.win32_focused.store(focused, Ordering::Release); }
+    pub fn set_focused(&self, focused: bool) {
+        let prev = self.win32_focused.swap(focused, Ordering::AcqRel);
+        if focused && !prev {
+            self.wake_pacer();
+        }
+    }
 
     /// Override focus with an authoritative external source (e.g. Linux Wayland compositor IPC),
     /// or pass `None` to fall back to Win32 foreground/focus detection.
@@ -191,7 +243,9 @@ impl EcoController {
             Some(false) => EXT_FOCUS_FALSE,
             Some(true) => EXT_FOCUS_TRUE,
         };
-        self.external_focus.store(raw, Ordering::Release);
+        if self.external_focus.swap(raw, Ordering::AcqRel) != raw {
+            self.wake_pacer();
+        }
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -291,6 +345,7 @@ impl EcoController {
         let until = monotonic_now_ms().saturating_add(duration.as_millis() as u64);
         self.summon_grace_until_ms.store(until, Ordering::Release);
         self.win32_focused.store(true, Ordering::Release);
+        self.wake_pacer();
     }
 
     pub fn clear_summon_grace(&self) {
@@ -520,24 +575,32 @@ impl EcoController {
         let high_refresh_fg =
             native_min.is_none() && self.is_focused() && fps_cap.is_some_and(|c| c >= 90);
         let target = Self::compute_paced_target(prev_wall, deadline_anchor, budget, native_min);
-        let woke = if let Some(remaining) = target.checked_duration_since(now) {
+        let (woke, woken_early) = if let Some(remaining) = target.checked_duration_since(now) {
             if high_refresh_fg {
                 const SPIN_TAIL: Duration = Duration::from_micros(1_500);
-                if let Some(sleep_part) = remaining.checked_sub(SPIN_TAIL) {
-                    std::thread::sleep(sleep_part);
+                let early = if let Some(sleep_part) = remaining.checked_sub(SPIN_TAIL) {
+                    self.sleep_interruptible(now + sleep_part)
+                } else {
+                    false
+                };
+                if !early {
+                    while Instant::now() < target {
+                        std::hint::spin_loop();
+                    }
                 }
-                while Instant::now() < target {
-                    std::hint::spin_loop();
-                }
-                Instant::now()
+                (Instant::now(), early)
             } else {
-                std::thread::sleep(remaining);
-                Instant::now()
+                let early = self.sleep_interruptible(target);
+                (Instant::now(), early)
             }
         } else {
-            now
+            (now, false)
         };
-        let next_anchor = Self::advance_deadline_anchor(target, budget, woke);
+        let next_anchor = if woken_early {
+            woke
+        } else {
+            Self::advance_deadline_anchor(target, budget, woke)
+        };
         (woke, next_anchor)
     }
 
@@ -898,5 +961,32 @@ mod tests {
         // Even though `prev_anchor + budget` is only `15.55 ms` after `prev_wall`, native floor
         // guarantees `next_target - prev_wall >= 17.05 ms` so `timeGetTime()` never drops to 16 ms.
         assert!(next_target.duration_since(prev_wall) >= NATIVE_60_FRAME_BUDGET);
+    }
+
+    #[test]
+    fn interruptible_pacer_wakes_immediately_on_summon_and_resets_anchor() {
+        let eco = std::sync::Arc::new(EcoController::new());
+        eco.set_mode(EcoMode::Ghost { target_fps: 5 }); // 200 ms budget
+        eco.set_focused(false);
+        // Drain any pending wake flag from set_mode before starting the long sleep test.
+        let _ = eco.sleep_interruptible(Instant::now());
+
+        let sleeper = eco.clone();
+        let t0 = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let now = Instant::now();
+            sleeper.pace_frame_deadline_with_cap(now, now, Some(5))
+        });
+
+        std::thread::sleep(Duration::from_millis(15));
+        eco.arm_summon_grace(Duration::from_millis(1600));
+
+        let (woke, next_anchor) = handle.join().expect("pacer join");
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "pacer should wake immediately on summon instead of sleeping 200ms (elapsed={elapsed:?})"
+        );
+        assert_eq!(next_anchor, woke, "early wake must reset anchor to woke time");
     }
 }

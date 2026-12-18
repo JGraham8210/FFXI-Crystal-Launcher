@@ -162,7 +162,8 @@ pub(crate) fn import_crystal_v1_from_records(
             if let Some(existing) = install_id_by_path.get(&norm) {
                 return Some(existing.clone());
             }
-            let mut inst = build_retail_install(&suggested_id, &cleaned, region);
+            let unique_id = crate::discovery::unique_install_id(&suggested_id, &installations);
+            let mut inst = build_retail_install(&unique_id, &cleaned, region);
             inst.patch_locked = patch_locked;
             inst.wrapper = install_wrapper;
             let id = inst.id.clone();
@@ -176,11 +177,23 @@ pub(crate) fn import_crystal_v1_from_records(
         .find(|r| r.mode == 1)
         .map(|r| v1_region(r.region_code))
         .unwrap_or(Region::Us);
+    let all_private = !records.is_empty() && records.iter().all(|r| r.mode == 0);
 
     let default_install_id = settings
         .install_path
         .as_deref()
-        .and_then(|p| register_install(p, primary_region, "crystal-v1-retail".into(), false))
+        .and_then(|p| {
+            register_install(
+                p,
+                primary_region,
+                if all_private {
+                    "crystal-v1-private".into()
+                } else {
+                    "crystal-v1-retail".into()
+                },
+                all_private,
+            )
+        })
         .unwrap_or_else(|| match primary_region {
             Region::Us => "retail-us".into(),
             Region::Eu => "retail-eu".into(),
@@ -604,6 +617,66 @@ mod b2_tests {
             .expect("retail EU install registered");
         assert!(priv_inst.patch_locked, "private-server install must be patch_locked");
         assert!(!eu_inst.patch_locked, "retail install must not be patch_locked");
+    }
+
+    #[test]
+    fn private_only_v1_install_path_is_patch_locked_and_colliding_install_ids_dedup() {
+        let dir = TestDir::new("v1-priv-only-dedup");
+        let k1 = crystal_v1_account_key(false, "play.srv1.example:54230", "user1");
+        let k2 = crystal_v1_account_key(false, "play.srv2.example:54230", "user2");
+        let k3 = crystal_v1_account_key(false, "play.srv3.example:54230", "user3");
+        let settings_json = serde_json::json!({
+            "install_path": r"C:\FFXI-GlobalPriv\FINAL FANTASY XI",
+            "account_installs": {
+                k1: r"C:\FFXI-PrivA\FINAL FANTASY XI",
+                k2: r"C:\FFXI-PrivB\FINAL FANTASY XI",
+                k3: r"C:\FFXI-PrivC\FINAL FANTASY XI"
+            }
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+        let make_priv = |name: &str, server: &str, user: &str| XiacRecord {
+            mode: 0,
+            region_code: 0,
+            name: name.into(),
+            server: server.into(),
+            pol_id: user.into(),
+            pol_password: "pw".into(),
+            se_id: String::new(),
+            se_password: String::new(),
+            launcher_code: 3,
+            ashita_ini: String::new(),
+            windower_profile: String::new(),
+            totp_secret: String::new(),
+        };
+        // All three accounts share the same slug (`hero`) with distinct install directories.
+        let records = vec![
+            make_priv("Hero", "play.srv1.example:54230", "user1"),
+            make_priv("Hero", "play.srv2.example:54230", "user2"),
+            make_priv("Hero!", "play.srv3.example:54230", "user3"),
+        ];
+        let bundle = import_crystal_v1_from_records(dir.path(), records).unwrap();
+        assert_eq!(bundle.installations.len(), 4);
+        assert!(
+            bundle.installations.iter().all(|i| i.patch_locked),
+            "global install_path and per-account installs must all be patch_locked when all accounts are private"
+        );
+        let ids: Vec<&str> = bundle.installations.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "crystal-v1-private",
+                "crystal-v1-hero",
+                "crystal-v1-hero-2",
+                "crystal-v1-hero-3",
+            ]
+        );
+        assert_eq!(bundle.accounts[0].profile.install_id, "crystal-v1-hero");
+        assert_eq!(bundle.accounts[1].profile.install_id, "crystal-v1-hero-2");
+        assert_eq!(bundle.accounts[2].profile.install_id, "crystal-v1-hero-3");
     }
 }
 

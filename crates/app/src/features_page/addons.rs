@@ -250,7 +250,7 @@ pub(super) fn render_addons_pane(
     let row_ctx = ItemRowCtx {
         tool: active_tool,
         any_windower_addon_enabled: hm.windower_items.iter().any(|i| i.kind == HookItemKind::Addon && i.enabled),
-        any_install_busy: hm.busy_item.is_some() || hm.github_check_busy,
+        any_install_busy: hm.busy_item.is_some() || hm.github_check_busy || hm.github_batch_busy,
         busy_item: hm.busy_item.as_ref(),
         confirm_uninstall: ui.confirm_uninstall.as_ref(),
         theme,
@@ -324,7 +324,7 @@ fn append_github_toolbar_actions(
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
-    let gh_busy = hm.github_check_busy || hm.busy_item.is_some();
+    let gh_busy = hm.github_check_busy || hm.github_batch_busy || hm.busy_item.is_some();
     let upd_count = hm.github_updates_available;
     row.child(
         pill_toggle(

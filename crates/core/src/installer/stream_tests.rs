@@ -717,3 +717,161 @@ use std::sync::atomic::AtomicBool;
         drop(chunk_tx);
         assert!(matches!(res, Err(InstallerError::Cancelled)));
     }
+
+    #[test]
+    fn b5_streamed_large_cab_cleans_temp_on_md5_failure_and_cancel_wakes_waiter() {
+        use super::cab_lzx::CabExtractTarget;
+        use super::cab_stream::{CabWorkerPool, StreamingCabFeeder};
+        use super::direct_pipelines::DoneSignal;
+        use super::download_workers::{run_whole_part_task, WholePartSpec};
+        use crate::pol_codecs::md5_digest;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        // Build an uncompressed >2 MiB (2.25 MiB) CAB so `ActiveWriteFile` uses `WriteTarget::Streamed`.
+        let payload = vec![0x5Au8; 2 * 1024 * 1024 + 256 * 1024];
+        let good_md5 = md5_digest(&payload);
+        let mut bad_md5 = good_md5;
+        bad_md5[0] ^= 0xFF;
+
+        let block_cap = 32_768usize;
+        let num_blocks = payload.len().div_ceil(block_cap);
+        let mut cab = Vec::with_capacity(payload.len() + num_blocks * 8 + 128);
+        let mut cffiles = Vec::new();
+        cffiles.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        cffiles.extend_from_slice(&0u32.to_le_bytes());
+        cffiles.extend_from_slice(&0u16.to_le_bytes());
+        cffiles.extend_from_slice(&0u16.to_le_bytes());
+        cffiles.extend_from_slice(&0u16.to_le_bytes());
+        cffiles.extend_from_slice(&0u16.to_le_bytes());
+        cffiles.extend_from_slice(b"big.dat\0");
+
+        let coff = 36u32 + 8u32;
+        let data_off = coff + cffiles.len() as u32;
+        cab.extend_from_slice(b"MSCF");
+        cab.extend_from_slice(&0u32.to_le_bytes());
+        cab.extend_from_slice(&0u32.to_le_bytes()); // patched below
+        cab.extend_from_slice(&0u32.to_le_bytes());
+        cab.extend_from_slice(&coff.to_le_bytes());
+        cab.extend_from_slice(&0u32.to_le_bytes());
+        cab.push(3);
+        cab.push(1);
+        cab.extend_from_slice(&1u16.to_le_bytes());
+        cab.extend_from_slice(&1u16.to_le_bytes());
+        cab.extend_from_slice(&0u16.to_le_bytes());
+        cab.extend_from_slice(&0u16.to_le_bytes());
+        cab.extend_from_slice(&0u16.to_le_bytes());
+        cab.extend_from_slice(&data_off.to_le_bytes());
+        cab.extend_from_slice(&(num_blocks as u16).to_le_bytes());
+        cab.extend_from_slice(&0u16.to_le_bytes()); // NONE
+        cab.extend_from_slice(&cffiles);
+        for chunk in payload.chunks(block_cap) {
+            cab.extend_from_slice(&0u32.to_le_bytes());
+            cab.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            cab.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+            cab.extend_from_slice(chunk);
+        }
+        let cab_len = cab.len() as u32;
+        cab[8..12].copy_from_slice(&cab_len.to_le_bytes());
+
+        // 1. MD5 mismatch on >2 MiB streamed CAB must leave NEITHER dest_path NOR any .cab.tmp.
+        let bad_dir = TestDir::new("b5-cab-bad-md5");
+        let bad_dest = bad_dir.join("big.dat");
+        let mut bad_targets = HashMap::new();
+        bad_targets.insert(
+            "big.dat".into(),
+            CabExtractTarget {
+                dest_path: bad_dest.clone(),
+                cache_key: "big.dat".into(),
+                skip: false,
+                expected_md5: Some(bad_md5),
+            },
+        );
+        let pool1 = Arc::new(CabWorkerPool::new(
+            Some(1),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut feeder1 =
+            StreamingCabFeeder::new(Arc::clone(&pool1), "big.cab".into(), false, Arc::new(bad_targets));
+        let _ = feeder1.feed(&cab);
+        let _ = feeder1.finish();
+        assert!(pool1.finish_with_progress(|_, _| {}).is_err());
+        assert!(!bad_dest.exists(), "corrupt streamed CAB file must never appear at dest_path");
+        let leftovers: Vec<_> = std::fs::read_dir(bad_dir.path()).unwrap().flatten().collect();
+        assert!(leftovers.is_empty(), "RAII Drop must remove .cab.tmp on MD5 failure");
+
+        // 2. Valid MD5 commits cleanly to dest_path with zero leftover .cab.tmp.
+        let good_dir = TestDir::new("b5-cab-good-md5");
+        let good_dest = good_dir.join("big.dat");
+        let mut good_targets = HashMap::new();
+        good_targets.insert(
+            "big.dat".into(),
+            CabExtractTarget {
+                dest_path: good_dest.clone(),
+                cache_key: "big.dat".into(),
+                skip: false,
+                expected_md5: Some(good_md5),
+            },
+        );
+        let pool2 = Arc::new(CabWorkerPool::new(
+            Some(1),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicUsize::new(0)),
+        ));
+        let mut feeder2 =
+            StreamingCabFeeder::new(Arc::clone(&pool2), "big.cab".into(), false, Arc::new(good_targets));
+        feeder2.feed(&cab).unwrap();
+        feeder2.finish().unwrap();
+        let (_, stamps) = pool2.finish_with_progress(|_, _| {}).unwrap();
+        assert_eq!(stamps.len(), 1);
+        assert_eq!(std::fs::metadata(&good_dest).unwrap().len(), payload.len() as u64);
+        assert_eq!(std::fs::read_dir(good_dir.path()).unwrap().count(), 1);
+
+        // 3. DoneSignal forwards cancel -> abort immediately while waiting on a stalled worker.
+        let sig = Arc::new(DoneSignal::new());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let sig_w = Arc::clone(&sig);
+        let cancel_w = Arc::clone(&cancel);
+        let abort_w = Arc::clone(&abort);
+        let h = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cancel_w.store(true, Ordering::Relaxed);
+            let start = std::time::Instant::now();
+            while !abort_w.load(Ordering::Relaxed) && start.elapsed() < std::time::Duration::from_secs(2) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            sig_w.notify();
+        });
+        sig.wait_forwarding_cancel(&cancel, &abort);
+        h.join().unwrap();
+        assert!(abort.load(Ordering::Relaxed));
+
+        // 4. WholePart worker honors sibling abort_flag before starting or renaming.
+        let wp_dir = TestDir::new("b5-whole-abort");
+        let staging = wp_dir.join("part.tmp");
+        let final_p = wp_dir.join("part.bin");
+        std::fs::write(&staging, b"partial").unwrap();
+        let sibling_abort = AtomicBool::new(true);
+        let res = run_whole_part_task(
+            WholePartSpec {
+                url: "https://example.invalid/part.bin",
+                staging_path: &staging,
+                final_path: &final_p,
+                expected_size: Some(7),
+                expected_sha256: None,
+            },
+            &AtomicU64::new(0),
+            &AtomicUsize::new(0),
+            &AtomicBool::new(false),
+            &sibling_abort,
+        );
+        assert!(matches!(res, Err(InstallerError::Cancelled)));
+        assert!(!final_p.exists());
+    }

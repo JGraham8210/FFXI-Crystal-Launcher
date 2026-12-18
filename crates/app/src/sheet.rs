@@ -42,6 +42,7 @@ pub fn render_account_sheet(
         .id("sheet-backdrop")
         .absolute()
         .inset_0()
+        .occlude()
         .bg(hsla(0.0, 0.0, 0.0, 0.56))
         .flex()
         .justify_end()
@@ -161,7 +162,8 @@ pub fn render_account_sheet(
                                 t("Your PlayOnline ID")
                             };
                             let pol_pass_too_long = pol_password_exceeds_limit(&draft.pol_password);
-                            let pol_btn_lbl = if draft.pol_password.is_empty() && acc.has_saved_credentials { t("Change") } else if draft.show_pol_pass && !privacy_on { t("Hide") } else { t("Show") };
+                            let has_saved_creds = acc.has_saved_credentials;
+                            let pol_btn_lbl = if draft.pol_password.is_empty() && has_saved_creds { t("Change") } else if draft.show_pol_pass && !privacy_on { t("Hide") } else { t("Show") };
                             el.child(input_with_btn(
                                 SheetInput {
                                     id: "field-polid",
@@ -174,9 +176,10 @@ pub fn render_account_sheet(
                                 ("sheet-toggle-polid", if draft.show_pol_id && !privacy_on { t("Hide") } else { t("Show") }),
                                 theme,
                                 focus_field(SheetField::PolId, cx),
-                                cx.listener(|this, _, _, cx| {
-                                    this.sheet_draft.show_pol_id = !this.sheet_draft.show_pol_id;
-                                    cx.notify();
+                                cx.listener(move |this, _, _, cx| {
+                                    if this.sheet_draft.toggle_show_pol_id(privacy_on) {
+                                        cx.notify();
+                                    }
                                 }),
                             ))
                             .child(
@@ -193,14 +196,16 @@ pub fn render_account_sheet(
                                         ("sheet-toggle-polpass", pol_btn_lbl),
                                         theme,
                                         focus_field(SheetField::PolPassword, cx),
-                                        cx.listener(|this, _, _, cx| {
-                                            if this.sheet_draft.pol_password.is_empty() {
-                                                this.clear_transient_inputs();
-                                                this.sheet_draft.active_field = Some(SheetField::PolPassword);
-                                            } else {
-                                                this.sheet_draft.show_pol_pass = !this.sheet_draft.show_pol_pass;
+                                        cx.listener(move |this, _, _, cx| {
+                                            match this.sheet_draft.handle_pol_pass_button(has_saved_creds, privacy_on) {
+                                                Some(true) => {
+                                                    this.clear_transient_inputs();
+                                                    this.sheet_draft.active_field = Some(SheetField::PolPassword);
+                                                    cx.notify();
+                                                }
+                                                Some(false) => cx.notify(),
+                                                None => {}
                                             }
-                                            cx.notify();
                                         }),
                                     ))
                                     .child(txt(11.5, theme.faint, t("Legacy PlayOnline password (up to 15 bytes — separate from Square Enix password).")))

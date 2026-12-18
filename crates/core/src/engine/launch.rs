@@ -188,21 +188,33 @@ impl Engine {
             );
             return;
         }
-        if self
+        if let Some(inst) = self
             .config
             .installations
             .iter()
             .find(|i| i.id == acc.install_id)
-            .is_some_and(|inst| self.install_needs_prelaunch_update(inst))
         {
-            self.logs.info(
-                "updater",
-                format!(
-                    "Skipping pre-sign-in for '{}' while retail install needs update",
-                    acc.name
-                ),
-            );
-            return;
+            if self.install_needs_prelaunch_update(inst) {
+                self.logs.info(
+                    "updater",
+                    format!(
+                        "Skipping pre-sign-in for '{}' while retail install needs update",
+                        acc.name
+                    ),
+                );
+                return;
+            }
+            if auto_presign && !self.is_wrapper_ready_for_auto_presign(inst.wrapper) {
+                self.logs.info(
+                    "graphics",
+                    format!(
+                        "Deferring automatic pre-sign-in for '{}' until {} is ready",
+                        acc.name,
+                        inst.wrapper.label()
+                    ),
+                );
+                return;
+            }
         }
 
         let Some((acc, inst, spec)) =
@@ -388,9 +400,25 @@ impl Engine {
         }
         // Stop any active startup page-cache prefetch so it never contends with FFXI `.DAT` reads.
         cancel_startup_prefetch();
-        if matches!(acc_probe.target, ServerTarget::LandSandBoat { .. }) {
-            self.start_lsb_private_launch(idx);
-            return;
+        match &acc_probe.target {
+            ServerTarget::LandSandBoat { .. } => {
+                self.start_lsb_private_launch(idx);
+                return;
+            }
+            ServerTarget::ExternalBootloader { name, .. } => {
+                let sess = self.sessions.entry(acc_probe.id.clone()).or_default();
+                sess.lamp = AccountLamp::Error;
+                sess.status_text = "Switch to LandSandBoat".into();
+                self.logs.error(
+                    "engine",
+                    format!(
+                        "Cannot launch '{}' with legacy External Bootloader ('{name}'): edit this account and switch its target to native LandSandBoat",
+                        acc_probe.name
+                    ),
+                );
+                return;
+            }
+            ServerTarget::Retail { .. } => {}
         }
 
         let has_host = self.supervisor.has_host(&acc_probe.id);

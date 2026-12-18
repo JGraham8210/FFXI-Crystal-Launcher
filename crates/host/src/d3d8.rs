@@ -76,6 +76,7 @@ pub struct GfxRuntimeState {
     ghost_hidden_since_ms: AtomicU64,
     ghost_vram_evicted: AtomicBool,
     device_lost_virtualized: AtomicBool,
+    pending_foreground: AtomicBool,
 }
 
 impl GfxRuntimeState {
@@ -117,6 +118,7 @@ impl GfxRuntimeState {
             ghost_hidden_since_ms: AtomicU64::new(0),
             ghost_vram_evicted: AtomicBool::new(false),
             device_lost_virtualized: AtomicBool::new(false),
+            pending_foreground: AtomicBool::new(false),
         }
     }
 
@@ -136,6 +138,11 @@ impl GfxRuntimeState {
     }
     pub(crate) fn mark_pending_ram_trim(&self) { self.pending_ram_trim.store(true, Ordering::Release); }
     pub fn take_pending_ram_trim(&self) -> bool { self.pending_ram_trim.swap(false, Ordering::AcqRel) }
+    pub(crate) fn set_pending_foreground(&self, pending: bool) { self.pending_foreground.store(pending, Ordering::Release); }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub(crate) fn has_pending_foreground(&self) -> bool { self.pending_foreground.load(Ordering::Acquire) }
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub(crate) fn take_pending_foreground(&self) -> bool { self.pending_foreground.swap(false, Ordering::AcqRel) }
     pub fn note_wm_focus(&self, focused: bool) { self.wm_focused.store(focused, Ordering::Release); }
     #[cfg(all(windows, target_arch = "x86"))]
     pub(crate) fn wm_focused(&self) -> bool { self.wm_focused.load(Ordering::Acquire) }
@@ -336,7 +343,9 @@ impl GfxRuntimeState {
         self.settled_initial_pos.store(false, Ordering::Release);
         self.clear_ghost_hidden_tracking();
         self.device_lost_virtualized.store(false, Ordering::Release);
+        self.pending_foreground.store(false, Ordering::Release);
         self.eco.clear_summon_grace();
+        self.eco.set_focused(true);
         self.eco.set_external_focus(None);
         self.eco.set_hovered(false);
         self.eco.set_game_context(false, false);
@@ -417,8 +426,8 @@ impl GfxRuntimeState {
 
         Telemetry {
             fps: (self.last_fps_x10.load(Ordering::Relaxed) as f32) / 10.0,
-            gpu_draw_skipped: self.is_device_lost_virtualized()
-                || (!self.is_passthrough_only() && self.eco.should_skip_gpu_draw()),
+            gpu_draw_skipped: !self.is_passthrough_only()
+                && (self.is_device_lost_virtualized() || self.eco.should_skip_gpu_draw()),
             window_hidden: self.window_hidden.load(Ordering::Acquire),
             focused: self.eco.is_focused(),
             frame_count: self.frame_count.load(Ordering::Relaxed),
@@ -581,5 +590,41 @@ mod tests {
         assert!(!state.should_poll_game_context(2));
         state.set_native_fps(NativeFpsMode::Fps60SafeCutscenes);
         assert!(state.should_poll_game_context(2));
+    }
+
+    #[test]
+    fn passthrough_never_skips_present_even_under_device_lost_and_summon_arms_pending_foreground() {
+        assert!(!effective_skip_gpu_draw(true, true, true));
+        assert!(!effective_skip_gpu_draw(true, true, false));
+        assert!(!effective_skip_gpu_draw(true, false, true));
+        assert!(effective_skip_gpu_draw(false, true, false));
+        assert!(effective_skip_gpu_draw(false, false, true));
+        assert!(!effective_skip_gpu_draw(false, false, false));
+
+        let eco = Arc::new(EcoController::new());
+        let state = GfxRuntimeState::new(eco);
+        state.device_lost_virtualized.store(true, Ordering::Release);
+        assert!(state.snapshot_telemetry().gpu_draw_skipped);
+        state.set_passthrough_only(true);
+        assert!(
+            !state.snapshot_telemetry().gpu_draw_skipped,
+            "XIris passthrough must never report or perform GPU draw skipping during device-lost"
+        );
+
+        assert!(!state.has_pending_foreground());
+        state.summon_window();
+        #[cfg(not(windows))]
+        {
+            assert!(state.has_pending_foreground());
+            assert!(state.take_pending_foreground());
+            assert!(!state.has_pending_foreground());
+        }
+        #[cfg(windows)]
+        {
+            state.set_pending_foreground(true);
+            assert!(state.has_pending_foreground());
+            assert!(state.take_pending_foreground());
+            assert!(!state.has_pending_foreground());
+        }
     }
 }

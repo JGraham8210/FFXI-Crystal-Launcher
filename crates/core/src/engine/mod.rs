@@ -31,7 +31,9 @@ pub use types::{
     FFXIAH_SERVERS,
 };
 
-use import_merge::{apply_bundle_to_state, rebind_placeholder_retail_accounts};
+use import_merge::{
+    apply_bundle_to_state, deduplicate_installation_ids, rebind_placeholder_retail_accounts,
+};
 #[cfg(target_os = "windows")]
 use import_merge::heal_windows_legacy_dxvk_config;
 use poll::{allow_foreground_handoff, ensure_and_open_dir, format_compact_duration};
@@ -46,8 +48,8 @@ use crate::discord::{DiscordRpcWorker, DiscordStatus, DEFAULT_DISCORD_APP_ID};
 use crate::discovery::{
     detect_linux_compositor, discover_ashita_inis, discover_environment_with_hints,
     discover_monitors, discover_windower_profiles,
-    has_polcore_dll, probe_pol_dir, probe_system_health, DiscoveredEnvironment, GameCompatReport, LinuxCompositor,
-    MonitorInfo, SystemHealth, WaylandWindowTarget,
+    has_polcore_dll, probe_pol_dir, probe_system_health, unique_install_id, DiscoveredEnvironment,
+    GameCompatReport, LinuxCompositor, MonitorInfo, SystemHealth, WaylandWindowTarget,
 };
 use crate::game_settings::{self, GameSettingsBackup};
 use crate::graphics::{self, DgVoodooProgress, XIrisAddonStatus, XIrisUpdateState};
@@ -399,11 +401,15 @@ impl Engine {
                     .iter()
                     .any(|e| e.ffxi_dir.eq_ignore_ascii_case(&inst.ffxi_dir))
                 {
-                    config.installations.insert(0, inst.clone());
+                    let mut inst = inst.clone();
+                    let base = if inst.id.trim().is_empty() { "retail" } else { inst.id.trim() };
+                    inst.id = unique_install_id(base, &config.installations);
+                    config.installations.insert(0, inst);
                     added_on_boot += 1;
                 }
             }
         }
+        let deduped_installs = deduplicate_installation_ids(&mut config.installations);
         let mut applied_v1_wrapper = false;
         if let Some(pref) = v1_preferred_wrapper {
             for inst in &mut config.installations {
@@ -416,7 +422,8 @@ impl Engine {
         let rebound_on_boot = rebind_placeholder_retail_accounts(&mut config, &logs);
 
         // Automatically heal any saved retail installation whose `pol_dir` does not contain `polcore.dll`
-        let mut repaired_pol = added_on_boot > 0 || rebound_on_boot > 0 || applied_v1_wrapper;
+        let mut repaired_pol =
+            added_on_boot > 0 || rebound_on_boot > 0 || applied_v1_wrapper || deduped_installs;
         for inst in &mut config.installations {
             if !inst.patch_locked
                 && !has_polcore_dll(&inst.pol_dir)
@@ -532,6 +539,13 @@ impl Engine {
             DiscordStatus::Disabled
         };
         release::clean_stale_apply_helpers(&release::updates_dir(&data_dir));
+        if let Some(install_dir) = supervisor
+            .host_exe()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            release::clean_stale_inuse_pol_files(install_dir);
+        }
         let game_settings_backups = game_settings::list_backups(&data_dir);
         let lsb_state = private_launch::LsbEngineState::new(&data_dir);
         let hook_mgr = hook_manager_ops::HookManagerEngineState::new(&data_dir);

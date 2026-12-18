@@ -125,7 +125,6 @@ pub fn render_settings_page(
                                     el.child(
                                         deferred(
                                             popover_menu("settings-lang-popover", theme)
-                                                .occlude()
                                                 .top(px(38.0))
                                                 .right_0()
                                                 .w(px(164.0))
@@ -246,7 +245,6 @@ pub(crate) fn render_settings_for_bar(
                             el.child(
                                 deferred(
                                     popover_menu("set-bar-acc-popover", theme)
-                                        .occlude()
                                         .top(px(34.0))
                                         .left(px(78.0))
                                         .min_w(px(220.0))

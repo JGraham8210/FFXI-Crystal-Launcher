@@ -400,3 +400,36 @@ FastVideoMemoryAccess                = false\r\n";
         fs::create_dir(dir.join("ReShade.ini")).unwrap();
         assert!(apply_reshade_preset(&data_dir, &preset_src).is_err());
     }
+
+    #[test]
+    fn dgvoodoo_fast_skip_requires_verified_d3d8_cpl_and_default_conf() {
+        let root = TestDir::new("dg-fast-skip");
+        let dir = dgvoodoo_dir(&root.join("data"));
+        fs::create_dir_all(&dir).unwrap();
+
+        let d3d8 = fake_pe_bytes_tagged(b"dg-d3d8");
+        let cpl = fake_pe_bytes_tagged(b"dg-cpl");
+        let d3d8_hash = sha256_hex(&d3d8);
+        let cpl_hash = sha256_hex(&cpl);
+
+        fs::write(dir.join("D3D8.dll"), &d3d8).unwrap();
+        fs::write(dir.join("dgVoodooCpl.exe"), &cpl).unwrap();
+        fs::write(dir.join("pol.exe"), b"host").unwrap();
+        fs::write(dir.join("dgVoodoo.conf"), SAMPLE_STOCK_CONF).unwrap();
+        fs::write(dir.join("dgVoodoo.default.conf"), SAMPLE_STOCK_CONF).unwrap();
+        assert!(dgvoodoo_complete_and_verified_with_hashes(&dir, &d3d8_hash, &cpl_hash));
+
+        // Missing dgVoodoo.default.conf must fail fast-skip so repair restores it.
+        fs::remove_file(dir.join("dgVoodoo.default.conf")).unwrap();
+        assert!(!dgvoodoo_complete_and_verified_with_hashes(&dir, &d3d8_hash, &cpl_hash));
+        fs::write(dir.join("dgVoodoo.default.conf"), SAMPLE_STOCK_CONF).unwrap();
+
+        // Corrupt dgVoodooCpl.exe must fail fast-skip.
+        fs::write(dir.join("dgVoodooCpl.exe"), b"tampered").unwrap();
+        assert!(!dgvoodoo_complete_and_verified_with_hashes(&dir, &d3d8_hash, &cpl_hash));
+        fs::write(dir.join("dgVoodooCpl.exe"), &cpl).unwrap();
+
+        // Corrupt D3D8.dll must fail fast-skip.
+        fs::write(dir.join("D3D8.dll"), b"tampered").unwrap();
+        assert!(!dgvoodoo_complete_and_verified_with_hashes(&dir, &d3d8_hash, &cpl_hash));
+    }

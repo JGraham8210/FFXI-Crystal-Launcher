@@ -7,6 +7,7 @@ use super::launch_ops::{
 use super::totp_pacing::claim_fresh_totp_at;
 use super::types::TotpClaim;
 mod b2_fixes;
+mod b5_fixes;
 mod migrations;
 mod private_lsb;
 mod runtime;

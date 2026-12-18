@@ -142,6 +142,81 @@ pub fn send_exit_and_close(writer: &Arc<Mutex<Option<TcpStream>>>, code: i32) {
     }
 }
 
+fn try_write_raw_frame(writer: &Arc<Mutex<Option<TcpStream>>>, json: &[u8]) {
+    if let Ok(mut guard) = writer.try_lock()
+        && let Some(ref mut stream) = *guard
+    {
+        let len = (json.len() as u32).to_le_bytes();
+        if stream.write_all(&len).is_err()
+            || stream.write_all(json).is_err()
+            || stream.flush().is_err()
+        {
+            *guard = None;
+        }
+    }
+}
+
+/// Non-blocking, zero-heap-allocation `HostEvent::Log { level: Warn, target: "crash", ... }`
+/// safe inside `SHUTDOWN_TEARDOWN` / `STATUS_HEAP_CORRUPTION` exception filters.
+pub fn try_send_stack_warn_log(
+    writer: &Arc<Mutex<Option<TcpStream>>>,
+    prefix: &str,
+    summary: &str,
+    wine_tag: Option<&str>,
+) {
+    use std::fmt::Write as _;
+    let mut buf = crate::crash::StackBuf::<512>::new();
+    let _ = buf.write_str(r#"{"evt":"log","level":"warn","target":"crash","message":""#);
+    buf.push_json_escaped_reserved(prefix, 2);
+    buf.push_json_escaped_reserved(summary, 2);
+    if let Some(w) = wine_tag {
+        buf.push_json_escaped_reserved(" [Wine ", 2);
+        buf.push_json_escaped_reserved(w, 2);
+        buf.push_json_escaped_reserved("]", 2);
+    }
+    let _ = buf.write_str(r#""}"#);
+    try_write_raw_frame(writer, buf.as_bytes());
+}
+
+/// Non-blocking, zero-heap-allocation `HostEvent::CrashNotice { dump_path: None, summary }`
+/// safe inside `STATUS_HEAP_CORRUPTION` / `STATUS_STACK_OVERFLOW` exception filters.
+pub fn try_send_stack_crash_notice(
+    writer: &Arc<Mutex<Option<TcpStream>>>,
+    summary: &str,
+    wine_tag: Option<&str>,
+) {
+    use std::fmt::Write as _;
+    let mut buf = crate::crash::StackBuf::<512>::new();
+    let _ = buf.write_str(r#"{"evt":"crash_notice","dump_path":null,"summary":""#);
+    buf.push_json_escaped_reserved(summary, 2);
+    if let Some(w) = wine_tag {
+        buf.push_json_escaped_reserved(" [Wine ", 2);
+        buf.push_json_escaped_reserved(w, 2);
+        buf.push_json_escaped_reserved("]", 2);
+    }
+    let _ = buf.write_str(r#""}"#);
+    try_write_raw_frame(writer, buf.as_bytes());
+}
+
+/// Non-blocking, zero-heap-allocation variant of [`send_exit_and_close`] for use inside
+/// crash/shutdown exception filters where blocking on `writer.lock()` or touching the heap
+/// could deadlock.
+pub fn try_send_exit_and_close(writer: &Arc<Mutex<Option<TcpStream>>>, code: i32) {
+    use std::fmt::Write as _;
+    if let Ok(mut guard) = writer.try_lock()
+        && let Some(mut stream) = guard.take()
+    {
+        let mut buf = crate::crash::StackBuf::<96>::new();
+        let _ = write!(&mut buf, r#"{{"evt":"stage","stage":"exited","code":{code}}}"#);
+        let json = buf.as_bytes();
+        let len = (json.len() as u32).to_le_bytes();
+        let _ = stream.write_all(&len);
+        let _ = stream.write_all(json);
+        let _ = stream.flush();
+        let _ = stream.shutdown(Shutdown::Write);
+    }
+}
+
 /// Non-blocking IPC send used inside crash handlers so a fault on a thread already holding
 /// `writer` can never self-deadlock.
 pub fn try_send_event(writer: &Arc<Mutex<Option<TcpStream>>>, event: &HostEvent) {
@@ -181,6 +256,15 @@ pub(crate) fn send_log(
             message,
         },
     );
+}
+
+fn cancel_otp_mailbox(otp_box: &(Mutex<OtpMailbox>, Condvar)) {
+    let (lock, cvar) = otp_box;
+    if let Ok(mut guard) = lock.lock() {
+        guard.clear_code();
+        guard.cancelled = true;
+        cvar.notify_all();
+    }
 }
 
 fn cancel_deferred_sqex(mailbox: &Mutex<DeferredSqexMailbox>) {
@@ -271,13 +355,18 @@ fn initiate_graceful_stop(
     control: HostControl,
     watchdog_armed: &mut bool,
 ) {
+    crate::crash::set_shutdown_teardown(true);
     ctx.eco.set_mute_in_background(false);
     dsound_proxy::notify_audio_state_changed();
     ctx.shutdown_requested.store(true, Ordering::Release);
+    ctx.eco.wake_pacer();
+    cancel_otp_mailbox(&ctx.otp_box);
     cancel_deferred_sqex(&ctx.deferred_sqex_box);
     let _ = ctx.ctrl_tx.send(control);
     if ctx.gfx.game_hwnd.load(Ordering::Relaxed) != 0 {
-        ctx.gfx.set_window_visible(true);
+        if !ctx.gfx.is_passthrough_only() && ctx.gfx.window_hidden.load(Ordering::Acquire) {
+            ctx.gfx.set_window_visible(true);
+        }
         send_event(&ctx.writer, &HostEvent::Stage(RuntimeStage::SigningOut));
         let _ = ctx.gfx.post_close();
     }
@@ -336,9 +425,6 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         }
                         HostCommand::Launch(spec) => {
                             if !is_reattached_stream {
-                                if spec.start_game_immediately {
-                                    ctx.game_started.store(true, Ordering::Release);
-                                }
                                 let _ = ctx
                                     .ctrl_tx
                                     .send(HostControl::Launch(take_launch_spec(spec)));
@@ -394,13 +480,20 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                         }
                         HostCommand::SetKeepSignedIn { enabled } => {
                             ctx.keep_signed_in.store(*enabled, Ordering::Release);
+                            crate::crash::set_keep_signed_in_hint(*enabled);
                         }
                         HostCommand::SubmitOtp { code } => {
-                            let code = std::mem::take(code);
+                            let mut code = std::mem::take(code);
                             let (lock, cvar) = &*ctx.otp_box;
                             if let Ok(mut guard) = lock.lock() {
-                                guard.store_code(code);
-                                cvar.notify_all();
+                                if guard.cancelled {
+                                    zeroize_string_in_place(&mut code);
+                                } else {
+                                    guard.store_code(code);
+                                    cvar.notify_all();
+                                }
+                            } else {
+                                zeroize_string_in_place(&mut code);
                             }
                         }
                         HostCommand::SubmitDeferredSqexAuth {
@@ -608,16 +701,11 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
             }
 
             zeroize_byte_slice(&mut ctx.reattach_token);
+            crate::crash::set_shutdown_teardown(true);
             ctx.shutdown_requested.store(true, Ordering::Release);
+            ctx.eco.wake_pacer();
             let _ = ctx.ctrl_tx.send(HostControl::Shutdown);
-            {
-                let (lock, cvar) = &*ctx.otp_box;
-                if let Ok(mut guard) = lock.lock() {
-                    guard.clear_code();
-                    guard.cancelled = true;
-                    cvar.notify_all();
-                }
-            }
+            cancel_otp_mailbox(&ctx.otp_box);
             cancel_deferred_sqex(&ctx.deferred_sqex_box);
         })?;
     Ok(())
@@ -773,5 +861,127 @@ mod tests {
             box_state.poll(),
             polcore_bridge::DeferredSqexPoll::Cancelled
         ));
+    }
+
+    #[test]
+    fn try_send_exit_and_close_never_blocks_held_lock_and_flushes_exited_when_free() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().expect("accept");
+            let ev: Option<HostEvent> = read_frame(&mut srv).expect("read Exited");
+            let eof: Option<HostEvent> = read_frame(&mut srv).expect("read EOF");
+            (ev, eof)
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(Some(stream)));
+
+        // Holding the mutex on the same thread must NOT deadlock `try_send_exit_and_close`.
+        let held = writer.lock().expect("lock writer");
+        try_send_exit_and_close(&writer, 0);
+        assert!(held.is_some(), "held lock must leave stream untouched");
+        drop(held);
+
+        // Once unlocked, it flushes `Exited { code: 0 }` and closes the socket cleanly.
+        try_send_exit_and_close(&writer, 0);
+        assert!(writer.lock().expect("lock writer").is_none());
+
+        let (ev, eof) = server.join().expect("server join");
+        assert!(matches!(
+            ev,
+            Some(HostEvent::Stage(RuntimeStage::Exited { code: 0 }))
+        ));
+        assert!(eof.is_none());
+    }
+
+    #[test]
+    fn cancel_otp_mailbox_wakes_waiter_immediately_and_clears_code() {
+        let otp_box = Arc::new((Mutex::new(OtpMailbox::default()), Condvar::new()));
+        let waiter_box = otp_box.clone();
+        let waiter = std::thread::spawn(move || {
+            let (lock, cvar) = &*waiter_box;
+            let mut guard = lock.lock().expect("lock otp");
+            while guard.pending_code.is_none() && !guard.cancelled {
+                let (next, res) = cvar
+                    .wait_timeout(guard, Duration::from_secs(5))
+                    .expect("wait otp");
+                guard = next;
+                if res.timed_out() {
+                    return false;
+                }
+            }
+            guard.cancelled && guard.pending_code.is_none()
+        });
+
+        // Give waiter a brief moment to enter wait_timeout (even if it hasn't yet, `cancelled = true` wakes/skips it).
+        std::thread::sleep(Duration::from_millis(15));
+        cancel_otp_mailbox(&otp_box);
+        assert!(waiter.join().expect("waiter join"));
+    }
+
+    #[test]
+    fn stack_framed_warn_and_crash_notice_roundtrip_valid_json_even_when_truncated() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("local_addr");
+
+        let server = std::thread::spawn(move || {
+            let (mut srv, _) = listener.accept().expect("accept");
+            let e1: Option<HostEvent> = read_frame(&mut srv).expect("read warn");
+            let e2: Option<HostEvent> = read_frame(&mut srv).expect("read crash notice");
+            let e3: Option<HostEvent> = read_frame(&mut srv).expect("read truncated notice");
+            let e4: Option<HostEvent> = read_frame(&mut srv).expect("read exited");
+            let eof: Option<HostEvent> = read_frame(&mut srv).expect("read eof");
+            (e1, e2, e3, e4, eof)
+        });
+
+        let stream = TcpStream::connect(addr).expect("connect");
+        let writer: Arc<Mutex<Option<TcpStream>>> = Arc::new(Mutex::new(Some(stream)));
+
+        try_send_stack_warn_log(
+            &writer,
+            "Shutdown-teardown fault: ",
+            "0xC0000005 \"quoted\" \\path\nline2",
+            Some("9.0"),
+        );
+        try_send_stack_crash_notice(
+            &writer,
+            "[Blame: Unknown] Unhandled STATUS_HEAP_CORRUPTION (0xC0000374) at 0x77001234",
+            None,
+        );
+        let huge = "X".repeat(1000);
+        try_send_stack_crash_notice(&writer, &huge, Some("10.0"));
+        try_send_exit_and_close(&writer, 0);
+
+        let (e1, e2, e3, e4, eof) = server.join().expect("server join");
+        assert!(matches!(
+            e1,
+            Some(HostEvent::Log {
+                level: LogLevel::Warn,
+                ref target,
+                ref message,
+            }) if target == "crash"
+                && message.contains("0xC0000005 \"quoted\" \\path\nline2 [Wine 9.0]")
+        ));
+        assert!(matches!(
+            e2,
+            Some(HostEvent::CrashNotice {
+                dump_path: None,
+                ref summary,
+            }) if summary.contains("STATUS_HEAP_CORRUPTION")
+        ));
+        assert!(matches!(
+            e3,
+            Some(HostEvent::CrashNotice {
+                dump_path: None,
+                ref summary,
+            }) if !summary.is_empty() && summary.len() < 512
+        ));
+        assert!(matches!(
+            e4,
+            Some(HostEvent::Stage(RuntimeStage::Exited { code: 0 }))
+        ));
+        assert!(eof.is_none());
     }
 }

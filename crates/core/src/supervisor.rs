@@ -61,6 +61,23 @@ pub struct ReattachTarget<'a> {
     pub host_wrapper: GraphicsWrapper,
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(super) fn has_remaining_prefix_sibling(
+    guard: &HashMap<String, ActiveHost>,
+    prefix_key: Option<&PathBuf>,
+    exclude_account_id: Option<&str>,
+) -> bool {
+    guard.iter().any(|(id, h)| {
+        if exclude_account_id.is_some_and(|ex| ex == id) {
+            return false;
+        }
+        match prefix_key {
+            Some(key) => h.prefix_key.as_ref() == Some(key),
+            None => true,
+        }
+    })
+}
+
 pub(super) struct ActiveHost {
     pub session_id: u64,
     pub cmd_tx: Sender<Option<HostCommand>>,
@@ -251,7 +268,15 @@ impl Supervisor {
                 drop(host.lsb_proxy.take());
             } else {
                 let _ = host.cmd_tx.send(Some(HostCommand::ForceTerminate));
-                if let Some(pid) = host.child_pid {
+                #[cfg(not(target_os = "windows"))]
+                let has_prefix_sibling = self.hosts.lock().ok().is_some_and(|guard| {
+                    has_remaining_prefix_sibling(&guard, host.prefix_key.as_ref(), None)
+                });
+                #[cfg(target_os = "windows")]
+                let has_prefix_sibling = false;
+                if !has_prefix_sibling
+                    && let Some(pid) = host.child_pid
+                {
                     force_terminate_host_pid(pid);
                 }
                 pending_force.push(host);
@@ -489,13 +514,27 @@ impl Supervisor {
         let connected = Arc::new(AtomicBool::new(false));
         let supports_sibling_spawn = Arc::new(AtomicBool::new(false));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
-        let child_pid = child_opt.as_ref().map(std::process::Child::id);
+        let child_pid = if cfg!(target_os = "windows") && used_ashita_cli {
+            None
+        } else {
+            child_opt.as_ref().map(std::process::Child::id)
+        };
         #[cfg(not(target_os = "windows"))]
         let prefix_key_for_reap = target_prefix_key.clone();
         {
             let mut guard = self.lock_hosts()?;
             if guard.contains_key(&account_id) {
-                if let Some(ref mut proc_child) = child_opt {
+                #[cfg(not(target_os = "windows"))]
+                let skip_kill = has_remaining_prefix_sibling(
+                    &guard,
+                    target_prefix_key.as_ref(),
+                    None,
+                );
+                #[cfg(target_os = "windows")]
+                let skip_kill = false;
+                if !skip_kill
+                    && let Some(ref mut proc_child) = child_opt
+                {
                     terminate_spawned_child(proc_child);
                 }
                 return Err(SupervisorError::AlreadyRunning(account_id));
@@ -574,6 +613,8 @@ impl Supervisor {
                 connected: &connected,
                 supports_sibling_spawn: &supports_sibling_spawn,
                 hosts: &hosts,
+                #[cfg(not(target_os = "windows"))]
+                prefix_key: prefix_key_for_reap.as_ref(),
                 #[cfg(not(target_os = "windows"))]
                 pending_siblings: &pending_siblings,
                 evt_tx: &evt_tx,

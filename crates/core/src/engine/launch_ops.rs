@@ -90,16 +90,43 @@ impl Engine {
         let Some(acc) = self.config.accounts.get(idx).cloned() else {
             return;
         };
-        let was_queued = self.cancel_pending_totp_queues(idx, &acc.id)
+        let mut was_queued = self.cancel_pending_totp_queues(idx, &acc.id)
             || self.cancel_pending_lsb_launch(&acc.id);
+        let mut removed_deferred_launch = false;
+        self.pending_launch_after_check.retain(|_, (queued, _)| {
+            let before = queued.len();
+            queued.retain(|&i| i != idx);
+            if queued.len() < before {
+                removed_deferred_launch = true;
+            }
+            !queued.is_empty()
+        });
+        self.pending_launch_after_update.retain(|_, queued| {
+            let before = queued.len();
+            queued.retain(|&i| i != idx);
+            if queued.len() < before {
+                removed_deferred_launch = true;
+            }
+            !queued.is_empty()
+        });
+        let before_hooks = self.pending_hook_update_launches.len();
+        self.pending_hook_update_launches.retain(|&i| i != idx);
+        if self.pending_hook_update_launches.len() < before_hooks {
+            removed_deferred_launch = true;
+        }
+        was_queued |= removed_deferred_launch;
         let (freed_bucket, was_in_flight) = self
             .sessions
             .get(&acc.id)
             .map(|s| (s.deferred_sqex_otp_bucket_key.clone(), s.totp_auth_in_flight))
             .unwrap_or((None, false));
-        let is_live = self.sessions.get(&acc.id).is_some_and(|s| {
-            matches!(s.lamp, AccountLamp::Game | AccountLamp::Working | AccountLamp::Code)
-        });
+        let is_live = self.supervisor.has_host(&acc.id)
+            || self.sessions.get(&acc.id).is_some_and(|s| {
+                matches!(
+                    s.lamp,
+                    AccountLamp::Game | AccountLamp::Working | AccountLamp::Code
+                ) || s.external_live
+            });
         if !is_live && !was_queued {
             return;
         }

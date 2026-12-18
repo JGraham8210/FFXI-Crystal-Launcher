@@ -116,6 +116,7 @@ pub struct HookManagerInventory {
     pub github_inspect_busy: bool,
     pub github_inspect_result: Option<Result<GithubInspectReport, String>>,
     pub github_check_busy: bool,
+    pub github_batch_busy: bool,
     pub github_updates_available: usize,
     pub github_tracked_count: usize,
 }

@@ -132,6 +132,7 @@ impl HookManagerEngineState {
         self.cached.github_inspect_busy = self.github_inspect_busy;
         self.cached.github_inspect_result = self.github_inspect_result.clone();
         self.cached.github_check_busy = self.github_check_busy || self.github_batch_busy;
+        self.cached.github_batch_busy = self.github_batch_busy;
     }
 
     pub(super) fn set_notice(&mut self, ok: bool, msg: impl Into<String>) {
@@ -174,7 +175,7 @@ fn overlay_github_tracking(
 }
 
 impl Engine {
-    fn ashita_boot_ini_hint(&self) -> Option<String> {
+    pub(super) fn ashita_boot_ini_hint(&self) -> Option<String> {
         self.hook_mgr
             .selected_ashita_ini
             .clone()
@@ -236,6 +237,7 @@ impl Engine {
             github_inspect_busy: self.hook_mgr.github_inspect_busy,
             github_inspect_result: self.hook_mgr.github_inspect_result.clone(),
             github_check_busy: self.hook_mgr.github_check_busy || self.hook_mgr.github_batch_busy,
+            github_batch_busy: self.hook_mgr.github_batch_busy,
             github_updates_available: w_upd + a_upd,
             github_tracked_count: w_gh + a_gh,
         };
@@ -258,6 +260,7 @@ impl Engine {
             if !self.is_hook_write_busy(layer) {
                 let queued = self.take_pending_hook_launches(layer);
                 if !queued.is_empty() {
+                    self.reset_session_status_prefix(&queued, "Updating");
                     self.request_launch_indices(queued);
                 }
             }
@@ -464,6 +467,47 @@ impl Engine {
         }
     }
 
+    /// Download missing `plugins/LuaCore.dll` off the UI thread so installing the XIris Lua addon
+    /// never blocks the GPUI thread on network I/O.
+    pub(super) fn ensure_windower_luacore_async(&mut self, wdir: PathBuf) {
+        if self.is_hook_updating(HookLayer::Windower4) || self.hook_mgr.any_item_op_busy() {
+            self.logs.warn(
+                "graphics",
+                "Windower LuaCore.dll is missing — install LuaCore in Features -> Addons once the current hook task finishes",
+            );
+            return;
+        }
+        self.hook_mgr.busy_item = Some((
+            HookManagerTool::Windower4,
+            HookItemKind::Plugin,
+            "LuaCore".into(),
+        ));
+        self.hook_mgr.sync_transient_flags();
+        self.logs.info(
+            "graphics",
+            "Downloading missing Windower LuaCore.dll in background for XIris addon…",
+        );
+        let tx = self.hook_mgr.tx.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("crystal-windower-luacore".into())
+            .spawn(move || {
+                let result = hook_manager::install_windower_plugin(&wdir, "LuaCore");
+                let _ = tx.send(HookManagerWorkerMsg::WindowerInstallDone {
+                    kind: HookItemKind::Plugin,
+                    name: "LuaCore".into(),
+                    result,
+                });
+            })
+        {
+            self.hook_mgr.busy_item = None;
+            self.hook_mgr.sync_transient_flags();
+            self.logs.warn(
+                "graphics",
+                format!("Could not start background LuaCore.dll download: {err}"),
+            );
+        }
+    }
+
     pub(super) fn install_windower_item_action(&mut self, kind: HookItemKind, name: String) {
         if kind == HookItemKind::PolPlugin || !is_safe_hook_item_name(&name) {
             self.hook_mgr.set_notice(false, "Invalid Windower item name.");
@@ -525,13 +569,59 @@ impl Engine {
         }
     }
 
-    pub(super) fn save_windower_profile_action(&mut self, profile: WindowerProfileSummary) {
+    pub(super) fn save_windower_profile_action(
+        &mut self,
+        profile: WindowerProfileSummary,
+        rename_from: Option<String>,
+    ) {
         let Some(dir) = self.require_windower_dir() else { return };
         match hook_manager::save_windower_profile(&dir, &profile) {
             Ok(()) => {
-                let p = profile.name.trim();
-                let msg = if p.is_empty() { "Saved Windower default profile.".into() } else { format!("Saved Windower profile '{p}'.") };
-                self.hook_mgr.set_notice(true, msg);
+                let p = profile.name.trim().to_string();
+                let mut notice = if p.is_empty() {
+                    "Saved Windower default profile.".into()
+                } else {
+                    format!("Saved Windower profile '{p}'.")
+                };
+                if let Some(old_raw) = rename_from {
+                    let old = old_raw.trim();
+                    if !old.is_empty()
+                        && !old.eq_ignore_ascii_case("Default")
+                        && !old.eq_ignore_ascii_case(&p)
+                    {
+                        match hook_manager::delete_windower_profile(&dir, old) {
+                            Ok(()) => {
+                                let rebound_val = (!p.is_empty()).then(|| p.clone());
+                                let mut rebound = false;
+                                for acc in &mut self.config.accounts {
+                                    if acc
+                                        .windower_profile
+                                        .as_deref()
+                                        .is_some_and(|cur| cur.eq_ignore_ascii_case(old))
+                                    {
+                                        acc.windower_profile = rebound_val.clone();
+                                        rebound = true;
+                                    }
+                                }
+                                if rebound {
+                                    self.save_config();
+                                }
+                            }
+                            Err(err) => {
+                                self.logs.warn(
+                                    "hooks",
+                                    format!(
+                                        "Saved Windower profile '{p}', but could not remove previous profile '{old}': {err}"
+                                    ),
+                                );
+                                notice = format!(
+                                    "Saved Windower profile '{p}', but could not remove '{old}': {err}"
+                                );
+                            }
+                        }
+                    }
+                }
+                self.hook_mgr.set_notice(true, notice);
                 self.refresh_hook_profiles();
                 self.refresh_hook_manager_cache();
             }

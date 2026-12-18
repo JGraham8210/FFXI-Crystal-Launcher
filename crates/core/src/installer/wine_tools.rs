@@ -37,10 +37,16 @@ pub fn prefix_has_dotnet48(wine_prefix: Option<&str>) -> bool {
 /// by `umu-run winetricks`, which exits non-zero if a verb already appears in `winetricks.log`.
 pub fn prefix_missing_windower_linux_verbs(wine_prefix: &Path) -> Vec<&'static str> {
     let mut installed: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for log_path in [
+    let mut log_candidates = vec![
         wine_prefix.join("winetricks.log"),
         wine_prefix.join("pfx").join("winetricks.log"),
-    ] {
+    ];
+    if wine_prefix.file_name().is_some_and(|n| n == "pfx")
+        && let Some(parent) = wine_prefix.parent()
+    {
+        log_candidates.push(parent.join("winetricks.log"));
+    }
+    for log_path in log_candidates {
         if let Ok(text) = std::fs::read_to_string(&log_path) {
             for line in text.lines() {
                 let clean = line.trim().to_ascii_lowercase();
@@ -182,19 +188,13 @@ pub fn run_install_windower_linux_deps(
                     .as_ref()
                     .is_some_and(|p| p.join("protonfixes").is_dir()) =>
                 {
-                    let mut c = Command::new(umu_bin);
-                    if let Some(p) = detected_proton {
-                        c.env("PROTONPATH", p);
-                    }
-                    c.env("GAMEID", "umu-default")
-                        .env("WINEPREFIX", &direct_pfx)
-                        .env("UMU_LOG", "1")
-                        .env(
-                            "PROTON_VERB",
-                            if existing_prefix_active { "runinprefix" } else { "run" },
-                        )
-                        .args(["winetricks", *verb]);
-                    c
+                    build_umu_winetricks_cmd(
+                        umu_bin,
+                        wine_prefix,
+                        detected_proton.as_deref(),
+                        existing_prefix_active,
+                        verb,
+                    )
                 }
                 LinuxCompatRunner::UmuRun {
                     proton_path: Some(proton_dir),
@@ -367,6 +367,39 @@ pub fn run_install_windower_linux_deps(
         });
         Ok(())
     }
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn build_umu_winetricks_cmd(
+    umu_bin: &Path,
+    wine_prefix: &Path,
+    detected_proton: Option<&Path>,
+    existing_prefix_active: bool,
+    verb: &str,
+) -> std::process::Command {
+    let (compat_data, _) = crate::runner::resolve_linux_prefix_dirs(wine_prefix);
+    let _ = std::fs::create_dir_all(&compat_data);
+    #[cfg(unix)]
+    if compat_data.join("drive_c").is_dir() {
+        let pfx_link = compat_data.join("pfx");
+        if std::fs::symlink_metadata(&pfx_link).is_err() {
+            let _ = std::os::unix::fs::symlink(".", &pfx_link);
+        }
+    }
+    let pfx_initialized = compat_data.join("pfx").join("drive_c").is_dir();
+    let prefix_active = existing_prefix_active
+        || crate::runner::is_linux_wineserver_running_for_prefix(Some(wine_prefix));
+
+    let mut c = std::process::Command::new(umu_bin);
+    if let Some(p) = detected_proton {
+        c.env("PROTONPATH", p);
+    }
+    c.env("GAMEID", "umu-default")
+        .env("WINEPREFIX", &compat_data)
+        .env("UMU_LOG", "1");
+    crate::runner::configure_umu_session_env(&mut c, prefix_active && pfx_initialized);
+    c.args(["winetricks", verb]);
+    c
 }
 
 #[cfg(not(target_os = "windows"))]

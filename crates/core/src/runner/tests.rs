@@ -237,7 +237,10 @@ fn linux_wrapper_env_sets_proton_dxvk_d3d8_merges_overrides_and_vkd3d_dxr11() {
         ),
         vec![
             ("PROTON_DXVK_D3D8", "1".into()),
-            ("WINEDLLOVERRIDES", "winemenubuilder.exe=d;d3d8=n,b".into()),
+            (
+                "WINEDLLOVERRIDES",
+                "winemenubuilder.exe=d;d3d8=n,b;d3d9=n,b".into()
+            ),
         ]
     );
     assert_eq!(
@@ -311,18 +314,30 @@ fn detects_legacy_proton_broken_cross_process_d3d12_fences_and_sorts_versions_nu
             > proton_sort_key(Path::new("Proton 9.0"))
     );
 
-    // World-writable Proton directory must be rejected by `normalize_and_validate_proton_dir`.
+    // World-writable Proton directory must be rejected; user-private `0o775` (umask 0002)
+    // must be accepted while root-owned or foreign-group `0o775` is rejected.
     #[cfg(unix)]
     {
+        use super::proton::is_trusted_proton_metadata;
         use std::os::unix::fs::PermissionsExt;
+
+        // Pure metadata policy checks (P1-19):
+        assert!(is_trusted_proton_metadata(0o755, 0, 0, Some(1000), Some(1000)));
+        assert!(is_trusted_proton_metadata(0o775, 1000, 1000, Some(1000), Some(1000)));
+        assert!(!is_trusted_proton_metadata(0o775, 0, 0, Some(1000), Some(1000)));
+        assert!(!is_trusted_proton_metadata(0o775, 0, 1000, Some(1000), Some(1000)));
+        assert!(!is_trusted_proton_metadata(0o775, 1000, 100, Some(1000), Some(1000)));
+        assert!(!is_trusted_proton_metadata(0o777, 1000, 1000, Some(1000), Some(1000)));
+        assert!(!is_trusted_proton_metadata(0o755, 1001, 1000, Some(1000), Some(1000)));
+
         let trusted = root.join("GE-Proton10-25");
         std::fs::create_dir_all(&trusted).unwrap();
-        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&trusted, std::fs::Permissions::from_mode(0o775)).unwrap();
         let script = trusted.join("proton");
         std::fs::write(&script, b"#!/usr/bin/env python3\n").unwrap();
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o775)).unwrap();
 
-        // Passing either the directory or `.../proton` file normalizes to `trusted`.
+        // Passing either the directory or `.../proton` file normalizes to `trusted` under 0o775.
         assert_eq!(
             normalize_and_validate_proton_dir(script.to_str().unwrap()),
             Some(trusted.clone())
@@ -551,4 +566,27 @@ fn proc_locks_detects_active_wineserver_write_lock() {
     assert!(!proc_locks_holds_write_lock(read_only, 0x3b, 19461));
     assert!(!proc_locks_holds_write_lock(sample, 0x3b, 19462));
     assert!(!proc_locks_holds_write_lock(sample, 0x3c, 19461));
+}
+
+#[test]
+fn direct_proton_compat_env_falls_back_when_prefix_or_steam_missing() {
+    use super::linux::resolve_direct_proton_compat_env;
+
+    // Missing wine_prefix + missing Steam client -> falls back to default compat data for both.
+    let (compat, client) = resolve_direct_proton_compat_env(
+        None,
+        None,
+        PathBuf::from("/home/u/.wine"),
+    );
+    assert_eq!(compat, PathBuf::from("/home/u/.wine"));
+    assert_eq!(client, PathBuf::from("/home/u/.wine"));
+
+    // Empty wine_prefix treated as None; explicit Steam root preserved.
+    let (compat2, client2) = resolve_direct_proton_compat_env(
+        Some(Path::new("")),
+        Some(PathBuf::from("/home/u/.local/share/Steam")),
+        PathBuf::from("/home/u/compat/pfx"),
+    );
+    assert_eq!(compat2, PathBuf::from("/home/u/compat"));
+    assert_eq!(client2, PathBuf::from("/home/u/.local/share/Steam"));
 }

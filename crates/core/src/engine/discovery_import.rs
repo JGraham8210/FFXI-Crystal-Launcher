@@ -3,7 +3,7 @@ use super::Engine;
 use crate::config::Installation;
 use crate::discovery::{
     discover_environment_with_hints, discover_monitors,
-    probe_game_compat_for_install,
+    probe_game_compat_for_install, unique_install_id,
 };
 use crate::import::{
     discover_playonline_member_files, forest_data_dir, import_from_forest, import_from_playonline,
@@ -15,7 +15,10 @@ use crystal_ipc::{GraphicsWrapper, Region};
 use std::path::{Path, PathBuf};
 
 
-use super::import_merge::{apply_bundle_to_state, normalize_proton_runner_override, rebind_placeholder_retail_accounts, resolve_custom_game_dirs};
+use super::import_merge::{
+    apply_bundle_to_state, normalize_proton_runner_override, rebind_placeholder_retail_accounts,
+    resolve_custom_game_dirs,
+};
 
 impl Engine {
     pub(super) fn refresh_install_metadata(&mut self) {
@@ -76,7 +79,10 @@ impl Engine {
                 .iter()
                 .any(|e| e.ffxi_dir.eq_ignore_ascii_case(&inst.ffxi_dir))
             {
-                self.config.installations.insert(0, inst.clone());
+                let mut inst = inst.clone();
+                let base = if inst.id.trim().is_empty() { "retail" } else { inst.id.trim() };
+                inst.id = unique_install_id(base, &self.config.installations);
+                self.config.installations.insert(0, inst);
                 added += 1;
             }
         }
@@ -129,11 +135,7 @@ impl Engine {
                             Region::Jp => "jp",
                         }
                     );
-                    let unique_id = if self.config.installations.iter().any(|i| i.id == id) {
-                        format!("{id}-{}", self.config.installations.len() + 1)
-                    } else {
-                        id
-                    };
+                    let unique_id = unique_install_id(&id, &self.config.installations);
                     self.config.installations.insert(
                         0,
                         Installation {

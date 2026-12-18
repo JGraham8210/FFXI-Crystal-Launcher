@@ -5,12 +5,12 @@ use super::*;
 use crate::iat::{loaded_modules, patch_iat_in_module, store_orig_once};
 use crate::win32_util::win::{is_running_under_wine, module_path_and_basename, to_wide_nul};
 use crate::win32_util::x86::{
-    resolve_originals, wide_ptr_to_string, LockFileEx, OwnerOnlySecurity, RawOverlapped,
-    UnlockFileEx,
+    ansi_ptr_to_string_bounded, resolve_originals, wide_ptr_to_string, LockFileEx,
+    OwnerOnlySecurity, RawOverlapped, UnlockFileEx,
 };
 use crystal_ipc::fill_os_random;
 use std::cell::Cell;
-use std::ffi::{c_void, CStr};
+use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
@@ -252,8 +252,10 @@ pub unsafe fn install_in_module(module: *mut c_void) {
             ("KERNEL32.dll", "CreateFileW", hook_create_file_w as *const c_void, &ORIG_CREATE_FILE_W),
             ("KERNEL32.dll", "CreateFile2", hook_create_file_2 as *const c_void, &ORIG_CREATE_FILE_2),
             ("KERNEL32.dll", "CloseHandle", hook_close_handle as *const c_void, &ORIG_CLOSE_HANDLE),
+            ("api-ms-win-core-file-l1-1-0.dll", "CreateFileA", hook_create_file_a as *const c_void, &ORIG_CREATE_FILE_A),
             ("api-ms-win-core-file-l1-1-0.dll", "CreateFileW", hook_create_file_w as *const c_void, &ORIG_CREATE_FILE_W),
             ("api-ms-win-core-file-l1-1-0.dll", "CreateFile2", hook_create_file_2 as *const c_void, &ORIG_CREATE_FILE_2),
+            ("api-ms-win-core-file-l1-2-0.dll", "CreateFile2", hook_create_file_2 as *const c_void, &ORIG_CREATE_FILE_2),
             ("api-ms-win-core-handle-l1-1-0.dll", "CloseHandle", hook_close_handle as *const c_void, &ORIG_CLOSE_HANDLE),
         ];
         for &(dll, name, hook_fn, slot) in hooks {
@@ -599,10 +601,7 @@ macro_rules! create_file_hook {
 }
 
 unsafe fn decode_guarded_ansi(p: *const u8) -> Option<String> {
-    unsafe {
-        any_root_fast_matches_ansi(p)
-            .then(|| CStr::from_ptr(p as *const i8).to_string_lossy().into_owned())
-    }
+    unsafe { any_root_fast_matches_ansi(p).then(|| ansi_ptr_to_string_bounded(p, 32_768)) }
 }
 
 unsafe fn decode_guarded_wide(p: *const u16) -> Option<String> {

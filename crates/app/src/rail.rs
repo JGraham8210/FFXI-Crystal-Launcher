@@ -1,3 +1,4 @@
+mod eco_pill;
 mod menus;
 mod row;
 
@@ -469,6 +470,7 @@ pub fn render_account_rail(
                                 .id("rail-connection-status")
                                 .flex_1()
                                 .min_w_0()
+                                .overflow_hidden()
                                 .rounded(px(6.0))
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.88))
@@ -478,7 +480,7 @@ pub fn render_account_rail(
                                     cx.notify();
                                 }))
                                 .child(if total_count == 0 {
-                                    icon("icons/alert.svg", 13.0, 13.0, theme.sub).into_any_element()
+                                    icon("icons/alert.svg", 13.0, 13.0, theme.sub).flex_shrink_0().into_any_element()
                                 } else {
                                     div()
                                         .w(px(8.0))
@@ -488,13 +490,21 @@ pub fn render_account_rail(
                                         .bg(if active_update_pct.is_some() { theme.ice } else if needs_update { theme.warn } else { theme.ok })
                                         .into_any_element()
                                 })
-                                .child(bold_txt(13.0, if total_count == 0 { theme.sub } else { theme.ink }, status_line).overflow_hidden()),
+                                .child(
+                                    bold_txt(13.0, if total_count == 0 { theme.sub } else { theme.ink }, status_line)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis(),
+                                ),
                         )
                         .when(running_count > 0, |el| {
                             let stop_picked_only = snap.picked_running_count > 0 && snap.picked_running_count < running_count;
                             let stop_count = if stop_picked_only { snap.picked_running_count } else { running_count };
                             el.child(
                                 hstack(6.0)
+                                    .flex_shrink_0()
                                     .when(running_count >= 2, |row| {
                                         row.child(
                                             bold_txt(12.0, theme.ice, t("Tile"))
@@ -506,6 +516,7 @@ pub fn render_account_rail(
                                                 .border_color(theme.line)
                                                 .flex()
                                                 .items_center()
+                                                .whitespace_nowrap()
                                                 .hover(|s| s.bg(theme.fill).text_color(theme.ice_hi))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| this.dispatch(EngineAction::AutoTileRunning, cx))),
@@ -522,6 +533,7 @@ pub fn render_account_rail(
                                             .text_size(px(12.0))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink2)
+                                            .whitespace_nowrap()
                                             .hover(|s| s.bg(theme.fill).text_color(theme.ink))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -616,7 +628,14 @@ pub fn render_account_rail(
                     let show_open_windower = snap.windower_exe_available && snap.picked_hook_label == "Windower 4";
                     hbetween(8.0)
                         .h(px(24.0))
-                        .child(txt(12.5, theme.faint, if snap.picked_names.is_empty() { t("Nothing picked").to_string() } else { snap.picked_names.clone() }).flex_1().min_w_0().overflow_hidden())
+                        .child(
+                            txt(12.5, theme.faint, if snap.picked_names.is_empty() { t("Nothing picked").to_string() } else { snap.picked_names.clone() })
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis(),
+                        )
                         .child(
                             hstack(4.0)
                                 .flex_shrink_0()

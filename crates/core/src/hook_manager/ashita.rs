@@ -134,6 +134,11 @@ fn select_active_boot_ini(boot_inis: &[String], requested: Option<&str>) -> Stri
     boot_inis
         .iter()
         .find(|b| !b.to_ascii_lowercase().starts_with("example"))
+        .or_else(|| {
+            boot_inis
+                .iter()
+                .find(|b| b.eq_ignore_ascii_case("example-retail.ini"))
+        })
         .or_else(|| boot_inis.first())
         .cloned()
         .unwrap_or_else(|| "default.ini".into())

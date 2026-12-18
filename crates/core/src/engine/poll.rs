@@ -14,6 +14,7 @@ use crate::installer::InstallStage;
 use crate::pol::PolSocialState;
 use crate::release::ReleaseUpdateState;
 use crate::updater::InstallUpdateStatus;
+use crystal_ipc::GraphicsWrapper;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -59,24 +60,31 @@ impl Engine {
             }
         }
         while let Ok(prog) = self.dg_job_rx.try_recv() {
+            let mut finished_ok = false;
             if !prog.active {
                 if let Some(ref err) = prog.error {
                     self.logs.error("graphics", err.clone());
                 } else {
                     self.logs.info("graphics", prog.step.clone());
+                    finished_ok = true;
                 }
                 self.refresh_fs_probe_cache();
             }
             self.dg_job = (prog.active || prog.error.is_some()).then_some(prog);
+            if finished_ok {
+                self.on_wrapper_ready(GraphicsWrapper::DgVoodoo2);
+            }
             changed = true;
         }
         while let Ok((prog, installed_ver)) = self.xiris_job_rx.try_recv() {
             let mut should_check_xiris = false;
+            let mut finished_ok = false;
             if !prog.active {
                 if let Some(ref err) = prog.error {
                     self.logs.error("graphics", err.clone());
                 } else {
                     self.logs.info("graphics", prog.step.clone());
+                    finished_ok = true;
                     if let Some(version) = installed_ver {
                         self.xiris_update = XIrisUpdateState::UpToDate { version };
                     } else {
@@ -87,6 +95,9 @@ impl Engine {
                 self.refresh_fs_probe_cache();
             }
             self.xiris_job = (prog.active || prog.error.is_some()).then_some(prog);
+            if finished_ok {
+                self.on_wrapper_ready(GraphicsWrapper::XIris);
+            }
             #[cfg(not(test))]
             if should_check_xiris && self.cached_xiris_installed {
                 self.check_xiris_update();
@@ -260,7 +271,11 @@ impl Engine {
             self.install_update_status.insert(inst_id.clone(), status);
             if let Some((queued, _)) = self.pending_launch_after_check.remove(&inst_id) {
                 self.reset_session_status_prefix(&queued, "Checking for updates");
-                if needs_update {
+                let update_active_for_inst = self
+                    .update_job
+                    .as_ref()
+                    .is_some_and(|j| j.active && j.install_id == inst_id);
+                if needs_update || update_active_for_inst {
                     start_update_after_check.push((inst_id, queued));
                 } else {
                     for idx in queued {
@@ -274,12 +289,21 @@ impl Engine {
             self.refresh_fs_probe_cache();
             changed = true;
         }
-        // Guard against a stalled network update probe holding Play clicks indefinitely.
+        // Guard against a stalled network update probe holding Play clicks indefinitely,
+        // without ever expiring launches while an active update/repair/verify job owns the install.
         let check_timeout = Duration::from_secs(5);
+        let active_update_install = self
+            .update_job
+            .as_ref()
+            .filter(|j| j.active)
+            .map(|j| j.install_id.as_str());
         let timed_out_checks: Vec<String> = self
             .pending_launch_after_check
             .iter()
-            .filter(|(_, (_, started))| started.elapsed() >= check_timeout)
+            .filter(|(inst_id, (_, started))| {
+                active_update_install != Some(inst_id.as_str())
+                    && started.elapsed() >= check_timeout
+            })
             .map(|(id, _)| id.clone())
             .collect();
         for inst_id in timed_out_checks {
@@ -305,6 +329,7 @@ impl Engine {
             changed = true;
         }
         let mut launch_after_update: Vec<usize> = Vec::new();
+        let mut requeue_after_verify: Vec<usize> = Vec::new();
         let mut update_finished = false;
         while let Ok(prog) = self.update_rx.try_recv() {
             if let Some(ref summary) = prog.summary {
@@ -340,9 +365,14 @@ impl Engine {
                 if let Some(queued) = self.pending_launch_after_update.remove(&prog.install_id) {
                     self.reset_session_status_prefix(&queued, "Updating");
                     if prog.succeeded {
+                        let target = if prog.is_verify {
+                            &mut requeue_after_verify
+                        } else {
+                            &mut launch_after_update
+                        };
                         for idx in queued {
-                            if !launch_after_update.contains(&idx) {
-                                launch_after_update.push(idx);
+                            if !target.contains(&idx) {
+                                target.push(idx);
                             }
                         }
                     }
@@ -353,6 +383,10 @@ impl Engine {
         }
         for idx in launch_after_update {
             self.launch_index(idx);
+            changed = true;
+        }
+        if !requeue_after_verify.is_empty() {
+            self.request_launch_indices(requeue_after_verify);
             changed = true;
         }
         for (inst_id, queued) in start_update_after_check {

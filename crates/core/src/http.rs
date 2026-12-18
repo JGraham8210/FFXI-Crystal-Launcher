@@ -557,6 +557,14 @@ pub(crate) struct FileDownloadSpec<'a> {
     pub allow_resume: bool,
 }
 
+fn append_download_timeout_args(cmd: &mut Command, max_time_secs: Option<u32>) {
+    if let Some(mt) = max_time_secs {
+        cmd.args(["--max-time", &mt.to_string()]);
+    } else {
+        cmd.args(["--speed-limit", "1", "--speed-time", "30"]);
+    }
+}
+
 pub(crate) fn download_file_to_path<F>(
     spec: &FileDownloadSpec<'_>,
     cancel: &AtomicBool,
@@ -622,9 +630,7 @@ where
         if spec.http2 && system_curl_supports_http2() {
             cmd.arg("--http2");
         }
-        if let Some(mt) = spec.max_time_secs {
-            cmd.args(["--max-time", &mt.to_string()]);
-        }
+        append_download_timeout_args(&mut cmd, spec.max_time_secs);
         if spec.retries > 0 {
             cmd.args(["--retry", &spec.retries.to_string()]);
         }
@@ -774,4 +780,32 @@ where
         "download failed after range-restart fallback for {}",
         spec.url
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_download_timeout_args;
+    use std::ffi::OsStr;
+    use std::process::Command;
+
+    #[test]
+    fn download_timeout_args_add_low_speed_stall_guard_when_max_time_is_none() {
+        let mut unbounded = Command::new("curl");
+        append_download_timeout_args(&mut unbounded, None);
+        let args: Vec<&OsStr> = unbounded.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                OsStr::new("--speed-limit"),
+                OsStr::new("1"),
+                OsStr::new("--speed-time"),
+                OsStr::new("30"),
+            ]
+        );
+
+        let mut bounded = Command::new("curl");
+        append_download_timeout_args(&mut bounded, Some(45));
+        let bargs: Vec<&OsStr> = bounded.get_args().collect();
+        assert_eq!(bargs, vec![OsStr::new("--max-time"), OsStr::new("45")]);
+    }
 }

@@ -461,6 +461,22 @@ pub(super) fn remove_file_or_rename_aside_if_locked(path: &Path) -> io::Result<(
     }
 }
 
+pub(super) fn dgvoodoo_complete_and_verified_with_hashes(
+    dir: &Path,
+    expected_d3d8_sha256: &str,
+    expected_cpl_sha256: &str,
+) -> bool {
+    let d3d8 = dir.join("D3D8.dll");
+    let cpl = dir.join("dgVoodooCpl.exe");
+    let default_conf = dir.join("dgVoodoo.default.conf");
+    dgvoodoo_installed(dir)
+        && is_real_file(&d3d8)
+        && is_real_file(&cpl)
+        && is_real_file(&default_conf)
+        && verify_file_sha256_hex(&d3d8, expected_d3d8_sha256).is_ok()
+        && verify_file_sha256_hex(&cpl, expected_cpl_sha256).is_ok()
+}
+
 /// Download, SHA-256 verify, and stage `dgVoodoo2` beside a copy of 32-bit `pol.exe`,
 /// reporting percentage progress (`0..=100`) to `on_progress`.
 pub fn install_dgvoodoo_with_progress(
@@ -470,7 +486,7 @@ pub fn install_dgvoodoo_with_progress(
     mut on_progress: impl FnMut(&str, u8),
 ) -> io::Result<PathBuf> {
     let dir = dgvoodoo_dir(data_dir);
-    if dgvoodoo_installed(&dir) {
+    if dgvoodoo_complete_and_verified_with_hashes(&dir, DG_D3D8_SHA256, DG_CPL_SHA256) {
         on_progress("Syncing host binary…", 85);
         let _ = sync_wrapper_host(&dir, host_exe)?;
         on_progress("dgVoodoo2 ready", 100);
@@ -568,11 +584,14 @@ fn stage_dgvoodoo_files(
     // Destination directory already exists (e.g. preserved `dgVoodoo.conf` / ReShade files
     // after a previous uninstall); merge binaries atomically without clobbering user files.
     fs::create_dir_all(dir)?;
+    sweep_stale_old_host_binaries(dir);
     for name in ["D3D8.dll", "dgVoodooCpl.exe", "dgVoodoo.default.conf", "pol.exe"] {
         let bytes = fs::read(staged.join(name))?;
         let dst = dir.join(name);
         if name == "pol.exe" {
             write_host_exe_resilient(&dst, &bytes)?;
+        } else if name.ends_with(".dll") || name.ends_with(".exe") {
+            write_binary_resilient(&dst, &bytes)?;
         } else {
             write_private_atomic(&dst, &bytes)?;
         }

@@ -148,7 +148,11 @@ impl CrystalApp {
             return;
         }
         let body = self.friends_ui.composer_draft.trim().to_string();
-        let subject = self.friends_ui.subject_draft.trim().to_string();
+        let subject = if self.friends_ui.show_subject {
+            self.friends_ui.subject_draft.trim().to_string()
+        } else {
+            String::new()
+        };
         if !body.is_empty()
             && crystal_core::pol_wire_byte_len(&body) <= crystal_core::POL_MAX_BODY_BYTES
             && (!self.friends_ui.show_subject
@@ -157,6 +161,9 @@ impl CrystalApp {
             self.friends_ui.composer_draft.clear();
             self.friends_ui.subject_draft.clear();
             self.friends_ui.show_subject = false;
+            if self.friends_ui.active_input == Some(FriendsInputField::Subject) {
+                self.friends_ui.active_input = Some(FriendsInputField::Composer);
+            }
             self.dispatch(
                 EngineAction::SocialSendMessage {
                     peer_handle,
@@ -335,18 +342,14 @@ impl CrystalApp {
             && !modal_open
             && self.page == Page::Settings
             && self.settings_tab == SettingsTab::System
-            && let Some((ref path, ref mut buf)) = self.companion_arg_edit
+            && let Some((_, ref mut buf)) = self.companion_arg_edit
         {
             match handle_inline_edit(buf, ev, cx) {
                 InlineEdit::Cancel => {
                     self.companion_arg_edit = None;
                     cx.notify();
                 }
-                InlineEdit::Commit => {
-                    let (p, arguments) = (path.clone(), buf.clone());
-                    self.companion_arg_edit = None;
-                    self.dispatch(EngineAction::SaveCompanionArguments { path: p, arguments }, cx);
-                }
+                InlineEdit::Commit => self.commit_companion_arg_edit(cx),
                 InlineEdit::Changed => cx.notify(),
                 InlineEdit::Ignored => {}
             }

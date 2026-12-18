@@ -274,6 +274,15 @@ impl EcoMode {
     pub const fn default_ghost() -> Self {
         Self::Ghost { target_fps: 10 }
     }
+
+    pub const fn next_cycle(self) -> Self {
+        match self {
+            Self::Full => Self::default_eco(),
+            Self::EcoFps { .. } => Self::default_zero_gpu(),
+            Self::ZeroGpu { .. } => Self::default_ghost(),
+            Self::Ghost { .. } => Self::Full,
+        }
+    }
 }
 
 fn default_peek_draw_x10() -> u8 {

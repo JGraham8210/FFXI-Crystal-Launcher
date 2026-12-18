@@ -40,8 +40,8 @@ impl VerifyCache {
     }
 
     pub(crate) fn save_for_root(&self, root: &Path) {
-        if let Some(path) = cache_path_for_root(root) {
-            let _ = self.save_to_path(&path);
+        if let Some((base_root, path)) = cache_root_and_path(root) {
+            let _ = self.save_to_path_under(&base_root, &path);
         }
     }
 
@@ -99,11 +99,26 @@ impl VerifyCache {
         Some(Self { entries })
     }
 
+    pub(crate) fn save_to_path_under(&self, root: &Path, path: &Path) -> std::io::Result<()> {
+        fs::create_dir_all(root)?;
+        crate::util::reject_symlink_ancestors_in_root(root, path)?;
+        if let Some(parent) = path.parent() {
+            crate::util::create_dirs_confined(root, parent)?;
+        }
+        self.write_encoded(path)
+    }
+
+    #[cfg(test)]
     pub(crate) fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
-        crate::util::reject_ancestor_symlinks(path)?;
+        crate::util::reject_if_symlink(path)?;
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
+            crate::util::reject_if_symlink(parent)?;
         }
+        self.write_encoded(path)
+    }
+
+    fn write_encoded(&self, path: &Path) -> std::io::Result<()> {
         let mut out = Vec::with_capacity(12 + self.entries.len() * 52);
         out.extend_from_slice(CACHE_MAGIC);
         out.extend_from_slice(&CACHE_VERSION.to_le_bytes());
@@ -173,18 +188,20 @@ pub(crate) fn normalize_cache_key(rel: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn cache_path_for_root(root: &Path) -> Option<PathBuf> {
+fn cache_root_and_path(root: &Path) -> Option<(PathBuf, PathBuf)> {
     let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let key = canon.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
     let mut h = Sha256::new();
     h.update(key.as_bytes());
     let digest = h.finalize();
     let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
-    Some(
-        LauncherConfig::default_data_dir()
-            .join("verify-cache")
-            .join(format!("{hex}.bin")),
-    )
+    let data_dir = crate::util::canonicalize_with_tail(&LauncherConfig::default_data_dir());
+    let cache_file = data_dir.join("verify-cache").join(format!("{hex}.bin"));
+    Some((data_dir, cache_file))
+}
+
+fn cache_path_for_root(root: &Path) -> Option<PathBuf> {
+    cache_root_and_path(root).map(|(_, p)| p)
 }
 
 // ─── Directory-batched single-`read_dir` scanner ─────────────────────────────
@@ -208,7 +225,7 @@ pub(super) struct DirEntrySnap {
 
 pub(super) struct ConfinedDirListing {
     dir_path: PathBuf,
-    entries: HashMap<String, DirEntrySnap>,
+    entries: HashMap<String, Vec<DirEntrySnap>>,
     has_any_tmp2: bool,
 }
 
@@ -235,7 +252,7 @@ impl ConfinedDirListing {
             dir_path = join_case_insensitive(&dir_path, std::ffi::OsStr::new(seg));
             reject_if_symlink(&dir_path)?;
         }
-        let mut entries = HashMap::new();
+        let mut entries: HashMap<String, Vec<DirEntrySnap>> = HashMap::new();
         let mut has_any_tmp2 = false;
         if let Ok(rd) = fs::read_dir(&dir_path) {
             for ent in rd.flatten() {
@@ -257,16 +274,13 @@ impl ConfinedDirListing {
                 } else {
                     (0, None)
                 };
-                entries.insert(
-                    low,
-                    DirEntrySnap {
-                        exact_name,
-                        is_file,
-                        is_symlink,
-                        len,
-                        mtime,
-                    },
-                );
+                entries.entry(low).or_default().push(DirEntrySnap {
+                    exact_name,
+                    is_file,
+                    is_symlink,
+                    len,
+                    mtime,
+                });
             }
         }
         Ok(Self {
@@ -274,6 +288,16 @@ impl ConfinedDirListing {
             entries,
             has_any_tmp2,
         })
+    }
+
+    /// Resolve an entry inside this directory matching `join_case_insensitive` semantics:
+    /// prefer an exact-case match first, else the lexicographically smallest case-insensitive match.
+    fn lookup(&self, exact_wanted: &std::ffi::OsStr, lower_key: &str) -> Option<&DirEntrySnap> {
+        let bucket = self.entries.get(lower_key)?;
+        bucket
+            .iter()
+            .find(|s| s.exact_name == exact_wanted)
+            .or_else(|| bucket.iter().min_by(|a, b| a.exact_name.cmp(&b.exact_name)))
     }
 
     /// Decide the `FilePlan` for `block` using the cached directory listing, a caller-reused
@@ -300,7 +324,7 @@ impl ConfinedDirListing {
         }
 
         let name_low = file_name.to_ascii_lowercase();
-        let snap = self.entries.get(&name_low);
+        let snap = self.lookup(std::ffi::OsStr::new(file_name), &name_low);
         if let Some(s) = snap
             && s.is_symlink
         {
@@ -319,7 +343,14 @@ impl ConfinedDirListing {
 
         if self.has_any_tmp2 {
             let tmp2_low = format!("{name_low}.tmp2");
-            if let Some(t2) = self.entries.get(&tmp2_low) {
+            let exact_tmp2_name = {
+                let mut os = snap
+                    .map(|s| s.exact_name.clone())
+                    .unwrap_or_else(|| OsString::from(file_name));
+                os.push(".tmp2");
+                os
+            };
+            if let Some(t2) = self.lookup(&exact_tmp2_name, &tmp2_low) {
                 let tmp2 = self.dir_path.join(&t2.exact_name);
                 if t2.is_symlink {
                     return Err(UpdaterError::Io(std::io::Error::new(

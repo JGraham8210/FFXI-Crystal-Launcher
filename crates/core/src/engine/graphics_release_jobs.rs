@@ -2,8 +2,10 @@
 use super::types::EngineAction;
 use super::{ensure_and_open_dir, Engine};
 use crate::graphics::{self, DgVoodooProgress, XIrisUpdateState};
+use crate::hook_manager::{self, HookItemKind};
 use crate::prereqs::{self, PrereqComponent, PrereqJobProgress};
 use crate::release::{self, ReleaseCheck, ReleaseUpdateState};
+use crate::tool_updates::{find_case_insensitive_dir, find_case_insensitive_file};
 use crystal_ipc::{GraphicsWrapper, HookLayer};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,6 +45,7 @@ impl Engine {
 
     pub(super) fn set_install_wrapper(&mut self, install_id: &str, wrapper: GraphicsWrapper) {
         self.stop_and_wait_idle_hosts_for_install(install_id);
+        self.clear_wrapper_errors_for_install(install_id);
         let mut changed_wrapper = false;
         if let Some(inst) = self
             .config
@@ -59,10 +62,12 @@ impl Engine {
         }
         if changed_wrapper {
             self.save_config();
+            self.refresh_fs_probe_cache();
             if wrapper == GraphicsWrapper::DgVoodoo2 {
                 self.maybe_auto_install_dgvoodoo();
-            } else if wrapper == GraphicsWrapper::XIris {
-                self.refresh_fs_probe_cache();
+            }
+            if self.is_wrapper_ready_for_auto_presign(wrapper) {
+                self.resume_background_for_ready_install(install_id);
             }
             #[cfg(not(test))]
             if wrapper == GraphicsWrapper::XIris
@@ -420,6 +425,46 @@ impl Engine {
             ashita_dir.as_deref(),
         ) {
             Ok(targets) => {
+                if let Some(ref wdir) = windower_dir {
+                    if let Err(err) = hook_manager::toggle_windower_autoload(
+                        wdir,
+                        HookItemKind::Addon,
+                        "xiris",
+                        true,
+                    ) {
+                        self.logs.warn(
+                            "graphics",
+                            format!("Could not enable Windower autoload for XIris addon: {err}"),
+                        );
+                    }
+                    let has_luacore = find_case_insensitive_dir(wdir, "plugins")
+                        .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
+                        .is_some();
+                    if !has_luacore {
+                        self.ensure_windower_luacore_async(wdir.clone());
+                    }
+                }
+                if let Some(ref adir) = ashita_dir {
+                    let ini_hint = self.ashita_boot_ini_hint();
+                    let (_, active_ini, _, _, _) =
+                        hook_manager::scan_ashita_inventory(adir, ini_hint.as_deref());
+                    if !active_ini.is_empty()
+                        && let Err(err) = hook_manager::toggle_ashita_item(
+                            adir,
+                            &active_ini,
+                            HookItemKind::Addon,
+                            "xiris",
+                            true,
+                        )
+                    {
+                        self.logs.warn(
+                            "graphics",
+                            format!(
+                                "Could not enable Ashita autoload for XIris addon in '{active_ini}': {err}"
+                            ),
+                        );
+                    }
+                }
                 self.refresh_fs_probe_cache();
                 self.logs.info(
                     "graphics",

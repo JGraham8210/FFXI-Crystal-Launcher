@@ -151,3 +151,73 @@ use crate::util::{parse_pe32_header, pe32_imports_dll_symbol};
             Region::Jp
         );
     }
+
+    #[test]
+    fn linux_install_ids_include_region_and_deduplicate_collisions() {
+        let mut env = DiscoveredEnvironment::default();
+        let us_id = linux_install_base_id("Games (ffxi-shared)", Region::Us);
+        let jp_id = linux_install_base_id("Games (ffxi-shared)", Region::Jp);
+        let eu_id = linux_install_base_id("Games (ffxi-shared)", Region::Eu);
+        assert_eq!(us_id, "linux-games-ffxi-shared-us");
+        assert_eq!(jp_id, "linux-games-ffxi-shared-jp");
+        assert_eq!(eu_id, "linux-games-ffxi-shared-eu");
+
+        push_linux_install(
+            &mut env,
+            &us_id,
+            "PlayOnline US · Games (ffxi-shared)",
+            Region::Us,
+            Path::new("/pfx/drive_c/Program Files (x86)/PlayOnline/SquareEnix/FINAL FANTASY XI"),
+            Path::new("/pfx/drive_c/Program Files (x86)/PlayOnline/SquareEnix/PlayOnlineViewer"),
+            Some("/pfx".into()),
+        );
+        push_linux_install(
+            &mut env,
+            &jp_id,
+            "PlayOnline JP · Games (ffxi-shared)",
+            Region::Jp,
+            Path::new("/pfx/drive_c/Program Files (x86)/PlayOnline/SQUARE/FINAL FANTASY XI"),
+            Path::new("/pfx/drive_c/Program Files (x86)/PlayOnline/SQUARE/PlayOnlineViewer"),
+            Some("/pfx".into()),
+        );
+        // Same base ID (second US install under another folder in the same prefix) gets `-2` / `-3`.
+        push_linux_install(
+            &mut env,
+            &us_id,
+            "PlayOnline US · Games (ffxi-shared)",
+            Region::Us,
+            Path::new("/pfx/drive_c/Games/PlayOnline/SquareEnix/FINAL FANTASY XI"),
+            Path::new("/pfx/drive_c/Games/PlayOnline/SquareEnix/PlayOnlineViewer"),
+            Some("/pfx".into()),
+        );
+        push_linux_install(
+            &mut env,
+            &us_id,
+            "PlayOnline US · Games (ffxi-shared)",
+            Region::Us,
+            Path::new("/pfx/drive_c/PlayOnline/SquareEnix/FINAL FANTASY XI"),
+            Path::new("/pfx/drive_c/PlayOnline/SquareEnix/PlayOnlineViewer"),
+            Some("/pfx".into()),
+        );
+        // Exact duplicate ffxi_dir is still skipped.
+        push_linux_install(
+            &mut env,
+            &us_id,
+            "Duplicate",
+            Region::Us,
+            Path::new("/pfx/drive_c/Games/PlayOnline/SquareEnix/FINAL FANTASY XI"),
+            Path::new("/pfx/drive_c/Games/PlayOnline/SquareEnix/PlayOnlineViewer"),
+            Some("/pfx".into()),
+        );
+
+        let ids: Vec<&str> = env.installations.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "linux-games-ffxi-shared-us",
+                "linux-games-ffxi-shared-jp",
+                "linux-games-ffxi-shared-us-2",
+                "linux-games-ffxi-shared-us-3",
+            ]
+        );
+    }

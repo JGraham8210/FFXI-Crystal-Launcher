@@ -23,6 +23,13 @@ impl Engine {
         if inst.patch_locked || !Self::install_exists_on_disk(inst) {
             return PrelaunchUpdateGate::Ready;
         }
+        if self
+            .update_job
+            .as_ref()
+            .is_some_and(|j| j.active && j.install_id == inst.id)
+        {
+            return PrelaunchUpdateGate::NeedsUpdate;
+        }
         if !has_patch_ver_files(inst) {
             return PrelaunchUpdateGate::NeedsUpdate;
         }
@@ -128,6 +135,7 @@ impl Engine {
             install_id: inst.id.clone(),
             install_name: inst.name.clone(),
             active: true,
+            is_verify: true,
             step: "Starting file verification…".into(),
             current_file: String::new(),
             checked: 0,
@@ -166,14 +174,16 @@ impl Engine {
                             m
                         }
                     };
-                    let _ = tx.send(UpdateJobProgress::terminal(
+                    let mut term = UpdateJobProgress::terminal(
                         inst.id.clone(),
                         inst.name.clone(),
                         "Verify failed",
                         false,
                         0,
                         Some(msg),
-                    ));
+                    );
+                    term.is_verify = true;
+                    let _ = tx.send(term);
                 }
             })
         {
@@ -350,6 +360,7 @@ impl Engine {
             install_id: inst.id.clone(),
             install_name: inst.name.clone(),
             active: true,
+            is_verify: false,
             step: "Connecting to PlayOnline patch server…".into(),
             current_file: String::new(),
             checked: 0,

@@ -293,6 +293,7 @@ impl GfxRuntimeState {
         };
 
         if want_hidden {
+            self.set_pending_foreground(false);
             #[cfg(windows)]
             unsafe {
                 use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindowAsync, SW_HIDE};
@@ -421,21 +422,37 @@ impl GfxRuntimeState {
             let raw = self.game_hwnd.load(Ordering::Acquire);
             if raw != 0 {
                 let hwnd = raw as HWND;
-                if IsWindowVisible(hwnd) == 0 || self.window_hidden.load(Ordering::Acquire) {
+                let was_hidden =
+                    IsWindowVisible(hwnd) == 0 || self.window_hidden.load(Ordering::Acquire);
+                let was_iconic = IsIconic(hwnd) != 0;
+                if was_hidden {
                     ShowWindowAsync(hwnd, SW_SHOW);
                 }
-                if IsIconic(hwnd) != 0 {
+                if was_iconic {
                     ShowWindowAsync(hwnd, SW_RESTORE);
                 }
-                BringWindowToTop(hwnd);
-                SetForegroundWindow(hwnd);
                 self.window_hidden.store(false, Ordering::Release);
+                if was_hidden || was_iconic {
+                    // Defer BringWindowToTop + SetForegroundWindow to the game thread once
+                    // `ShowWindowAsync` is pumped and `IsWindowVisible(hwnd) != 0`.
+                    self.set_pending_foreground(true);
+                } else {
+                    BringWindowToTop(hwnd);
+                    if SetForegroundWindow(hwnd) == 0 {
+                        self.set_pending_foreground(true);
+                    } else {
+                        self.set_pending_foreground(false);
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
         {
             self.window_hidden.store(false, Ordering::Release);
+            self.set_pending_foreground(true);
         }
+        // Wake after queueing `ShowWindowAsync` so the sleeping Ghost/Eco game thread pumps it immediately.
+        self.eco.wake_pacer();
     }
 
     /// Explicitly show or hide the game window.
@@ -493,8 +510,8 @@ pub(crate) mod x86_window {
         GetCursorPos, GetWindowLongA, GetWindowLongW, GetWindowRect, IsIconic, IsWindowUnicode,
         IsWindowVisible, LoadIconA, SendMessageA, SetWindowLongA, SetWindowLongW, SetWindowPos,
         WindowFromPoint, GA_ROOT, GWL_STYLE, GWL_WNDPROC, ICON_BIG, ICON_SMALL, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, WM_DEVICECHANGE, WM_GETICON, WM_NCDESTROY, WM_SETICON,
-        WS_CAPTION, WS_POPUP,
+        SWP_NOSIZE, SWP_NOZORDER, WM_ACTIVATE, WM_CLOSE, WM_DEVICECHANGE, WM_GETICON,
+        WM_KILLFOCUS, WM_NCDESTROY, WM_SETFOCUS, WM_SETICON, WS_CAPTION, WS_POPUP,
     };
 
     type RawWndProc = unsafe extern "system" fn(HWND, u32, usize, isize) -> isize;
@@ -552,8 +569,40 @@ pub(crate) mod x86_window {
         wparam: usize,
         lparam: isize,
     ) -> isize {
-        if msg == WM_DEVICECHANGE {
-            crate::runtime::win32_input::notify_device_change();
+        match msg {
+            WM_DEVICECHANGE => {
+                crate::runtime::win32_input::notify_device_change();
+            }
+            WM_CLOSE => {
+                crate::crash::set_shutdown_teardown(true);
+                crate::crash::arm_wm_close_fallback_watchdog();
+                if let Some(state) = crate::d3d8::gfx_state() {
+                    state.eco.wake_pacer();
+                }
+            }
+            WM_ACTIVATE => {
+                if let Some(state) = crate::d3d8::gfx_state() {
+                    let active = (wparam & 0xFFFF) != 0 && ((wparam >> 16) & 0xFFFF) == 0;
+                    state.note_wm_focus(active);
+                    state.eco.set_focused(active);
+                    crate::dsound_proxy::notify_audio_state_changed();
+                }
+            }
+            WM_SETFOCUS => {
+                if let Some(state) = crate::d3d8::gfx_state() {
+                    state.note_wm_focus(true);
+                    state.eco.set_focused(true);
+                    crate::dsound_proxy::notify_audio_state_changed();
+                }
+            }
+            WM_KILLFOCUS => {
+                if let Some(state) = crate::d3d8::gfx_state() {
+                    state.note_wm_focus(false);
+                    state.eco.set_focused(false);
+                    crate::dsound_proxy::notify_audio_state_changed();
+                }
+            }
+            _ => {}
         }
         let orig = ORIG_WNDPROC.load(Ordering::Acquire);
         let is_unicode = SUBCLASS_IS_UNICODE.load(Ordering::Acquire);

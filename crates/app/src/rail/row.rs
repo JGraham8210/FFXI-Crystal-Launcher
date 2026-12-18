@@ -1,3 +1,6 @@
+use super::eco_pill::{
+    eco_pill_colors, eco_pill_tooltip_text, resolve_eco_pill, should_show_eco_pill, EcoPillTooltip,
+};
 use super::RailUiState;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
@@ -5,12 +8,42 @@ use crate::widgets::{
 };
 use crate::{CrystalApp, Page, RailMenu};
 use crystal_core::{
-    i18n_fmt as fmt, is_japanese, locale::status, t, AccountLamp, AccountView, AppSnapshot,
-    EngineAction,
+    i18n_fmt as fmt, is_japanese, t, AccountLamp, AccountView, AppSnapshot, EngineAction,
 };
-use crystal_ipc::{EcoMode, EcoRuntimeState};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::time::Duration;
+
+struct ErrorStatusTooltip {
+    message: String,
+    theme: SkylineTheme,
+}
+
+impl Render for ErrorStatusTooltip {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        hstack(6.0)
+            .items_start()
+            .max_w(px(340.0))
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(self.theme.rail)
+            .border_1()
+            .border_color(self.theme.danger.opacity(0.55))
+            .shadow_md()
+            .font_family(SkylineTheme::FONT_SANS)
+            .child(
+                div()
+                    .mt(px(5.0))
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded(px(3.0))
+                    .bg(self.theme.danger)
+                    .flex_shrink_0(),
+            )
+            .child(txt(12.0, self.theme.ink, self.message.clone()).flex_1().min_w_0())
+    }
+}
 
 fn row_action_btn(
     id: SharedString,
@@ -32,6 +65,7 @@ fn row_action_btn(
         .whitespace_nowrap()
         .hover(move |s| s.bg(theme.fill2).text_color(theme.ink))
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
 }
 
@@ -77,64 +111,26 @@ pub(super) fn render_rail_row(
     let ghost_col: Hsla = if theme.light { rgb(0x6E42C1).into() } else { rgb(0xC5A6FA).into() };
     let is_live_game = acc.lamp == AccountLamp::Game || acc.telemetry.frame_count > 0;
     let is_starting = acc.lamp == AccountLamp::Working;
-    let is_ghost = is_live_game && acc.telemetry.window_hidden;
+    let window_hidden = acc.telemetry.window_hidden;
+    let is_ghost = is_live_game && window_hidden;
     let fps = acc.telemetry.fps.round() as u32;
     let draw_fps_x10 = (acc.telemetry.draw_fps.max(0.0) * 10.0).round() as u32;
+    let acc_eco = acc.eco;
+    let acc_eco_state = acc.telemetry.eco_state;
+    let acc_focused = acc.telemetry.focused;
 
-    let use_configured_style = !is_live_game
-        || (fps == 0 && matches!(acc.telemetry.eco_state, EcoRuntimeState::Full | EcoRuntimeState::ForegroundCap | EcoRuntimeState::Passthrough));
-    let (eco_text, eco_border, eco_bg): (Hsla, Hsla, Hsla) = if !use_configured_style {
-        match acc.telemetry.eco_state {
-            EcoRuntimeState::CutsceneBoost => (theme.ok, theme.ok.opacity(0.55), theme.ok.opacity(0.14)),
-            EcoRuntimeState::ZoneSafeCap => (theme.warn, theme.warn.opacity(0.55), theme.warn.opacity(0.14)),
-            EcoRuntimeState::HoverPeek => (theme.ice_hi, theme.ice.opacity(0.75), theme.ice.opacity(0.20)),
-            EcoRuntimeState::Ghost => (ghost_col, ghost_col.opacity(0.50), ghost_col.opacity(0.12)),
-            EcoRuntimeState::ZeroGpuPeek | EcoRuntimeState::ZeroGpuBlack => (theme.ice_hi, theme.ice.opacity(0.55), theme.badge),
-            EcoRuntimeState::EcoFps => (theme.warn, theme.warn.opacity(0.45), theme.warn.opacity(0.10)),
-            EcoRuntimeState::ForegroundCap => (theme.ink2, theme.line, theme.field),
-            EcoRuntimeState::Full | EcoRuntimeState::Passthrough => (theme.sub, theme.hairline, theme.field),
-        }
-    } else {
-        match acc.eco {
-            EcoMode::Full => (theme.sub, theme.hairline, theme.field),
-            EcoMode::EcoFps { .. } => (theme.warn, theme.warn.opacity(0.45), theme.warn.opacity(0.10)),
-            EcoMode::ZeroGpu { .. } => (theme.ice_hi, theme.ice.opacity(0.55), theme.badge),
-            EcoMode::Ghost { .. } => (ghost_col, ghost_col.opacity(0.50), ghost_col.opacity(0.12)),
-        }
-    };
-
-    let eco_pill_label: String = if !is_live_game {
-        status::eco_mode_label(acc.eco).into()
-    } else if is_ghost {
-        match acc.telemetry.eco_state {
-            EcoRuntimeState::CutsceneBoost => format!("{}·{fps}", t("CS")),
-            EcoRuntimeState::ZoneSafeCap => format!("{}·{fps}", t("Zone")),
-            _ => t("Ghost").into(),
-        }
-    } else {
-        match acc.telemetry.eco_state {
-            EcoRuntimeState::CutsceneBoost => format!("{}·{fps}", t("CS")),
-            EcoRuntimeState::ZoneSafeCap => format!("{}·{fps}", t("Zone")),
-            EcoRuntimeState::HoverPeek => format!("{}·{fps}", t("Peek")),
-            EcoRuntimeState::ZeroGpuPeek => {
-                if draw_fps_x10 == 0 {
-                    format!("{fps}·Pk")
-                } else if (8..=12).contains(&draw_fps_x10) {
-                    format!("{fps}·1d")
-                } else if draw_fps_x10 < 10 {
-                    format!("{fps}·0.{}d", draw_fps_x10)
-                } else {
-                    format!("{fps}·{}d", (draw_fps_x10 + 5) / 10)
-                }
-            }
-            EcoRuntimeState::ZeroGpuBlack => format!("{fps}·0G"),
-            EcoRuntimeState::Ghost => t("Ghost").into(),
-            EcoRuntimeState::EcoFps => format!("{}·{fps}", t("Eco")),
-            EcoRuntimeState::ForegroundCap | EcoRuntimeState::Full | EcoRuntimeState::Passthrough => {
-                if fps > 0 { format!("{fps} fps") } else { status::eco_mode_label(acc.eco).into() }
-            }
-        }
-    };
+    let eco_pill = resolve_eco_pill(
+        is_live_game,
+        small,
+        acc_eco,
+        acc_eco_state,
+        window_hidden,
+        fps,
+    );
+    let (eco_text, eco_border, eco_bg, eco_hover_border) =
+        eco_pill_colors(eco_pill.tone, theme, ghost_col);
+    let show_eco_pill = should_show_eco_pill(acc.needs_otp, small, is_ghost, eco_pill.tone);
+    let eco_pill_label = eco_pill.label;
 
     let status_sub: Option<String> = if acc.lamp == AccountLamp::Game {
         match (acc.session_started_clock.as_ref(), acc.telemetry.audio_muted) {
@@ -147,11 +143,17 @@ pub(super) fn render_rail_row(
         Some(t("pre-sign-in").to_string())
     } else if acc.lamp == AccountLamp::SignedIn {
         Some(t("instant play").to_string())
+    } else if acc.lamp == AccountLamp::Error {
+        None
     } else if acc.is_private {
         (!acc.server_label.is_empty()).then(|| redact_sensitive_text(&acc.server_label, snap))
     } else {
         None
     };
+    let status_display = redact_sensitive_text(&acc.status_text, snap);
+    let error_tooltip = (acc.lamp == AccountLamp::Error && !status_display.is_empty())
+        .then(|| status_display.clone());
+    let has_status_sub = status_sub.is_some();
 
     let mode_tag = if theme.light { "light" } else { "dark" };
     let state_tag = match acc.lamp {
@@ -247,7 +249,14 @@ pub(super) fn render_rail_row(
                 .child(
                     hstack(7.0)
                         .h(if small { px(22.0) } else { px(24.0) })
-                        .child(bold_txt(if small { 14.5 } else { 15.0 }, if acc.lamp == AccountLamp::Off { theme.ink2 } else { theme.ink }, acc.display_name.clone()).flex_1().min_w_0().overflow_hidden())
+                        .child(
+                            bold_txt(if small { 14.5 } else { 15.0 }, if acc.lamp == AccountLamp::Off { theme.ink2 } else { theme.ink }, acc.display_name.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis(),
+                        )
                         .when_some(acc.session_elapsed_label.clone(), |el, dur| el.child(mono_txt(11.5, theme.faint, dur)))
                         .when_some(acc.portrait.as_deref(), |el, code| el.child(portrait_badge(code, 20.0, theme)))
                         .child({
@@ -272,13 +281,41 @@ pub(super) fn render_rail_row(
                         .h(px(28.0))
                         .overflow_hidden()
                         .child(
-                            txt(13.0, lamp_color, redact_sensitive_text(&acc.status_text, snap))
+                            hstack(5.0)
+                                .flex_1()
                                 .min_w_0()
                                 .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_weight(if matches!(acc.lamp, AccountLamp::Game | AccountLamp::SignedIn) { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }),
+                                .child(
+                                    txt(13.0, lamp_color, status_display)
+                                        .id(SharedString::from(format!("rail-status-{idx}")))
+                                        .when(!has_status_sub, |el| el.flex_1())
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .font_weight(if matches!(acc.lamp, AccountLamp::Game | AccountLamp::SignedIn) { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
+                                        .when_some(error_tooltip, |el, err_msg| {
+                                            el.tooltip_show_delay(Duration::from_millis(250))
+                                                .tooltip(move |_, cx| {
+                                                    cx.new(|_| ErrorStatusTooltip {
+                                                        message: err_msg.clone(),
+                                                        theme,
+                                                    })
+                                                    .into()
+                                                })
+                                        }),
+                                )
+                                .when_some(status_sub, |row, sub| {
+                                    row.child(
+                                        txt(11.5, theme.faint, sub)
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis(),
+                                    )
+                                }),
                         )
-                        .child(txt(11.5, theme.faint, status_sub.unwrap_or_default()).flex_1().min_w_0().overflow_hidden().whitespace_nowrap())
                         .when(is_ghost && !acc.needs_otp, |el| {
                             el.child(
                                 bold_txt(11.0, ghost_col, t("Summon"))
@@ -295,13 +332,14 @@ pub(super) fn render_rail_row(
                                     .hover(|s| s.text_color(theme.ink))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.dispatch(EngineAction::FocusAccount(idx), cx);
                                     })),
                             )
                         })
-                        .when(!acc.needs_otp, |el| {
+                        .when(show_eco_pill, |el| {
                             let pill_el = if is_japanese() && !eco_pill_label.bytes().any(|b| b.is_ascii_digit()) {
                                 txt(10.5, eco_text, eco_pill_label)
                             } else {
@@ -322,11 +360,37 @@ pub(super) fn render_rail_row(
                                     .items_center()
                                     .justify_center()
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .hover(|s| s.border_color(theme.line).bg(theme.fill2).text_color(theme.ink))
+                                    .hover(move |s| {
+                                        s.border_color(eco_hover_border)
+                                            .bg(theme.fill2)
+                                            .text_color(theme.ink)
+                                    })
+                                    .active(|s| s.opacity(0.80))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
+                                    .tooltip_show_delay(Duration::from_millis(250))
+                                    .tooltip(move |_, cx| {
+                                        let (title, hint) = eco_pill_tooltip_text(
+                                            is_live_game,
+                                            acc_eco,
+                                            acc_eco_state,
+                                            window_hidden,
+                                            acc_focused,
+                                            fps,
+                                            draw_fps_x10,
+                                        );
+                                        cx.new(|_| EcoPillTooltip {
+                                            title,
+                                            hint,
+                                            accent: eco_text,
+                                            theme,
+                                        })
+                                        .into()
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.rail_menu = RailMenu::None;
                                         this.dispatch(EngineAction::CycleAccountEco(idx), cx);
                                     })),
                             )
@@ -341,7 +405,9 @@ pub(super) fn render_rail_row(
                             let otp_acc_id = acc.id.clone();
                             hstack(3.0)
                                 .id(SharedString::from(format!("otp-box-{idx}")))
+                                .flex_shrink_0()
                                 .cursor_text()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.clear_transient_inputs();

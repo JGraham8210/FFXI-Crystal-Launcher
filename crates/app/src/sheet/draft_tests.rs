@@ -399,3 +399,123 @@ fn lsb_tls_toggle_and_credential_helpers_preserve_privacy_and_zeroize() {
     assert!(draft.lsb_new_password.is_empty() && draft.lsb_new_password.capacity() == 0);
     assert!(draft.password.is_empty() && draft.password.capacity() == 0);
 }
+
+#[core::prelude::v1::test]
+fn lsb_auth_port_resets_to_default_when_port_omitted_and_preserves_in_privacy_mode() {
+    let custom_target = ServerTarget::LandSandBoat {
+        name: "Alpha".into(),
+        host: "play.alpha.org".into(),
+        auth_port: 54331,
+        data_port: 54330,
+        view_port: 54002,
+        tls: true,
+        hairpin: false,
+        fingerprint_sha256: Some("bb".repeat(32)),
+    };
+    let acc = sample_account("PrivateAcc", "", custom_target.clone());
+    let mut draft = AccountSheetDraft::from_account(&acc, false);
+    assert_eq!(draft.server_host, "play.alpha.org:54331");
+    assert!(!draft.has_identity_edits(&acc));
+
+    // Stripping `:54331` on the same host resets auth_port to default 54231.
+    draft.server_host = "play.alpha.org".into();
+    assert!(draft.has_identity_edits(&acc));
+    assert_eq!(
+        draft.build_target(),
+        ServerTarget::LandSandBoat {
+            name: "Alpha".into(),
+            host: "play.alpha.org".into(),
+            auth_port: 54231,
+            data_port: 54330,
+            view_port: 54002,
+            tls: true,
+            hairpin: false,
+            fingerprint_sha256: Some("bb".repeat(32)),
+        }
+    );
+
+    // Switching to another default-port server without explicit :port uses 54231.
+    draft.server_host = "play.beta.org".into();
+    assert_eq!(
+        draft.build_target(),
+        ServerTarget::LandSandBoat {
+            name: "play.beta.org".into(),
+            host: "play.beta.org".into(),
+            auth_port: 54231,
+            data_port: 54330,
+            view_port: 54002,
+            tls: true,
+            hairpin: false,
+            fingerprint_sha256: None,
+        }
+    );
+
+    // In Privacy Mode, untouched blank host preserves custom auth_port 54331,
+    // while explicitly entering a host without :port resets auth_port to 54231.
+    let mut priv_draft = AccountSheetDraft::from_account(&acc, true);
+    priv_draft.hairpin = true;
+    assert_eq!(
+        priv_draft.build_target(),
+        ServerTarget::LandSandBoat {
+            name: String::new(),
+            host: String::new(),
+            auth_port: 54331,
+            data_port: 54330,
+            view_port: 54002,
+            tls: true,
+            hairpin: true,
+            fingerprint_sha256: None,
+        }
+    );
+    priv_draft.server_host = "play.beta.org".into();
+    assert_eq!(
+        priv_draft.build_target(),
+        ServerTarget::LandSandBoat {
+            name: "play.beta.org".into(),
+            host: "play.beta.org".into(),
+            auth_port: 54231,
+            data_port: 54330,
+            view_port: 54002,
+            tls: true,
+            hairpin: true,
+            fingerprint_sha256: None,
+        }
+    );
+}
+
+#[core::prelude::v1::test]
+fn sheet_show_toggles_noop_in_privacy_and_gate_pol_pass_focus_on_saved_creds() {
+    let mut draft = empty_draft();
+    // Privacy mode suppresses Show toggles without mutating hidden state.
+    assert!(!draft.toggle_show_pol_id(true));
+    assert!(!draft.show_pol_id);
+    assert!(!draft.toggle_show_totp(true));
+    assert!(!draft.show_totp);
+    assert_eq!(draft.handle_pol_pass_button(false, true), None);
+    assert!(!draft.show_pol_pass);
+
+    // With saved credentials and empty draft, button says "Change" and focuses even in privacy.
+    assert_eq!(draft.handle_pol_pass_button(true, true), Some(true));
+    assert!(!draft.show_pol_pass);
+    assert_eq!(draft.handle_pol_pass_button(true, false), Some(true));
+    assert!(!draft.show_pol_pass);
+
+    // Without saved credentials, empty POL password button says "Show" and toggles visibility.
+    assert_eq!(draft.handle_pol_pass_button(false, false), Some(false));
+    assert!(draft.show_pol_pass);
+    assert_eq!(draft.handle_pol_pass_button(false, false), Some(false));
+    assert!(!draft.show_pol_pass);
+
+    // Non-empty POL password still no-ops under Privacy Mode and toggles when unmasked.
+    draft.pol_password = "secret".into();
+    assert_eq!(draft.handle_pol_pass_button(true, true), None);
+    assert!(!draft.show_pol_pass);
+    assert_eq!(draft.handle_pol_pass_button(true, false), Some(false));
+    assert!(draft.show_pol_pass);
+
+    // Outside privacy mode, POL ID and TOTP toggles work normally.
+    assert!(draft.toggle_show_pol_id(false));
+    assert!(draft.show_pol_id);
+    assert!(draft.toggle_show_totp(false));
+    assert!(draft.show_totp);
+}

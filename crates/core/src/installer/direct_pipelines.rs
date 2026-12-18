@@ -12,7 +12,57 @@ use crate::updater::{run_polp_direct_work, DirectManifestSnapshot, UpdaterError}
 use crate::util::{format_bytes, reject_if_symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+
+pub(super) struct DoneSignal {
+    done: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl DoneSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            done: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub(super) fn notify(&self) {
+        if let Ok(mut d) = self.done.lock() {
+            *d = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Block until `notify()` fires while periodically forwarding `cancel -> abort` so user
+    /// cancellation wakes stalled network/decode loops instead of hanging `.join()`.
+    pub(super) fn wait_forwarding_cancel(&self, cancel: &AtomicBool, abort: &AtomicBool) {
+        let Ok(mut d) = self.done.lock() else {
+            return;
+        };
+        while !*d {
+            if cancel.load(Ordering::Relaxed) {
+                abort.store(true, Ordering::Relaxed);
+            }
+            let Ok((next, _)) = self.cv.wait_timeout(d, Duration::from_millis(50)) else {
+                break;
+            };
+            d = next;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            abort.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+pub(super) struct DoneGuard<'a>(pub(super) &'a DoneSignal);
+
+impl Drop for DoneGuard<'_> {
+    fn drop(&mut self) {
+        self.0.notify();
+    }
+}
 
 pub(super) fn map_polp_err(err: UpdaterError) -> InstallerError {
     match err {
@@ -147,13 +197,22 @@ where
         }
     };
 
+    let polp_done = DoneSignal::new();
+    let pol_indices_ref = &pol_indices;
+    let ffxi_indices_ref = &ffxi_indices;
     let (cab_res, polp_res) = std::thread::scope(|scope| {
-        let h_polp = scope.spawn(|| -> Result<(bool, bool, usize), InstallerError> {
+        let polp_done_ref = &polp_done;
+        let h_polp = scope.spawn(move || -> Result<(bool, bool, usize), InstallerError> {
+            let _done_guard = DoneGuard(polp_done_ref);
             let mut applied = 0usize;
             let mut pol_ok = false;
             let mut ffxi_ok = false;
+            if cancel.load(Ordering::Relaxed) || abort_ref.load(Ordering::Relaxed) {
+                abort_ref.store(true, Ordering::Relaxed);
+                return Err(InstallerError::Cancelled);
+            }
             if let Some(ps) = pol_snap {
-                match run_polp_direct_work(ps, &pol_indices, abort_ref, |_, _, _, _, _, _| {
+                match run_polp_direct_work(ps, pol_indices_ref, abort_ref, |_, _, _, _, _, _| {
                     poll_cancel(abort_ref);
                 }) {
                     Ok(n) => {
@@ -166,8 +225,12 @@ where
                     }
                 }
             }
+            if cancel.load(Ordering::Relaxed) || abort_ref.load(Ordering::Relaxed) {
+                abort_ref.store(true, Ordering::Relaxed);
+                return Err(InstallerError::Cancelled);
+            }
             if let Some(fs_snap) = ffxi_snap {
-                match run_polp_direct_work(fs_snap, &ffxi_indices, abort_ref, |_, _, _, _, _, _| {
+                match run_polp_direct_work(fs_snap, ffxi_indices_ref, abort_ref, |_, _, _, _, _, _| {
                     poll_cancel(abort_ref);
                 }) {
                     Ok(n) => {
@@ -252,6 +315,10 @@ where
         let cabs = h_cabs
             .join()
             .unwrap_or_else(|_| Err(InstallerError::Extract("CAB extractor panicked".into())));
+        if cabs.is_err() {
+            abort_ref.store(true, Ordering::Relaxed);
+        }
+        polp_done.wait_forwarding_cancel(cancel, abort_ref);
         let polp = h_polp
             .join()
             .unwrap_or_else(|_| Err(InstallerError::Network("POLP worker panicked".into())));

@@ -479,6 +479,40 @@ pub(crate) fn reject_ancestor_symlinks(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Verify that `root` and every path component from `root` down to `target` is free of symlinks,
+/// permitting symlinked OS/user ancestors above `root` (e.g. `/home -> /var/home` on Fedora
+/// Atomic/Bazzite, symlinked `~/Games`, or Windows NTFS junctions above the install root).
+pub(crate) fn reject_symlink_ancestors_in_root(root: &Path, target: &Path) -> io::Result<()> {
+    reject_if_symlink(root)?;
+    let rel = target.strip_prefix(root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing write outside root '{}': {}",
+                root.display(),
+                target.display()
+            ),
+        )
+    })?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(seg) => {
+                cur.push(seg);
+                reject_if_symlink(&cur)?;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing traversal in path: {}", target.display()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Validate and split a relative manifest/MSI file path into `(parent_segments, file_name)`,
 /// rejecting NUL, `:`, traversal (`..`), roots/drive prefixes, and reserved updater suffixes.
 pub(crate) fn split_safe_rel_path(

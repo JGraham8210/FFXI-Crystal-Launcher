@@ -246,7 +246,10 @@ pub(crate) fn linux_wrapper_env(
             ("PROTON_DXVK_D3D8", "1".into()),
             (
                 "WINEDLLOVERRIDES",
-                merge_winedlloverrides(existing_winedlloverrides, &[("d3d8", "n,b")]),
+                merge_winedlloverrides(
+                    existing_winedlloverrides,
+                    &[("d3d8", "n,b"), ("d3d9", "n,b")],
+                ),
             ),
         ],
         GraphicsWrapper::DgVoodoo2 => vec![(
@@ -451,8 +454,13 @@ pub(crate) fn is_linux_wineserver_running_for_prefix(prefix: Option<&Path>) -> b
         .any(|(dev, ino)| proc_locks_holds_write_lock(&proc_locks, dev, ino))
 }
 
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+pub(crate) fn is_linux_wineserver_running_for_prefix(_prefix: Option<&Path>) -> bool {
+    false
+}
+
 #[cfg(any(not(target_os = "windows"), test))]
-pub(super) fn configure_umu_session_env(cmd: &mut Command, existing_prefix_active: bool) {
+pub(crate) fn configure_umu_session_env(cmd: &mut Command, existing_prefix_active: bool) {
     cmd.env_remove("UMU_CONTAINER_NSENTER");
     cmd.env(
         "PROTON_VERB",
@@ -462,6 +470,53 @@ pub(super) fn configure_umu_session_env(cmd: &mut Command, existing_prefix_activ
             "waitforexitandrun"
         },
     );
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(super) fn resolve_install_wine_prefix(install: &Installation) -> Option<PathBuf> {
+    install
+        .wine_prefix
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::winreg::find_wine_prefix_root(Path::new(install.ffxi_dir.trim())))
+        .or_else(|| crate::winreg::find_wine_prefix_root(Path::new(install.pol_dir.trim())))
+        .or_else(|| {
+            std::env::var_os("WINEPREFIX")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")))
+}
+
+#[cfg(any(not(target_os = "windows"), test))]
+pub(super) fn resolve_direct_proton_compat_env(
+    wine_prefix: Option<&Path>,
+    steam_root: Option<PathBuf>,
+    fallback_compat_data: PathBuf,
+) -> (PathBuf, PathBuf) {
+    let raw_prefix = wine_prefix
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or(fallback_compat_data);
+    let (compat_data, _) = resolve_linux_prefix_dirs(&raw_prefix);
+    let client_install = steam_root.unwrap_or_else(|| compat_data.clone());
+    (compat_data, client_install)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn default_proton_compat_data_fallback() -> PathBuf {
+    std::env::var_os("STEAM_COMPAT_DATA_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("WINEPREFIX")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".wine")))
+        .unwrap_or_else(|| PathBuf::from("/tmp/crystal-proton-compatdata"))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -508,15 +563,15 @@ pub fn build_linux_compat_command_with_data_dir(
         }
         LinuxCompatRunner::Proton { proton_script } => {
             let mut c = Command::new(proton_script);
-            let mut pfx_initialized = false;
-            if let Some(prefix) = wine_prefix {
-                let compat_data = prepare_proton_compat_data_dir(prefix);
-                pfx_initialized = compat_data.join("pfx").join("drive_c").is_dir();
-                c.env("STEAM_COMPAT_DATA_PATH", &compat_data);
-            }
-            if let Some(steam_root) = detect_steam_client_root() {
-                c.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
-            }
+            let (raw_compat, steam_root) = resolve_direct_proton_compat_env(
+                wine_prefix,
+                detect_steam_client_root(),
+                default_proton_compat_data_fallback(),
+            );
+            let compat_data = prepare_proton_compat_data_dir(&raw_compat);
+            let pfx_initialized = compat_data.join("pfx").join("drive_c").is_dir();
+            c.env("STEAM_COMPAT_DATA_PATH", &compat_data);
+            c.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_root);
             c.arg(if existing_prefix_active && pfx_initialized {
                 "runinprefix"
             } else {
@@ -589,7 +644,8 @@ pub(super) fn spawn_linux_compat(
     existing_prefix_active: bool,
     data_dir: Option<&Path>,
 ) -> Result<Child, RunnerError> {
-    let prefix = install.wine_prefix.as_deref().map(Path::new);
+    let resolved_prefix = resolve_install_wine_prefix(install);
+    let prefix = resolved_prefix.as_deref();
     let mut cmd = build_linux_compat_command_with_data_dir(
         host_exe,
         prefix,

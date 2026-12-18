@@ -7,9 +7,7 @@ use crate::discovery::{
 };
 use crate::hotkeys::HotkeyAction;
 use crate::prereqs::{self};
-use crystal_ipc::{
-    EcoMode, HostCommand,
-};
+use crystal_ipc::HostCommand;
 use std::sync::atomic::Ordering;
 
 
@@ -363,6 +361,9 @@ impl Engine {
                     .unwrap_or(0);
                 self.config.settings.ah_server =
                     FFXIAH_SERVERS[(pos + 1) % FFXIAH_SERVERS.len()].0.into();
+                self.market_search_gen = self.market_search_gen.wrapping_add(1);
+                self.market_searching = false;
+                self.market_search = None;
                 self.save_config();
             }
             EngineAction::SetAhServer(server) => {
@@ -370,6 +371,11 @@ impl Engine {
                     .iter()
                     .find(|(s, _)| s.eq_ignore_ascii_case(server.trim()))
                 {
+                    if !self.config.settings.ah_server.eq_ignore_ascii_case(canonical) {
+                        self.market_search_gen = self.market_search_gen.wrapping_add(1);
+                        self.market_searching = false;
+                        self.market_search = None;
+                    }
                     self.config.settings.ah_server = canonical.into();
                     self.save_config();
                 }
@@ -485,12 +491,7 @@ impl Engine {
             }
             EngineAction::CycleAccountEco(idx) => {
                 if let Some(acc) = self.config.accounts.get(idx) {
-                    let next = match acc.eco {
-                        EcoMode::Full => EcoMode::default_eco(),
-                        EcoMode::EcoFps { .. } => EcoMode::default_zero_gpu(),
-                        EcoMode::ZeroGpu { .. } => EcoMode::default_ghost(),
-                        EcoMode::Ghost { .. } => EcoMode::Full,
-                    };
+                    let next = acc.eco.next_cycle();
                     self.dispatch(EngineAction::SetAccountEco { idx, mode: next });
                 }
             }

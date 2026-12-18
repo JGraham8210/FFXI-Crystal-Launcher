@@ -4,7 +4,7 @@
 //! public `Launcher.Injector+Settings` binary contract read by `Hook.dll` on attachment.
 
 use crate::win32_util::ensure_trailing_backslash;
-use crystal_ipc::{LaunchSpec, Region, ServerTarget};
+use crystal_ipc::{GraphicsWrapper, LaunchSpec, Region, ServerTarget};
 use std::path::Path;
 
 /// Exact binary contract for Windower 4's `"WindowerMMFSettingsHandler"` shared memory block.
@@ -402,6 +402,116 @@ pub fn ensure_windower_default_files(windower_dir: &Path) {
     }
 }
 
+/// Display parameters synchronized into `VirtualRegistry` when Windower 4's `Hook.dll` attaches.
+/// Retained on `WindowerMmfGuard` so Keep-Signed-In relaunches can re-apply them after
+/// `apply_spec_runtime` refreshes the virtual registry buckets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowerDisplaySync {
+    pub width: i32,
+    pub height: i32,
+    pub ui_width: i32,
+    pub ui_height: i32,
+    pub fullscreen: u8,
+    pub borderless: u8,
+}
+
+impl WindowerDisplaySync {
+    pub const fn from_mmf(mmf: &WindowerSettingsMmf) -> Self {
+        Self {
+            width: mmf.width,
+            height: mmf.height,
+            ui_width: mmf.ui_width,
+            ui_height: mmf.ui_height,
+            fullscreen: mmf.fullscreen,
+            borderless: mmf.borderless,
+        }
+    }
+}
+
+/// Locate a relative file path under `base`, matching each path segment case-insensitively
+/// so both Windows NTFS and case-sensitive Linux Wine/Proton filesystems behave identically.
+fn find_file_case_insensitive(base: &Path, segments: &[&str]) -> Option<std::path::PathBuf> {
+    let mut cur = base.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        let is_last = idx + 1 == segments.len();
+        let exact = cur.join(seg);
+        let exact_matches = if is_last {
+            exact.is_file()
+        } else {
+            exact.is_dir()
+        };
+        if exact_matches {
+            cur = exact;
+            continue;
+        }
+        let found = std::fs::read_dir(&cur).ok()?.find_map(|entry| {
+            let path = entry.ok()?.path();
+            let name = path.file_name()?.to_str()?;
+            if !name.eq_ignore_ascii_case(seg) {
+                return None;
+            }
+            let ok = if is_last {
+                path.is_file()
+            } else {
+                path.is_dir()
+            };
+            ok.then_some(path)
+        })?;
+        cur = found;
+    }
+    Some(cur)
+}
+
+/// Return `true` if Windower script text (e.g. `scripts/init.txt` or `<initcommand>`) already
+/// contains an uncommented `lua load|l|reload|r <addon_name>` command (case-insensitive).
+fn script_loads_lua_addon(script: &str, addon_name: &str) -> bool {
+    for raw_line in script.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        for stmt in line.split(';') {
+            let mut tokens = stmt.split_whitespace();
+            let Some(cmd) = tokens.next() else {
+                continue;
+            };
+            if !cmd.eq_ignore_ascii_case("lua") {
+                continue;
+            }
+            let Some(sub) = tokens.next() else {
+                continue;
+            };
+            if !(sub.eq_ignore_ascii_case("load")
+                || sub.eq_ignore_ascii_case("l")
+                || sub.eq_ignore_ascii_case("reload")
+                || sub.eq_ignore_ascii_case("r"))
+            {
+                continue;
+            }
+            if let Some(target) = tokens.next()
+                && target.eq_ignore_ascii_case(addon_name)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn windower_init_loads_addon(windower_dir: &Path, init_command: &str, addon_name: &str) -> bool {
+    if !init_command.is_empty() && script_loads_lua_addon(init_command, addon_name) {
+        return true;
+    }
+    let Some(init_path) = find_file_case_insensitive(windower_dir, &["scripts", "init.txt"]) else {
+        return false;
+    };
+    std::fs::metadata(&init_path)
+        .ok()
+        .filter(|m| m.len() <= 1024 * 1024)
+        .and_then(|_| std::fs::read_to_string(&init_path).ok())
+        .is_some_and(|text| script_loads_lua_addon(&text, addon_name))
+}
+
 /// Build a fully populated `WindowerSettingsMmf` from a `LaunchSpec` + Windower's `settings.xml`.
 pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<WindowerSettingsMmf> {
     ensure_windower_default_files(windower_dir);
@@ -458,8 +568,23 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
         }
     };
 
+    let mut addons = parsed.addons;
+    if spec.wrapper == GraphicsWrapper::XIris {
+        let has_xiris_lua =
+            find_file_case_insensitive(windower_dir, &["addons", "xiris", "xiris.lua"]).is_some();
+        let has_luacore =
+            find_file_case_insensitive(windower_dir, &["plugins", "LuaCore.dll"]).is_some();
+        let already_in_addons = addons.iter().any(|a| a.eq_ignore_ascii_case("xiris"));
+        let already_in_init = windower_init_loads_addon(windower_dir, &parsed.init_command, "xiris");
+        if has_xiris_lua && has_luacore && !already_in_addons && !already_in_init {
+            addons.push("xiris".into());
+        }
+    } else {
+        addons.retain(|a| !a.eq_ignore_ascii_case("xiris"));
+    }
+
     let mut plugins = parsed.plugins;
-    if !parsed.addons.is_empty() && !plugins.iter().any(|p| p.eq_ignore_ascii_case("LuaCore")) {
+    if !addons.is_empty() && !plugins.iter().any(|p| p.eq_ignore_ascii_case("LuaCore")) {
         plugins.insert(0, "LuaCore".into());
     }
 
@@ -510,7 +635,7 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
         .unwrap_or(0);
     let effective_mode = parsed.window_mode.unwrap_or(match cfg_win_mode {
         0 => WindowerWindowMode::Fullscreen,
-        3 => WindowerWindowMode::Borderless,
+        2 | 3 => WindowerWindowMode::Borderless,
         _ => WindowerWindowMode::Windowed,
     });
     mmf.fullscreen = u8::from(effective_mode == WindowerWindowMode::Fullscreen);
@@ -527,7 +652,7 @@ pub fn build_windower_mmf(spec: &LaunchSpec, windower_dir: &Path) -> Box<Windowe
         write_utf16_field(&mut mmf.init_command, &parsed.init_command);
     }
     let init_plugins_str = plugins.join(";");
-    let init_addons_str = parsed.addons.join(";");
+    let init_addons_str = addons.join(";");
     write_utf16_field(&mut mmf.init_plugins, &init_plugins_str);
     write_utf16_field(&mut mmf.init_addons, &init_addons_str);
 
@@ -770,7 +895,23 @@ pub mod win32 {
     /// for that event before scrubbing and closing `"WindowerMMFSettingsHandler"` inside the mutex
     /// critical section so zero race or session-long shared-memory exposure can occur.)
     pub struct WindowerMmfGuard {
-        _attached: (),
+        display_sync: WindowerDisplaySync,
+    }
+
+    impl WindowerMmfGuard {
+        /// Re-apply the Windower display parameters synced on Launch 1 into `VirtualRegistry`
+        /// after `apply_spec_runtime` refreshes the virtual buckets on Keep-Signed-In relaunches.
+        pub fn reapply_display_sync(&self) {
+            let d = self.display_sync;
+            crate::regvirt::sync_windower_display_to_virtual_registry(
+                d.width,
+                d.height,
+                d.ui_width,
+                d.ui_height,
+                d.fullscreen,
+                d.borderless,
+            );
+        }
     }
 
     struct MmfCleanupGuard {
@@ -927,7 +1068,12 @@ pub mod win32 {
                             .into(),
                     );
                 }
-                Ok((Self { _attached: () }, h_hook))
+                Ok((
+                    Self {
+                        display_sync: WindowerDisplaySync::from_mmf(mmf),
+                    },
+                    h_hook,
+                ))
             }
         }
     }
@@ -1138,6 +1284,165 @@ mod tests {
         assert_eq!(mmf.borderless, 0);
         assert_eq!(mmf.enable_fast_login, 0, "Crystal must force enable_fast_login off in-memory");
         assert_eq!(mmf.increase_account_limit, 0, "Crystal must force increase_account_limit off in-memory");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn utf16_field_to_string(buf: &[u16]) -> String {
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn make_test_spec(wrapper: GraphicsWrapper, reg_0034: u32) -> LaunchSpec {
+        let mut spec = LaunchSpec {
+            account_id: "acct".into(),
+            display_name: "Test".into(),
+            target: ServerTarget::Retail { region: Region::Us },
+            hook: crystal_ipc::HookLayer::Windower4,
+            hook_dll_path: None,
+            windower_profile: None,
+            ashita_ini: None,
+            wrapper,
+            eco: crystal_ipc::EcoMode::Full,
+            eco_policy: crystal_ipc::EcoPolicy::default(),
+            asset_pool: crystal_ipc::AssetPoolSize::Stock,
+            native_fps: crystal_ipc::NativeFpsMode::Off,
+            anisotropic_filtering: crystal_ipc::AnisoMode::Off,
+            ultrawide_aspect: false,
+            zero_dsp_mute: true,
+            crash_minidumps: true,
+            crash_dir: None,
+            virtual_config: crystal_ipc::VirtualGameConfig::default(),
+            retail_auth: None,
+            private_session: None,
+            auto_login_slot: None,
+            block_unfocused_pad: false,
+            mute_in_background: false,
+            prevent_idle_priority: true,
+            start_game_immediately: true,
+            keep_signed_in: false,
+        };
+        spec.virtual_config.dwords.insert("0034".into(), reg_0034);
+        spec
+    }
+
+    #[test]
+    fn xiris_wrapper_auto_injects_and_dedupes_xiris_addon_while_non_xiris_strips_it() {
+        let dir = std::env::temp_dir().join(format!("crystal-windower-xiris-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("Addons").join("XIris")).unwrap();
+        std::fs::create_dir_all(dir.join("Plugins")).unwrap();
+        std::fs::write(dir.join("Addons").join("XIris").join("XIris.lua"), "-- xiris").unwrap();
+        std::fs::write(dir.join("settings.xml"), "<settings><profile name=\"\"></profile></settings>").unwrap();
+
+        // Missing LuaCore.dll -> must NOT auto-inject xiris.
+        let mmf_no_lc = build_windower_mmf(&make_test_spec(GraphicsWrapper::XIris, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_no_lc.init_addons), "");
+        assert_eq!(utf16_field_to_string(&mmf_no_lc.init_plugins), "");
+
+        // With both xiris.lua and LuaCore.dll (mixed case) -> auto-injects xiris + prepends LuaCore.
+        std::fs::write(dir.join("Plugins").join("luacore.dll"), b"MZ").unwrap();
+        let mmf_xiris = build_windower_mmf(&make_test_spec(GraphicsWrapper::XIris, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_xiris.init_addons), "xiris");
+        assert_eq!(utf16_field_to_string(&mmf_xiris.init_plugins), "LuaCore");
+
+        // Dedupes case-insensitively against settings.xml <autoload><addon>.
+        std::fs::write(
+            dir.join("settings.xml"),
+            "<settings><autoload><addon>GearSwap</addon><addon>XIris</addon></autoload></settings>",
+        )
+        .unwrap();
+        let mmf_dedup_xml = build_windower_mmf(&make_test_spec(GraphicsWrapper::XIris, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_dedup_xml.init_addons), "GearSwap;XIris");
+        assert_eq!(utf16_field_to_string(&mmf_dedup_xml.init_plugins), "LuaCore");
+
+        // Non-XIris wrapper strips xiris (case-insensitive) while preserving other addons.
+        let mmf_dg = build_windower_mmf(&make_test_spec(GraphicsWrapper::DgVoodoo2, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_dg.init_addons), "GearSwap");
+        assert_eq!(utf16_field_to_string(&mmf_dg.init_plugins), "LuaCore");
+
+        // Non-XIris wrapper with ONLY xiris in autoload strips it and omits unneeded LuaCore prepend.
+        std::fs::write(
+            dir.join("settings.xml"),
+            "<settings><autoload><addon>xiris</addon></autoload></settings>",
+        )
+        .unwrap();
+        let mmf_native_only = build_windower_mmf(&make_test_spec(GraphicsWrapper::Native, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_native_only.init_addons), "");
+        assert_eq!(utf16_field_to_string(&mmf_native_only.init_plugins), "");
+
+        // Dedupes against scripts/init.txt (`lua load xiris` / `lua l XIris`), ignoring comments.
+        std::fs::write(dir.join("settings.xml"), "<settings></settings>").unwrap();
+        std::fs::write(
+            dir.join("scripts").join("init.txt"),
+            "// lua load xiris\r\nwait 2; lua l XIris\r\n",
+        )
+        .unwrap();
+        let mmf_dedup_init = build_windower_mmf(&make_test_spec(GraphicsWrapper::XIris, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_dedup_init.init_addons), "");
+
+        std::fs::write(
+            dir.join("scripts").join("init.txt"),
+            "// lua load xiris\r\nbind f12 showfps\r\n",
+        )
+        .unwrap();
+        let mmf_commented = build_windower_mmf(&make_test_spec(GraphicsWrapper::XIris, 3), &dir);
+        assert_eq!(utf16_field_to_string(&mmf_commented.init_addons), "xiris");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn omitted_windowmode_preserves_borderless_windowed_0034_2_and_display_resync() {
+        let dir = std::env::temp_dir().join(format!("crystal-windower-0034-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("settings.xml"),
+            r#"<settings><profile name=""><width>1600</width><height>900</height><uiscale>1.25</uiscale></profile></settings>"#,
+        )
+        .unwrap();
+
+        let spec = make_test_spec(GraphicsWrapper::Native, 2);
+        let mmf = build_windower_mmf(&spec, &dir);
+        assert_eq!(mmf.fullscreen, 0);
+        assert_eq!(mmf.borderless, 1, "0034 = 2 (Borderless windowed) must map to Borderless");
+
+        let sync = WindowerDisplaySync::from_mmf(&mmf);
+        assert_eq!(sync.width, 1600);
+        assert_eq!(sync.height, 900);
+        assert_eq!(sync.ui_width, 1280);
+        assert_eq!(sync.ui_height, 720);
+
+        let mut reg = crate::regvirt::VirtualRegistry::from_config(Region::Us, &spec.virtual_config);
+        reg.sync_windower_display(
+            sync.width,
+            sync.height,
+            sync.ui_width,
+            sync.ui_height,
+            sync.fullscreen,
+            sync.borderless,
+        );
+        assert_eq!(reg.get_ffxi_dword("0001"), Some(1600));
+        assert_eq!(reg.get_ffxi_dword("0002"), Some(900));
+        assert_eq!(reg.get_ffxi_dword("0037"), Some(1280));
+        assert_eq!(reg.get_ffxi_dword("0038"), Some(720));
+        assert_eq!(reg.get_ffxi_dword("0034"), Some(2), "must preserve Borderless windowed (0034=2)");
+
+        // Simulate Keep-Signed-In Launch 2+: `update_from_config` wipes synced buckets, re-sync restores them.
+        reg.update_from_config(Region::Us, &spec.virtual_config);
+        assert_eq!(reg.get_ffxi_dword("0001"), None);
+        reg.sync_windower_display(
+            sync.width,
+            sync.height,
+            sync.ui_width,
+            sync.ui_height,
+            sync.fullscreen,
+            sync.borderless,
+        );
+        assert_eq!(reg.get_ffxi_dword("0001"), Some(1600));
+        assert_eq!(reg.get_ffxi_dword("0037"), Some(1280));
+        assert_eq!(reg.get_ffxi_dword("0034"), Some(2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

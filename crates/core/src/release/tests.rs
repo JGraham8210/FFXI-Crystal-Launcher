@@ -298,4 +298,18 @@ use crate::util::reject_symlinks_in_tree;
             &dev_dir.join("target/release").join(bin_name)
         ));
         assert!(!is_dev_cargo_binary(&target_exe));
+
+        // P1-15: `clean_stale_inuse_pol_files` removes both `.crystal-inuse-<stamp>/pol.exe`
+        // directories and legacy `.crystal-inuse-pol-<stamp>.exe` files while preserving live files.
+        let inuse_dir = install_dir.join(".crystal-inuse-1700000");
+        fs::create_dir_all(&inuse_dir).unwrap();
+        fs::write(inuse_dir.join("pol.exe"), b"old-pol").unwrap();
+        let legacy_inuse = install_dir.join(".crystal-inuse-pol-1699999.exe");
+        fs::write(&legacy_inuse, b"legacy-pol").unwrap();
+        let live_pol = install_dir.join("pol.exe");
+        fs::write(&live_pol, b"live-pol").unwrap();
+        clean_stale_inuse_pol_files(&install_dir);
+        assert!(!inuse_dir.exists());
+        assert!(!legacy_inuse.exists());
+        assert!(live_pol.is_file());
     }

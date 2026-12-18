@@ -187,6 +187,16 @@ pub const fn classify_coop_level_hr(real_hr: i32, currently_virtualized: bool) -
     }
 }
 
+/// Determine whether D3D8 draw calls / `Present` should be skipped for the current frame.
+/// Under XIris passthrough (`passthrough == true`), draw calls are unhooked (`inner_hooked == false`),
+/// so `ORIG_PRESENT` must ALWAYS execute even when `DeviceLostGuard` virtualizes an occlusion/device-lost
+/// HRESULT (`S_PRESENT_OCCLUDED`, Win+L, UAC) to prevent D3D12 command-list pileups.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+#[inline]
+pub const fn effective_skip_gpu_draw(passthrough: bool, dev_lost: bool, eco_skip: bool) -> bool {
+    !passthrough && (dev_lost || eco_skip)
+}
+
 /// Pure state machine governing D3D8 transient device-lost & occlusion survival
 /// (`TestCooperativeLevel` + `Present`, zero direct `IDirect3DDevice8::Reset` calls).
 #[cfg(any(test, all(windows, target_arch = "x86")))]

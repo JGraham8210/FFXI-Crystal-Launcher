@@ -362,3 +362,73 @@ fn update_gate_pauses_new_capabilities_and_blocks_toctou_sha_mismatch() {
     assert!(matches!(applied, GithubUpdateOutcome::Updated(_)));
     assert!(fs::read_to_string(tool_dir.join("addons/Sample/Sample.lua")).unwrap().contains("os.execute"));
 }
+
+#[test]
+fn classifies_oversized_pe32_dll_beyond_4mib_and_matches_longest_tree_branch_prefix() {
+    // 1. >4 MiB PE32 DLL with export directory placed past 4.5 MiB (e.g. 14.3 MiB Ashita addons.dll).
+    let dir = TestDir::new("gh-large-pe");
+    let dll_path = dir.join("addons.dll");
+    let exp_file_off = 0x48_0000usize; // 4.5 MiB
+    let exp_va = 0x50_0000u32;
+    let total_len = exp_file_off + 0x1000;
+    let mut buf = vec![0u8; total_len];
+    buf[0..2].copy_from_slice(b"MZ");
+    buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let pe = 0x80usize;
+    buf[pe..pe + 4].copy_from_slice(b"PE\0\0");
+    buf[pe + 4..pe + 6].copy_from_slice(&0x014Cu16.to_le_bytes());
+    buf[pe + 6..pe + 8].copy_from_slice(&1u16.to_le_bytes());
+    let opt_size = 224u16;
+    buf[pe + 20..pe + 22].copy_from_slice(&opt_size.to_le_bytes());
+    let opt = pe + 24;
+    buf[opt..opt + 2].copy_from_slice(&0x010Bu16.to_le_bytes());
+    buf[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+    buf[opt + 96..opt + 100].copy_from_slice(&exp_va.to_le_bytes());
+    buf[opt + 100..opt + 104].copy_from_slice(&0x400u32.to_le_bytes());
+    let sec = opt + opt_size as usize;
+    buf[sec..sec + 6].copy_from_slice(b".edata");
+    buf[sec + 8..sec + 12].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sec + 12..sec + 16].copy_from_slice(&exp_va.to_le_bytes());
+    buf[sec + 16..sec + 20].copy_from_slice(&0x1000u32.to_le_bytes());
+    buf[sec + 20..sec + 24].copy_from_slice(&(exp_file_off as u32).to_le_bytes());
+
+    let exports = ["expCreatePlugin", "expDestroyPlugin", "expGetInterfaceVersion"];
+    buf[exp_file_off + 24..exp_file_off + 28].copy_from_slice(&(exports.len() as u32).to_le_bytes());
+    let names_off = exp_file_off + 0x40;
+    let names_rva = exp_va + 0x40;
+    buf[exp_file_off + 32..exp_file_off + 36].copy_from_slice(&names_rva.to_le_bytes());
+    let mut str_off = names_off + exports.len() * 4 + 8;
+    for (i, sym) in exports.iter().enumerate() {
+        let sym_rva = exp_va + (str_off - exp_file_off) as u32;
+        buf[names_off + i * 4..names_off + i * 4 + 4].copy_from_slice(&sym_rva.to_le_bytes());
+        buf[str_off..str_off + sym.len()].copy_from_slice(sym.as_bytes());
+        buf[str_off + sym.len()] = 0;
+        str_off += sym.len() + 1;
+    }
+    fs::write(&dll_path, &buf).unwrap();
+    assert_eq!(classify_pe32_file(&dll_path), PeDllClassification::AshitaV4Plugin);
+
+    // 2. GitHub `/tree/<branch>/<subpath>` matches longest branch prefix cleanly.
+    let parsed = parse_github_repo_input("https://github.com/Windower/Lua/tree/live/addons/SuperWarp").unwrap();
+    assert_eq!(parsed.branch.as_deref(), Some("live/addons/SuperWarp"));
+
+    let sha_live = "1111111111111111111111111111111111111111";
+    let sha_nested = "2222222222222222222222222222222222222222";
+    let mut refs_body = Vec::new();
+    refs_body.extend(pkt_line("# service=git-upload-pack\n"));
+    refs_body.extend(b"0000");
+    refs_body.extend(pkt_line(&format!("{sha_live} HEAD\0symref=HEAD:refs/heads/live\n")));
+    refs_body.extend(pkt_line(&format!("{sha_live} refs/heads/live\n")));
+    refs_body.extend(pkt_line(&format!("{sha_nested} refs/heads/live/dev\n")));
+    refs_body.extend(b"0000");
+
+    assert_eq!(
+        parse_git_smart_http_refs(&refs_body, Some("live/addons/SuperWarp")).unwrap(),
+        ("live".into(), sha_live.into())
+    );
+    assert_eq!(
+        parse_git_smart_http_refs(&refs_body, Some("live/dev/addons/Foo")).unwrap(),
+        ("live/dev".into(), sha_nested.into())
+    );
+    assert!(parse_git_smart_http_refs(&refs_body, Some("live2/addons/Foo")).is_err());
+}

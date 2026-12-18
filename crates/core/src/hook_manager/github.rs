@@ -4,7 +4,7 @@
 use super::ashita::toggle_ashita_item;
 use super::github_inspect::{
     added_capabilities, classify_pe32_file, discover_archive_candidates, find_unpacked_repo_root,
-    is_safe_subpath, is_valid_commit_sha, is_valid_git_ref_name, is_valid_github_owner,
+    is_safe_subpath, is_valid_commit_sha, is_valid_git_path, is_valid_github_owner,
     is_valid_github_repo, parse_git_smart_http_refs, parse_github_repo_input,
     scan_dir_capabilities_and_hash, CapabilityFlag, GithubInspectReport, PeDllClassification,
     GITHUB_TREE_MAX_DEPTH,
@@ -106,7 +106,7 @@ struct TrackedGithubStore {
 }
 
 fn is_valid_tracked_branch(branch: &str) -> bool {
-    branch.is_empty() || branch == "HEAD" || is_valid_git_ref_name(branch)
+    branch.is_empty() || branch == "HEAD" || is_valid_git_path(branch, 96)
 }
 
 pub fn load_tracked_github_items(data_dir: &Path) -> Vec<TrackedGithubItem> {
@@ -148,7 +148,7 @@ pub fn fetch_github_head_sha(owner: &str, repo: &str, branch: Option<&str>) -> R
         return Err("Invalid GitHub owner or repository name.".into());
     }
     if let Some(br) = branch.filter(|b| !b.is_empty())
-        && !is_valid_git_ref_name(br)
+        && !is_valid_git_path(br, 96)
     {
         return Err("Invalid GitHub branch name.".into());
     }

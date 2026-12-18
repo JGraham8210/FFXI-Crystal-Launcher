@@ -2,21 +2,61 @@ use crate::settings_page::SettingsTab;
 use crate::theme::SkylineTheme;
 use crate::widgets::{attach_window_drag, hstack, icon, icon_btn};
 use crate::{open_url_in_browser, CrystalApp, Page};
-use crystal_core::{t, AppSnapshot, EngineAction};
+use crystal_core::{is_japanese, t, AppSnapshot, EngineAction};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+fn top_bar_show_pill_labels(window_width: f32, japanese: bool, show_csd_controls: bool) -> bool {
+    let min_width = match (show_csd_controls, japanese) {
+        (true, true) => 1400.0,
+        (true, false) => 1340.0,
+        (false, true) => 1260.0,
+        (false, false) => 1220.0,
+    };
+    window_width >= min_width
+}
+
+pub(crate) struct TopBarLayout {
+    pub(crate) window_width: f32,
+    pub(crate) small: bool,
+    pub(crate) on_home: bool,
+    pub(crate) show_csd_controls: bool,
+    pub(crate) can_minimize: bool,
+    pub(crate) can_maximize: bool,
+}
 
 impl CrystalApp {
     pub(crate) fn render_top_bar(
         &self,
         snap: &AppSnapshot,
         theme: SkylineTheme,
-        small: bool,
-        on_home: bool,
-        csd_caps: (bool, bool, bool),
+        layout: TopBarLayout,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let (show_csd_controls, can_minimize, can_maximize) = csd_caps;
+        let TopBarLayout {
+            window_width,
+            small,
+            on_home,
+            show_csd_controls,
+            can_minimize,
+            can_maximize,
+        } = layout;
+        let show_pill_labels =
+            !small && top_bar_show_pill_labels(window_width, is_japanese(), show_csd_controls);
+        let left_gutter = if small {
+            16.0
+        } else if show_pill_labels {
+            40.0
+        } else {
+            28.0
+        };
+        let tab_gap = if small {
+            10.0
+        } else if show_pill_labels {
+            26.0
+        } else {
+            20.0
+        };
         let friends_badge = if snap.social.unread_count > 0 {
             Some(snap.social.unread_count.to_string())
         } else if snap.social.state.is_authenticated() && snap.social.online_count > 0 {
@@ -48,78 +88,89 @@ impl CrystalApp {
             .child(attach_window_drag(
                 div()
                     .id("top-drag-left")
-                    .w(if small { px(32.0) } else { px(40.0) })
+                    .flex_shrink_0()
+                    .w(px(left_gutter))
                     .h_full(),
             ))
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_hidden()
                     .flex()
                     .items_center()
-                    .gap(if small { px(14.0) } else { px(26.0) })
-                    .children(tabs.into_iter().map(|(page, id_key, label, badge)| {
-                        let active = self.page == page;
+                    .child(
                         div()
-                            .id(SharedString::from(format!("tab-{id_key}")))
-                            .relative()
-                            .h(px(44.0))
-                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(7.0))
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.clear_transient_inputs();
-                                this.canvas_drag = None;
-                                this.page = page;
-                                cx.notify();
-                            }))
-                            .child(
+                            .gap(px(tab_gap))
+                            .children(tabs.into_iter().map(|(page, id_key, label, badge)| {
+                                let active = self.page == page;
                                 div()
-                                    .text_size(px(14.0))
+                                    .id(SharedString::from(format!("tab-{id_key}")))
+                                    .relative()
+                                    .h(px(44.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
                                     .whitespace_nowrap()
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.clear_transient_inputs();
+                                        this.canvas_drag = None;
+                                        this.page = page;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(px(14.0))
+                                            .whitespace_nowrap()
+                                            .font_weight(if active {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if active { theme.ink } else { theme.ink2 })
+                                            .hover(|s| s.text_color(theme.ink))
+                                            .child(label),
+                                    )
+                                    .when_some(badge, |el, count| {
+                                        el.child(
+                                            div()
+                                                .px(px(6.0))
+                                                .py(px(1.0))
+                                                .rounded(px(9.0))
+                                                .bg(theme.badge)
+                                                .text_size(px(11.0))
+                                                .font_family(SkylineTheme::FONT_MONO)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(theme.ice_hi)
+                                                .child(count),
+                                        )
                                     })
-                                    .text_color(if active { theme.ink } else { theme.ink2 })
-                                    .hover(|s| s.text_color(theme.ink))
-                                    .child(label),
-                            )
-                            .when_some(badge, |el, count| {
-                                el.child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(1.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.badge)
-                                        .text_size(px(11.0))
-                                        .font_family(SkylineTheme::FONT_MONO)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(theme.ice_hi)
-                                        .child(count),
-                                )
-                            })
-                            .when(active, |el| {
-                                el.child(
-                                    div()
-                                        .absolute()
-                                        .left_0()
-                                        .right_0()
-                                        .bottom(px(0.0))
-                                        .h(px(2.5))
-                                        .rounded(px(1.5))
-                                        .bg(theme.gold),
-                                )
-                            })
-                    })),
+                                    .when(active, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .right_0()
+                                                .bottom(px(0.0))
+                                                .h(px(2.5))
+                                                .rounded(px(1.5))
+                                                .bg(theme.gold),
+                                        )
+                                    })
+                            })),
+                    )
+                    .child(attach_window_drag(
+                        div().id("top-drag-spacer").flex_1().min_w_0().h_full(),
+                    )),
             )
-            .child(attach_window_drag(
-                div().id("top-drag-spacer").flex_1().h_full(),
-            ))
             .child(
                 div()
+                    .flex_shrink_0()
                     .px(px(4.0))
                     .py(px(3.0))
                     .rounded(px(10.0))
@@ -136,7 +187,7 @@ impl CrystalApp {
                         div()
                             .id("top-controller-btn")
                             .h(px(28.0))
-                            .px(px(10.0))
+                            .px(if show_pill_labels { px(10.0) } else { px(8.0) })
                             .rounded(px(6.5))
                             .border_1()
                             .border_color(if on_ctrl {
@@ -158,7 +209,7 @@ impl CrystalApp {
                                 cx.notify();
                             }))
                             .child(icon("icons/gamepad.svg", 14.0, 14.0, theme.ice_hi))
-                            .when(!small, |el| {
+                            .when(show_pill_labels, |el| {
                                 el.child(
                                     div()
                                         .text_size(px(12.0))
@@ -197,7 +248,7 @@ impl CrystalApp {
                         div()
                             .id("top-theme-btn")
                             .h(px(28.0))
-                            .px(px(9.0))
+                            .px(if show_pill_labels { px(9.0) } else { px(8.0) })
                             .rounded(px(6.5))
                             .hover(move |s| s.bg(theme.fill))
                             .flex()
@@ -218,7 +269,7 @@ impl CrystalApp {
                                 14.0,
                                 theme.ink2,
                             ))
-                            .when(!small, |el| {
+                            .when(show_pill_labels, |el| {
                                 el.child(
                                     div()
                                         .text_size(px(12.0))
@@ -236,9 +287,10 @@ impl CrystalApp {
             )
             .when(!show_csd_controls, |bar| bar.pr(px(12.0)))
             .when(show_csd_controls, |bar| {
-                bar.child(div().mx(px(6.0)).w(px(1.0)).h(px(16.0)).bg(theme.line))
+                bar.child(div().flex_shrink_0().mx(px(6.0)).w(px(1.0)).h(px(16.0)).bg(theme.line))
                     .child(
                         hstack(0.0)
+                            .flex_shrink_0()
                             .when(can_minimize, |row| {
                                 row.child(caption_btn(
                                     "win-min",
@@ -392,6 +444,7 @@ fn caption_btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
+        .flex_shrink_0()
         .w(px(46.0))
         .h(px(44.0))
         .flex()
@@ -402,5 +455,33 @@ fn caption_btn(
         .when_some(area, |el, a| el.window_control_area(a))
         .on_click(on_click)
         .child(icon(svg, sz, sz, ink))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn top_bar_pill_label_breakpoints_prevent_csd_overflow_in_en_and_ja() {
+        // 900 px minimum & 1180 px small-breakpoint transition never expand labels.
+        for width in [900.0, 990.0, 1180.0] {
+            assert!(!top_bar_show_pill_labels(width, false, true));
+            assert!(!top_bar_show_pill_labels(width, true, true));
+            assert!(!top_bar_show_pill_labels(width, false, false));
+            assert!(!top_bar_show_pill_labels(width, true, false));
+        }
+        // 1080p @ 150% DPI (1248 px) and 1366x768 (1334 px) with Windows CSD keep labels compact.
+        assert!(!top_bar_show_pill_labels(1248.0, false, true));
+        assert!(!top_bar_show_pill_labels(1248.0, true, true));
+        assert!(!top_bar_show_pill_labels(1334.0, false, true));
+        assert!(!top_bar_show_pill_labels(1334.0, true, true));
+        // Standard 1440 px desktop shows full pill labels in both EN and JA.
+        assert!(top_bar_show_pill_labels(1440.0, false, true));
+        assert!(top_bar_show_pill_labels(1440.0, true, true));
+        // Non-CSD (Linux) can show EN labels at 1248 px while keeping JA compact until 1260 px.
+        assert!(top_bar_show_pill_labels(1248.0, false, false));
+        assert!(!top_bar_show_pill_labels(1248.0, true, false));
+        assert!(top_bar_show_pill_labels(1260.0, true, false));
+    }
 }
 

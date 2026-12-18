@@ -15,9 +15,13 @@ use thiserror::Error;
 pub use ashita::resolve_ashita_cli_exe;
 #[cfg(not(target_os = "windows"))]
 pub use linux::{build_linux_compat_command, build_linux_compat_command_with_data_dir};
+#[cfg(not(target_os = "windows"))]
+pub(crate) use linux::{configure_umu_session_env, is_linux_wineserver_running_for_prefix};
 pub use linux::linux_path_to_wine;
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) use linux::resolve_linux_prefix_dirs;
 #[cfg(test)]
-pub(crate) use linux::{linux_perf_env, linux_wrapper_env, resolve_linux_prefix_dirs};
+pub(crate) use linux::{linux_perf_env, linux_wrapper_env};
 #[cfg(any(not(target_os = "windows"), test))]
 pub use linux::{prepare_park_for_wine, prepare_spec_for_wine, prepare_spec_for_wine_with_monitors};
 pub use proton::detect_linux_runner;

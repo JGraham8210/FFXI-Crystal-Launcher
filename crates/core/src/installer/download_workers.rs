@@ -220,7 +220,11 @@ pub(super) fn run_whole_part_task(
     bytes_done: &AtomicU64,
     parts_done: &AtomicUsize,
     cancel: &AtomicBool,
+    abort: &AtomicBool,
 ) -> Result<(), InstallerError> {
+    if cancel.load(Ordering::Acquire) || abort.load(Ordering::Acquire) {
+        return Err(InstallerError::Cancelled);
+    }
     let mut reported = std::fs::metadata(spec.staging_path)
         .map(|m| m.len())
         .unwrap_or(0);
@@ -228,8 +232,11 @@ pub(super) fn run_whole_part_task(
         spec.url,
         spec.staging_path,
         spec.expected_size,
-        cancel,
+        abort,
         |cur, _| {
+            if cancel.load(Ordering::Acquire) {
+                abort.store(true, Ordering::Release);
+            }
             if cur != reported {
                 if cur > reported {
                     bytes_done.fetch_add(cur - reported, Ordering::Relaxed);
@@ -240,6 +247,9 @@ pub(super) fn run_whole_part_task(
             }
         },
     )?;
+    if cancel.load(Ordering::Acquire) || abort.load(Ordering::Acquire) {
+        return Err(InstallerError::Cancelled);
+    }
     if final_len > reported {
         bytes_done.fetch_add(final_len - reported, Ordering::Relaxed);
     }
@@ -255,6 +265,9 @@ pub(super) fn run_whole_part_task(
                     .to_string_lossy()
             )));
         }
+    }
+    if cancel.load(Ordering::Acquire) || abort.load(Ordering::Acquire) {
+        return Err(InstallerError::Cancelled);
     }
     reject_if_symlink(spec.final_path).map_err(|e| InstallerError::Extract(e.to_string()))?;
     rename_with_retry(spec.staging_path, spec.final_path)?;

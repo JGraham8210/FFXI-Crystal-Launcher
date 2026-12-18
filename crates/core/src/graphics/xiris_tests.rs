@@ -127,7 +127,13 @@ use super::*;
 
         let installed =
             install_xiris_addons(&data_dir, Some(&windower_dir), Some(&ashita_dir)).unwrap();
-        assert_eq!(installed.len(), 2);
+        assert_eq!(
+            installed,
+            vec![
+                "Windower 4 (auto-loaded · //xiris)".to_string(),
+                "Ashita v4 (auto-loaded · /xiris)".to_string(),
+            ]
+        );
         let status = xiris_addon_status(Some(&windower_dir), Some(&ashita_dir));
         assert!(status.windower_installed && status.ashita_installed);
 

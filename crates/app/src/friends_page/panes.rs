@@ -348,12 +348,7 @@ pub(super) fn render_thread_pane(
                                 .hover(|s| s.text_color(theme.ice_hi))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.friends_ui.show_subject = !this.friends_ui.show_subject;
-                                    if this.friends_ui.show_subject {
-                                        this.friends_ui.active_input = Some(FriendsInputField::Subject);
-                                    } else {
-                                        this.friends_ui.subject_draft.clear();
-                                    }
+                                    this.friends_ui.toggle_subject();
                                     cx.notify();
                                 })),
                         )

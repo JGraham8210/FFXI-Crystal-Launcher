@@ -14,11 +14,11 @@ use super::InstallerError;
 use crate::pol_codecs::Md5Hasher;
 use crate::updater::manifest::FileMetrics;
 use crate::updater::scan_cache::system_time_to_pair;
-use crate::util::reject_if_symlink;
+use crate::util::{reject_if_symlink, rename_with_retry};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -186,9 +186,30 @@ fn skip_cstr<R: Read>(f: &mut R) -> Result<(), InstallerError> {
     Err(InstallerError::Extract("unterminated CAB header string".into()))
 }
 
+/// RAII sibling temp file for large (`> 2 MiB`) streamed CAB extractions.
+/// Drops the file handle before unlinking on Windows so any mid-file cancel, truncation,
+/// or MD5 mismatch leaves zero corrupt/partial files at `dest_path`.
+struct StreamedTemp {
+    dest_path: PathBuf,
+    temp_path: PathBuf,
+    writer: Option<BufWriter<File>>,
+    hasher: Md5Hasher,
+    signed_sum: i32,
+    committed: bool,
+}
+
+impl Drop for StreamedTemp {
+    fn drop(&mut self) {
+        self.writer.take();
+        if !self.committed {
+            let _ = fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
 enum WriteTarget {
     Buffered { dest_path: PathBuf, buf: Vec<u8> },
-    Streamed { writer: BufWriter<File>, hasher: Md5Hasher, signed_sum: i32 },
+    Streamed(StreamedTemp),
 }
 
 struct ActiveWriteFile {
@@ -211,12 +232,34 @@ impl ActiveWriteFile {
         } else {
             reject_if_symlink(&target.dest_path)
                 .map_err(|e| InstallerError::Extract(e.to_string()))?;
-            let f = File::create(&target.dest_path)?;
-            WriteTarget::Streamed {
-                writer: BufWriter::with_capacity(256 * 1024, f),
+            let parent = target
+                .dest_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let fname = target
+                .dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("cab");
+            let temp_path = parent.join(format!(
+                ".{fname}.{:016x}.cab.tmp",
+                rand::random::<u64>()
+            ));
+            reject_if_symlink(&temp_path)
+                .map_err(|e| InstallerError::Extract(e.to_string()))?;
+            let f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            WriteTarget::Streamed(StreamedTemp {
+                dest_path: target.dest_path.clone(),
+                temp_path,
+                writer: Some(BufWriter::with_capacity(256 * 1024, f)),
                 hasher: Md5Hasher::new(),
                 signed_sum: 0,
-            }
+                committed: false,
+            })
         };
         Ok(Self {
             target: wt,
@@ -231,14 +274,16 @@ impl ActiveWriteFile {
     fn write_slice(&mut self, data: &[u8]) -> Result<(), InstallerError> {
         match &mut self.target {
             WriteTarget::Buffered { buf, .. } => buf.extend_from_slice(data),
-            WriteTarget::Streamed { writer, hasher, signed_sum } => {
-                writer.write_all(data)?;
-                hasher.update(data);
-                let mut s = *signed_sum;
+            WriteTarget::Streamed(st) => {
+                if let Some(writer) = st.writer.as_mut() {
+                    writer.write_all(data)?;
+                }
+                st.hasher.update(data);
+                let mut s = st.signed_sum;
                 for &b in data {
                     s = s.wrapping_add(b as i8 as i32);
                 }
-                *signed_sum = s;
+                st.signed_sum = s;
             }
         }
         self.written = self.written.saturating_add(data.len() as u64);
@@ -268,8 +313,8 @@ impl ActiveWriteFile {
                 })?;
                 Ok(None)
             }
-            WriteTarget::Streamed { writer, hasher, signed_sum } => {
-                let digest = hasher.finalize();
+            WriteTarget::Streamed(mut st) => {
+                let digest = std::mem::replace(&mut st.hasher, Md5Hasher::new()).finalize();
                 if let Some(exp) = self.expected_md5
                     && digest != exp
                 {
@@ -277,16 +322,25 @@ impl ActiveWriteFile {
                         "CAB MD5 integrity mismatch for '{display_name}'"
                     )));
                 }
+                let writer = st.writer.take().ok_or_else(|| {
+                    InstallerError::Extract(format!(
+                        "CAB streamed writer already closed for '{display_name}'"
+                    ))
+                })?;
                 let f = writer.into_inner().map_err(|e| e.into_error())?;
                 let actual_mtime = apply_dos_mtime(&f, self.dos_time);
                 drop(f);
+                reject_if_symlink(&st.dest_path)
+                    .map_err(|e| InstallerError::Extract(e.to_string()))?;
+                rename_with_retry(&st.temp_path, &st.dest_path)?;
+                st.committed = true;
                 let md5_word = i32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);
                 Ok(Some(ExtractedFileStamp {
                     cache_key: self.cache_key,
                     mtime: system_time_to_pair(actual_mtime),
                     metrics: FileMetrics {
                         len: self.written,
-                        signed_sum,
+                        signed_sum: st.signed_sum,
                         md5_word,
                     },
                 }))

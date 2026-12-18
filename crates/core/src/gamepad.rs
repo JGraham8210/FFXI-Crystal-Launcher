@@ -116,8 +116,13 @@ pub const FFXI_BINDABLE_BUTTON_SLOTS: &[usize] =
 
 /// Earlier V2 builds accidentally stored a DirectInput axis/button preset string under XInput mode.
 /// Recognize and upgrade it transparently so existing profiles immediately get verified XInput codes.
-const LEGACY_DIRECTINPUT_PADSIN: &str =
+pub const LEGACY_DIRECTINPUT_PADSIN: &str =
     "8,9,14,13,10,3,1,0,2,16,25,26,15,23,24,22,21,19,20,18,17,6,7,5,4,12,31,32,33,34,35,36";
+
+/// Returns `true` when `raw` matches the legacy DirectInput `padsin000` string written by early V2 builds.
+pub fn is_legacy_directinput_padsin(raw: &str) -> bool {
+    raw.trim() == LEGACY_DIRECTINPUT_PADSIN
+}
 
 /// Parse a `padsin000` CSV string into its 32-slot integer array, defaulting missing entries to
 /// Square Enix's verified US/EU XInput preset.
@@ -126,7 +131,7 @@ pub fn parse_padsin(raw: Option<&str>) -> [i32; 32] {
     let Some(s) = raw else {
         return out;
     };
-    if s.trim() == LEGACY_DIRECTINPUT_PADSIN {
+    if is_legacy_directinput_padsin(s) {
         return out;
     }
     let mut parsed_any = false;
@@ -1038,7 +1043,7 @@ mod linux_evdev {
                 .name("crystal-evdev-pad".into())
                 .spawn(move || {
                     let mut pads: Vec<OpenPad> = Vec::new();
-                    let mut last_scan = Instant::now() - Duration::from_secs(10);
+                    let mut last_scan: Option<Instant> = None;
                     let mut last_devices: Vec<u32> = Vec::new();
                     let mut acl_retries_left: u8 = 0;
                     loop {
@@ -1049,8 +1054,8 @@ mod linux_evdev {
                         } else {
                             Duration::from_millis(2500)
                         };
-                        if last_scan.elapsed() >= scan_interval {
-                            last_scan = Instant::now();
+                        if last_scan.is_none_or(|t| t.elapsed() >= scan_interval) {
+                            last_scan = Some(Instant::now());
                             let devices = event_device_fingerprint();
                             let dev_changed = devices != last_devices;
                             if dev_changed {
@@ -1089,7 +1094,7 @@ mod linux_evdev {
                             pads.clear();
                             last_devices.clear();
                             acl_retries_left = 0;
-                            last_scan = Instant::now() - Duration::from_secs(10);
+                            last_scan = None;
                         }
 
                         if let Some(shared) = STATE.get()

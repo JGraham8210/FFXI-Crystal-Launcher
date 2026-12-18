@@ -200,6 +200,20 @@ impl Engine {
             .any(|it| it.installed && it.kind == tr.kind && it.name.eq_ignore_ascii_case(&tr.name))
     }
 
+    pub(super) fn can_batch_update_github_item(&self, tr: &TrackedGithubItem) -> bool {
+        if !tr.has_update()
+            || !tr.pending_capability_review.is_empty()
+            || !self.is_tracked_item_installed(tr)
+        {
+            return false;
+        }
+        let (layer, hook_busy) = match tr.tool {
+            HookManagerTool::Windower4 => (HookLayer::Windower4, self.windower_update.is_busy()),
+            HookManagerTool::Ashita4 => (HookLayer::Ashita4, self.ashita_update.is_busy()),
+        };
+        !hook_busy && (tr.kind == HookItemKind::Addon || !self.has_active_hook_host(layer))
+    }
+
     pub(super) fn update_all_github_addons_action(&mut self, from_startup: bool) {
         if self.hook_mgr.any_item_op_busy() {
             if !from_startup {
@@ -210,17 +224,7 @@ impl Engine {
         let mut jobs: Vec<(PathBuf, String, TrackedGithubItem)> = Vec::new();
         let ashita_ini = self.hook_mgr.cached.ashita_selected_ini.clone();
         for tr in &self.hook_mgr.tracked_github {
-            if !tr.has_update()
-                || !tr.pending_capability_review.is_empty()
-                || !self.is_tracked_item_installed(tr)
-            {
-                continue;
-            }
-            let (layer, hook_busy) = match tr.tool {
-                HookManagerTool::Windower4 => (HookLayer::Windower4, self.windower_update.is_busy()),
-                HookManagerTool::Ashita4 => (HookLayer::Ashita4, self.ashita_update.is_busy()),
-            };
-            if hook_busy || self.has_active_hook_host(layer) {
+            if !self.can_batch_update_github_item(tr) {
                 continue;
             }
             if let Some(dir) = self.resolve_tool_dir(tr.tool) {

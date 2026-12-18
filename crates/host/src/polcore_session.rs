@@ -27,6 +27,52 @@ use windows_sys::Win32::System::Environment::SetCurrentDirectoryW;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::ReleaseMutex;
 
+/// Decode a `polcore.dll` exit error message (`SLOT_GET_EXIT_MESSAGE`) using Shift-JIS (`CP932`)
+/// for JP installations and the active ANSI code page (`CP_ACP`) for US/EU installations.
+fn decode_pol_exit_bytes(bytes: &[u8], region: Region) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.is_ascii() {
+        return String::from_utf8_lossy(bytes).trim().to_string();
+    }
+    const CP_ACP: u32 = 0;
+    const CP_SHIFT_JIS: u32 = 932;
+    let code_page = match region {
+        Region::Jp => CP_SHIFT_JIS,
+        Region::Us | Region::Eu => CP_ACP,
+    };
+    if let Ok(src_len) = i32::try_from(bytes.len()) {
+        unsafe {
+            let needed = MultiByteToWideChar(
+                code_page,
+                0,
+                bytes.as_ptr(),
+                src_len,
+                std::ptr::null_mut(),
+                0,
+            );
+            if needed > 0 {
+                let mut wide = vec![0u16; needed as usize];
+                let written = MultiByteToWideChar(
+                    code_page,
+                    0,
+                    bytes.as_ptr(),
+                    src_len,
+                    wide.as_mut_ptr(),
+                    needed,
+                );
+                if written > 0 {
+                    return String::from_utf16_lossy(&wide[..(written as usize).min(wide.len())])
+                        .trim()
+                        .to_string();
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).trim().to_string()
+}
+
 /// Live `IPOLCoreCom` COM session ready to be passed to `IFFXiEntry::GameStart`.
 pub struct PolCoreSession {
     pub p_polcore: *mut c_void,
@@ -437,7 +483,7 @@ impl PolCoreSession {
             let ptr = pol_call_if!(self.fn_table, SLOT_GET_EXIT_MESSAGE, () -> *const std::ffi::c_char)
                 .unwrap_or(std::ptr::null());
             let msg = if !ptr.is_null() {
-                CStr::from_ptr(ptr).to_string_lossy().trim().to_string()
+                decode_pol_exit_bytes(CStr::from_ptr(ptr).to_bytes(), self.region)
             } else {
                 String::new()
             };

@@ -76,7 +76,7 @@ use std::time::Duration;
         let dir = TestDir::new("updater");
         let dat = dir.join("ROM/0/1.DAT");
         let payload: &[u8] = &[0x01, 0xFF, 0x80, 0x7F, b'X'];
-        stage_and_commit_atomic(&dat, payload).unwrap();
+        stage_and_commit_atomic_under(dir.path(), &dat, payload).unwrap();
 
         let m = compute_file_metrics(&dat).unwrap();
         assert_eq!(m.len, 5);
@@ -743,6 +743,7 @@ use std::time::Duration;
             }],
         };
         let shared = SharedPool {
+            root: dir.path().to_path_buf(),
             scheduler: Mutex::new(ChunkScheduler {
                 pipelined: std::collections::VecDeque::new(),
                 serial_files: std::collections::VecDeque::new(),
@@ -912,4 +913,190 @@ use std::time::Duration;
             .unwrap();
         assert_eq!(dir_plan.kind, FilePlanKind::Current);
         assert!(updates.is_empty(), "cache hit should not need to re-hash or rewrite cache");
+    }
+
+    #[test]
+    fn b5_verify_progress_is_verify_and_filters_pol_optional_or_retired_patch_cfg_entries() {
+        let dir = TestDir::new("b5-verify-filter");
+        let ffxi = dir.join("FFXI");
+        let pol = dir.join("POL");
+        fs::create_dir_all(ffxi.join("ROM/0")).unwrap();
+        fs::create_dir_all(pol.join("viewer/com")).unwrap();
+
+        fs::write(ffxi.join("ROM/0/1.DAT"), b"12345").unwrap();
+        fs::write(ffxi.join("patch.txt"), "k1:5:ROM/0/1.DAT\n").unwrap();
+
+        let pol_core = b"polcore-bytes";
+        fs::write(pol.join("viewer/com/polcore.dll"), pol_core).unwrap();
+        // `patch.txt` includes: (a) required present polcore.dll, (b) EU/env.dat marked option,
+        // (c) legacy absent doc file not in patch.cfg.
+        fs::write(
+            pol.join("patch.txt"),
+            format!(
+                "k1:{}:viewer/com/polcore.dll\n\
+                 k2:2424:EU/env.dat\n\
+                 k3:5167:viewer/data/system/wallpaper/BlackScreen.001.png\n",
+                pol_core.len()
+            ),
+        )
+        .unwrap();
+        let sig = sig_for_bytes(pol_core);
+        fs::write(
+            pol.join("patch.cfg"),
+            format!(
+                "file viewer/com/polcore__W2U__.dll {{\n\
+                 30261102_0 {} {} {} 30261102_0/Direct/p.slc 10\n\
+                 }}\n\
+                 option {{\n\
+                 file EU/env.dat {{\n\
+                 30261102_0 2424 0 0 30261102_0/Direct/e.slc 10\n\
+                 }}\n\
+                 }}\n\
+                 end\n",
+                sig.len, sig.signed_sum, sig.md5_word
+            ),
+        )
+        .unwrap();
+
+        let inst = Installation {
+            id: "us".into(),
+            name: "Retail US".into(),
+            region: Region::Us,
+            ffxi_dir: ffxi.to_string_lossy().into_owned(),
+            pol_dir: pol.to_string_lossy().into_owned(),
+            patch_locked: false,
+            wrapper: GraphicsWrapper::DxvkD3d8,
+            wine_prefix: None,
+            proton_path: None,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let rep = run_parallel_retail_verify(&inst, Arc::new(AtomicBool::new(false)), tx).unwrap();
+        assert_eq!(rep.ok_count, 2);
+        assert!(rep.missing_paths.is_empty());
+        assert!(rep.mismatch_paths.is_empty());
+        let events: Vec<_> = rx.try_iter().collect();
+        assert!(!events.is_empty());
+        assert!(events.iter().all(|e| e.is_verify));
+        assert!(events.last().unwrap().succeeded);
+
+        // Removing a required file (`polcore.dll`) must report missing AND set `succeeded = false`.
+        fs::remove_file(pol.join("viewer/com/polcore.dll")).unwrap();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let rep2 =
+            run_parallel_retail_verify(&inst, Arc::new(AtomicBool::new(false)), tx2).unwrap();
+        assert_eq!(rep2.missing_paths, vec!["viewer/com/polcore.dll"]);
+        let last2 = rx2.try_iter().last().unwrap();
+        assert!(last2.is_verify);
+        assert!(!last2.succeeded);
+    }
+
+    #[test]
+    fn b5_updater_scoped_symlinks_tmp2_rename_case_commit_and_dir_listing_order() {
+        let root = TestDir::new("b5-updater-io");
+
+        // 1. Official PlayOnline `patch.ini` `[Rename]` with `.tmp2` suffix on source DLL.
+        let pol = root.join("PlayOnlineViewer");
+        fs::create_dir_all(pol.join("viewer/com")).unwrap();
+        fs::write(pol.join("viewer/com/polcore.dll"), b"old-polcore").unwrap();
+        fs::write(pol.join("viewer/com/polcore.dll.tmp2"), b"new-polcore-tmp2").unwrap();
+        fs::write(pol.join("viewer/com/notes.txt.tmp2"), b"blocked-txt").unwrap();
+        let ini = "[Rename]\n\
+            viewer\\com\\polcore.dll=viewer\\com\\polcore.dll.tmp2\n\
+            viewer\\com\\notes.txt=viewer\\com\\notes.txt.tmp2\n";
+        fs::write(pol.join("patch.ini"), ini).unwrap();
+        let synced = sync_viewer_boot_copies(&pol).unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(
+            fs::read(pol.join("viewer/com/polcore.dll")).unwrap(),
+            b"new-polcore-tmp2"
+        );
+        assert!(!pol.join("viewer/com/notes.txt").exists());
+
+        // 2. Missing `.tmp2` in `commit_indices` must return Err instead of silently skipping.
+        let stage_root = root.join("stage-root");
+        fs::create_dir_all(&stage_root).unwrap();
+        let block = PatchFileBlock {
+            name: "ImeUiDll.dll".into(),
+            attr: PatchBlockAttr::None,
+            lines: vec![PatchVersionLine {
+                stamp: "30261102_0".into(),
+                sig: sig_for_bytes(b"new-ime"),
+                slc_path: "a.slc".into(),
+                slc_len: 10,
+                olc_path: None,
+                olc_len: 0,
+            }],
+        };
+        assert!(commit_verified_staged_files(&stage_root, std::slice::from_ref(&block), &[0]).is_err());
+
+        // Case-insensitive `.tmp2` resolution on Unix + exact-case preference in ConfinedDirListing.
+        #[cfg(unix)]
+        {
+            fs::write(stage_root.join("imeuidll.dll"), b"old-ime").unwrap();
+            fs::write(stage_root.join("ImeUiDll.dll.tmp2"), b"new-ime").unwrap();
+            let applied = commit_verified_staged_files(&stage_root, &[block], &[0]).unwrap();
+            assert_eq!(applied, 1);
+            assert_eq!(fs::read(stage_root.join("imeuidll.dll")).unwrap(), b"new-ime");
+
+            // Colliding case siblings: ConfinedDirListing must prefer exact-case match.
+            let collide = root.join("collide");
+            fs::create_dir_all(&collide).unwrap();
+            fs::write(collide.join("imeuidll.dll"), b"lower-bytes-len1").unwrap();
+            fs::write(collide.join("ImeUiDll.dll"), b"exact").unwrap();
+            let listing = ConfinedDirListing::open(&collide, &[]).unwrap();
+            let exact_block = PatchFileBlock {
+                name: "ImeUiDll.dll".into(),
+                attr: PatchBlockAttr::None,
+                lines: vec![PatchVersionLine {
+                    stamp: "30261102_0".into(),
+                    sig: sig_for_bytes(b"exact"),
+                    slc_path: "a.slc".into(),
+                    slc_len: 10,
+                    olc_path: None,
+                    olc_len: 0,
+                }],
+            };
+            let cache = VerifyCache::default();
+            let mut scratch = vec![0u8; 4096];
+            let mut updates = Vec::new();
+            let plan = listing
+                .decide_file_plan(
+                    &exact_block,
+                    "ImeUiDll.dll",
+                    &DirPlanOpts {
+                        manifest_scan: false,
+                        local_ver: "",
+                        use_cache: false,
+                        cache: &cache,
+                    },
+                    &mut scratch,
+                    &mut updates,
+                )
+                .unwrap();
+            assert_eq!(plan.kind, FilePlanKind::Current);
+
+            // Symlinked ancestor ABOVE root (simulating `/home -> /var/home` or symlinked `~/Games`)
+            // must work cleanly for root-scoped staging and VerifyCache writes.
+            let real_home = root.join("var_home");
+            let sym_home = root.join("home_link");
+            fs::create_dir_all(real_home.join("game")).unwrap();
+            std::os::unix::fs::symlink(&real_home, &sym_home).unwrap();
+            let game_root = sym_home.join("game");
+            stage_and_commit_atomic_under(&game_root, &game_root.join("patch.cfg"), b"ok")
+                .unwrap();
+            assert_eq!(fs::read(game_root.join("patch.cfg")).unwrap(), b"ok");
+            let vc = VerifyCache::default();
+            vc.save_to_path_under(&game_root, &game_root.join("verify-cache/a.bin"))
+                .unwrap();
+            assert!(game_root.join("verify-cache/a.bin").is_file());
+
+            // Symlink INSIDE root must still be refused.
+            let escape_dir = root.join("escape");
+            fs::create_dir_all(&escape_dir).unwrap();
+            std::os::unix::fs::symlink(&escape_dir, game_root.join("bad_sub")).unwrap();
+            assert!(
+                stage_and_commit_atomic_under(&game_root, &game_root.join("bad_sub/x.dat"), b"no")
+                    .is_err()
+            );
+        }
     }

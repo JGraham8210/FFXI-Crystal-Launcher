@@ -332,7 +332,7 @@ pub fn run_download_official_installer(
     let parts_done = AtomicUsize::new(initial_parts_done);
     let active_streams = AtomicUsize::new(0);
     let workers_alive = AtomicUsize::new(worker_count);
-    let abort_flag = AtomicBool::new(false);
+    let abort_flag = AtomicBool::new(cancel.load(Ordering::Acquire));
     let first_err: Mutex<Option<InstallerError>> = Mutex::new(None);
     let active_label: Mutex<String> = Mutex::new(
         parts
@@ -406,18 +406,21 @@ pub fn run_download_official_installer(
                                 bytes_ref,
                                 parts_ref,
                                 cancel_ref,
+                                abort_ref,
                             )
                         }
                     };
                     streams_ref.fetch_sub(1, Ordering::Relaxed);
 
                     if let Err(err) = res {
-                        abort_ref.store(true, Ordering::Release);
                         if let Ok(mut slot) = err_ref.lock()
-                            && slot.is_none()
+                            && (slot.is_none()
+                                || (matches!(*slot, Some(InstallerError::Cancelled))
+                                    && !matches!(err, InstallerError::Cancelled)))
                         {
                             *slot = Some(err);
                         }
+                        abort_ref.store(true, Ordering::Release);
                         break;
                     }
                 }
@@ -430,6 +433,9 @@ pub fn run_download_official_installer(
         samples.push_back((Instant::now(), initial_done_bytes));
 
         while workers_alive.load(Ordering::Acquire) > 0 {
+            if cancel.load(Ordering::Acquire) {
+                abort_flag.store(true, Ordering::Release);
+            }
             let now = Instant::now();
             let cur_bytes = bytes_done.load(Ordering::Relaxed);
             samples.push_back((now, cur_bytes));

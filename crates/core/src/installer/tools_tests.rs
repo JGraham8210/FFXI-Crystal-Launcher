@@ -161,3 +161,58 @@ use super::*;
                 .starts_with(&format!("{}:", proton_bin.display()))
         );
     }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn b5_umu_winetricks_passes_outer_compat_data_and_configures_session_env() {
+        let tmp = TestDir::new("b5-umu-wt");
+        let compat = tmp.join("compatdata/230330");
+        let inner_pfx = compat.join("pfx");
+        std::fs::create_dir_all(inner_pfx.join("drive_c")).unwrap();
+
+        // Outer `compatdata/winetricks.log` must be recognized even when caller passes `.../pfx`.
+        std::fs::write(compat.join("winetricks.log"), "gdiplus\ncorefonts\n").unwrap();
+        assert_eq!(prefix_missing_windower_linux_verbs(&inner_pfx), vec!["dotnet48"]);
+
+        // Cold prefix: outer compat_data as WINEPREFIX, PROTON_VERB=waitforexitandrun,
+        // and UMU_CONTAINER_NSENTER stripped.
+        let cold = build_umu_winetricks_cmd(
+            Path::new("/usr/bin/umu-run"),
+            &inner_pfx,
+            Some(Path::new("/opt/GE-Proton")),
+            false,
+            "dotnet48",
+        );
+        let cold_envs: std::collections::HashMap<_, _> = cold
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|val| val.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        assert_eq!(
+            cold_envs.get("WINEPREFIX").and_then(|v| v.as_deref()),
+            Some(compat.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            cold_envs.get("PROTON_VERB").and_then(|v| v.as_deref()),
+            Some("waitforexitandrun")
+        );
+        assert_eq!(cold_envs.get("UMU_CONTAINER_NSENTER"), Some(&None));
+
+        // Active initialized prefix: PROTON_VERB=runinprefix.
+        let warm = build_umu_winetricks_cmd(
+            Path::new("/usr/bin/umu-run"),
+            &inner_pfx,
+            Some(Path::new("/opt/GE-Proton")),
+            true,
+            "dotnet48",
+        );
+        let warm_verb = warm
+            .get_envs()
+            .find(|(k, _)| *k == "PROTON_VERB")
+            .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()));
+        assert_eq!(warm_verb.as_deref(), Some("runinprefix"));
+    }

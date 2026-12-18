@@ -60,6 +60,7 @@ impl Engine {
                         self.logs
                             .info("vault", format!("Cleared vaulted credentials for '{name}'"));
                     }
+                    self.sign_out_idle_host_for_index(idx);
                 }
             }
             EngineAction::SetAccountAutoLogin { idx, slot } => {
@@ -543,9 +544,10 @@ impl Engine {
             EngineAction::UninstallWindowerItem { kind, name } => {
                 self.uninstall_windower_item_action(kind, name)
             }
-            EngineAction::SaveWindowerProfile { profile } => {
-                self.save_windower_profile_action(profile)
-            }
+            EngineAction::SaveWindowerProfile {
+                profile,
+                rename_from,
+            } => self.save_windower_profile_action(profile, rename_from),
             EngineAction::DeleteWindowerProfile { name } => {
                 self.delete_windower_profile_action(name)
             }

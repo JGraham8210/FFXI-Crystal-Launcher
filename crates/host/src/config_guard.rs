@@ -91,14 +91,21 @@ pub fn normalize_win_path(raw: &str) -> String {
     }
 }
 
-/// Strip `\\?\` and convert `/` to `\` while preserving original casing for OS file operations.
-#[cfg(all(windows, target_arch = "x86"))]
+/// Strip `\\?\UNC\` (rewriting to `\\`), `\\?\`, or `\??\` and convert `/` to `\` while
+/// preserving original casing for OS file operations.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 pub fn clean_os_path(raw: &str) -> String {
     let trimmed = raw.trim();
-    let stripped = trimmed
-        .strip_prefix(r"\\?\")
-        .or_else(|| trimmed.strip_prefix(r"\??\"))
-        .unwrap_or(trimmed);
+    let stripped = crate::win32_util::strip_prefix_ignore_ascii_case(trimmed, r"\\?\UNC\")
+        .or_else(|| crate::win32_util::strip_prefix_ignore_ascii_case(trimmed, r"\??\UNC\"))
+        .map(|rest| format!(r"\\{rest}"))
+        .or_else(|| {
+            trimmed
+                .strip_prefix(r"\\?\")
+                .or_else(|| trimmed.strip_prefix(r"\??\"))
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| trimmed.to_string());
 
     let mut out = String::with_capacity(stripped.len());
     let mut prev_slash = false;
@@ -604,5 +611,25 @@ mod tests {
         assert!(is_hookable_crt_basename("msvcr100.dll"));
         assert!(is_hookable_crt_basename("msvcr120.dll"));
         assert!(is_hookable_crt_basename("MSVCR140.dll"));
+    }
+
+    #[test]
+    fn clean_os_path_normalizes_extended_unc_and_device_prefixes() {
+        assert_eq!(
+            clean_os_path(r"\\?\UNC\FileSrv\Share\Windower4\addons\GearSwap\data\settings.xml"),
+            r"\\FileSrv\Share\Windower4\addons\GearSwap\data\settings.xml"
+        );
+        assert_eq!(
+            clean_os_path(r"\??\unc\FileSrv\Share\Windower4/addons//foo/settings.xml"),
+            r"\\FileSrv\Share\Windower4\addons\foo\settings.xml"
+        );
+        assert_eq!(
+            clean_os_path(r"\\?\C:\Games\Windower4\plugins\settings.xml"),
+            r"C:\Games\Windower4\plugins\settings.xml"
+        );
+        assert_eq!(
+            clean_os_path(r"\??\C:/Games//Windower4/config/settings.lua"),
+            r"C:\Games\Windower4\config\settings.lua"
+        );
     }
 }

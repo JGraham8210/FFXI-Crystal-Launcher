@@ -79,13 +79,29 @@ pub enum BindingStatus {
 /// Complete persisted hotkey profile stored inside `AppSettings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HotkeyBindings {
-    #[serde(default = "default_cycle_next")]
+    #[serde(
+        default = "default_cycle_next",
+        serialize_with = "serialize_opt_key_binding",
+        deserialize_with = "deserialize_opt_key_binding"
+    )]
     pub cycle_next: Option<KeyBinding>,
-    #[serde(default = "default_cycle_prev")]
+    #[serde(
+        default = "default_cycle_prev",
+        serialize_with = "serialize_opt_key_binding",
+        deserialize_with = "deserialize_opt_key_binding"
+    )]
     pub cycle_prev: Option<KeyBinding>,
-    #[serde(default = "default_toggle_eco")]
+    #[serde(
+        default = "default_toggle_eco",
+        serialize_with = "serialize_opt_key_binding",
+        deserialize_with = "deserialize_opt_key_binding"
+    )]
     pub toggle_eco: Option<KeyBinding>,
-    #[serde(default = "default_auto_tile")]
+    #[serde(
+        default = "default_auto_tile",
+        serialize_with = "serialize_opt_key_binding",
+        deserialize_with = "deserialize_opt_key_binding"
+    )]
     pub auto_tile: Option<KeyBinding>,
     #[serde(default)]
     pub per_account: BTreeMap<String, KeyBinding>,
@@ -100,6 +116,56 @@ pub struct HotkeyBindings {
     pub pad_auto_tile: Option<PadBinding>,
     #[serde(default)]
     pub pad_per_account: BTreeMap<String, PadBinding>,
+}
+
+/// Wire representation for defaulted global `Option<KeyBinding>` fields.
+///
+/// TOML omits `Option::None` by default, which caused `#[serde(default = "default_*")]` to
+/// resurrect cleared default shortcuts on every restart. Explicitly persisting `vk = 0` when
+/// `None` preserves cleared bindings across restarts while absent keys in legacy configs still
+/// receive their default shortcuts.
+#[derive(Serialize, Deserialize)]
+struct KeyBindingWire {
+    #[serde(default)]
+    mods: u32,
+    vk: u32,
+    #[serde(default)]
+    label: String,
+}
+
+fn serialize_opt_key_binding<S: serde::Serializer>(
+    val: &Option<KeyBinding>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match val {
+        Some(kb) => kb.serialize(serializer),
+        None => KeyBindingWire {
+            mods: 0,
+            vk: 0,
+            label: String::new(),
+        }
+        .serialize(serializer),
+    }
+}
+
+fn deserialize_opt_key_binding<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<KeyBinding>, D::Error> {
+    let raw = Option::<KeyBindingWire>::deserialize(deserializer)?;
+    Ok(raw.and_then(|w| {
+        (w.vk != 0).then(|| {
+            let label = if w.label.is_empty() {
+                format_key_combo(w.mods, w.vk)
+            } else {
+                w.label
+            };
+            KeyBinding {
+                mods: w.mods,
+                vk: w.vk,
+                label,
+            }
+        })
+    }))
 }
 
 fn default_cycle_next() -> Option<KeyBinding> {
@@ -860,5 +926,50 @@ mod tests {
         let st = mgr.status_snapshot();
         assert_eq!(st.get(&HotkeyAction::CycleNext), Some(&BindingStatus::Conflict));
         assert_eq!(st.get(&HotkeyAction::CyclePrev), Some(&BindingStatus::Conflict));
+    }
+
+    #[test]
+    fn cleared_default_hotkeys_persist_as_none_across_toml_roundtrip_while_missing_keys_default() {
+        // Legacy TOML missing the 4 global keys must still populate defaults.
+        let legacy: HotkeyBindings = toml::from_str("").unwrap();
+        assert_eq!(legacy, HotkeyBindings::default());
+
+        // Clearing all 4 default global hotkeys must persist as None on reload.
+        let mut cleared = HotkeyBindings::default();
+        cleared.set_key(&HotkeyAction::CycleNext, None);
+        cleared.set_key(&HotkeyAction::CyclePrev, None);
+        cleared.set_key(&HotkeyAction::ToggleEco, None);
+        cleared.set_key(&HotkeyAction::AutoTile, None);
+        let toml_all_cleared = toml::to_string_pretty(&cleared).unwrap();
+        let reloaded_all: HotkeyBindings = toml::from_str(&toml_all_cleared).unwrap();
+        assert_eq!(reloaded_all.cycle_next, None);
+        assert_eq!(reloaded_all.cycle_prev, None);
+        assert_eq!(reloaded_all.toggle_eco, None);
+        assert_eq!(reloaded_all.auto_tile, None);
+
+        // Mixed config: some cleared, some customized, some missing in a partial TOML snippet.
+        let mut mixed = HotkeyBindings::default();
+        mixed.set_key(&HotkeyAction::CycleNext, None);
+        mixed.set_key(
+            &HotkeyAction::ToggleEco,
+            Some(KeyBinding::new(MOD_MASK_CTRL | MOD_MASK_SHIFT, b'G' as u32)),
+        );
+        mixed.set_key(
+            &HotkeyAction::FocusAccount("main".into()),
+            Some(KeyBinding::new(MOD_MASK_ALT, b'1' as u32)),
+        );
+        let toml_mixed = toml::to_string_pretty(&mixed).unwrap();
+        let reloaded_mixed: HotkeyBindings = toml::from_str(&toml_mixed).unwrap();
+        assert_eq!(reloaded_mixed, mixed);
+
+        let partial = r#"
+[cycle_next]
+vk = 0
+"#;
+        let parsed_partial: HotkeyBindings = toml::from_str(partial).unwrap();
+        assert_eq!(parsed_partial.cycle_next, None);
+        assert_eq!(parsed_partial.cycle_prev, default_cycle_prev());
+        assert_eq!(parsed_partial.toggle_eco, default_toggle_eco());
+        assert_eq!(parsed_partial.auto_tile, default_auto_tile());
     }
 }

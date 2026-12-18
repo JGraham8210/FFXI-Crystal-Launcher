@@ -201,6 +201,8 @@ impl Supervisor {
         let supports_sibling_spawn = Arc::new(AtomicBool::new(false));
         let exited = Arc::new((Mutex::new(false), Condvar::new()));
         let prefix_key = install.and_then(canonical_prefix_key);
+        #[cfg(not(target_os = "windows"))]
+        let prefix_key_for_drive = prefix_key.clone();
         {
             let mut guard = self.lock_hosts()?;
             guard.insert(
@@ -243,6 +245,8 @@ impl Supervisor {
                 connected: &connected,
                 supports_sibling_spawn: &supports_sibling_spawn,
                 hosts: &hosts,
+                #[cfg(not(target_os = "windows"))]
+                prefix_key: prefix_key_for_drive.as_ref(),
                 #[cfg(not(target_os = "windows"))]
                 pending_siblings: &pending_siblings,
                 evt_tx: &evt_tx,

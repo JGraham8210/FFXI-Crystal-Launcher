@@ -185,11 +185,10 @@ pub(super) fn run_store_thread<F: FnMut(usize, usize, u64, u64, u64, &str)>(
             }
 
             let open_res = (|| -> std::io::Result<OpenPartFile> {
-                crate::util::reject_ancestor_symlinks(&tmp_path)?;
+                crate::util::reject_symlink_ancestors_in_root(&shared.root, &tmp_path)?;
                 crate::util::reject_if_symlink(&state_path)?;
                 if let Some(parent) = tmp_path.parent() {
-                    fs::create_dir_all(parent)?;
-                    crate::util::reject_if_symlink(parent)?;
+                    crate::util::create_dirs_confined(&shared.root, parent)?;
                 }
                 let resumed = if msg.generation == 0 {
                     initial_resumes
@@ -340,11 +339,10 @@ pub(super) fn run_decode_worker<F: FnMut(usize, usize, u64, u64, u64, &str)>(
 
         let block = &manifest[snapshot.manifest_idx];
         let decode_res: Result<(), UpdaterError> = (|| {
-            crate::util::reject_ancestor_symlinks(&snapshot.tmp2_path)?;
+            crate::util::reject_symlink_ancestors_in_root(&shared.root, &snapshot.tmp2_path)?;
             crate::util::reject_if_symlink(&snapshot.tmp3_path)?;
             if let Some(parent) = snapshot.tmp2_path.parent() {
-                fs::create_dir_all(parent)?;
-                crate::util::reject_if_symlink(parent)?;
+                crate::util::create_dirs_confined(&shared.root, parent)?;
             }
             if snapshot.direct {
                 let latest = block.latest();

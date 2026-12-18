@@ -234,8 +234,7 @@ pub fn render_close_confirm_modal(
     let running = snap.running_count;
     let verifying = snap.update_job.as_ref().is_some_and(|j| j.active);
     let installing = snap.install_job.as_ref().is_some_and(|j| j.active);
-    let tool_or_prereq = snap.prereq_job.as_ref().is_some_and(|j| j.active)
-        || snap.tool_install_job.as_ref().is_some_and(|j| j.active);
+    let tool_or_prereq = crate::runtime::has_active_tool_or_update_task(snap);
     let body = if running > 0 && (verifying || installing || tool_or_prereq) {
         fmt::close_running_and_bg(running)
     } else if running > 0 {

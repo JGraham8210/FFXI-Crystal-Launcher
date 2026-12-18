@@ -271,6 +271,69 @@ impl Engine {
         true
     }
 
+    pub(super) fn is_wrapper_ready_for_auto_presign(&self, wrapper: GraphicsWrapper) -> bool {
+        match wrapper {
+            GraphicsWrapper::Native | GraphicsWrapper::DxvkD3d8 => true,
+            GraphicsWrapper::DgVoodoo2 => {
+                !self.dg_job.as_ref().is_some_and(|j| j.active)
+                    && graphics::dgvoodoo_installed(&graphics::dgvoodoo_dir(&self.data_dir))
+            }
+            GraphicsWrapper::XIris => {
+                !self.xiris_job.as_ref().is_some_and(|j| j.active)
+                    && graphics::xiris_installed(&graphics::xiris_dir(&self.data_dir))
+            }
+        }
+    }
+
+    pub(super) fn clear_wrapper_errors_for_install(&mut self, inst_id: &str) {
+        let matching_ids: Vec<String> = self
+            .config
+            .accounts
+            .iter()
+            .filter(|a| a.install_id == inst_id)
+            .map(|a| a.id.clone())
+            .collect();
+        for id in matching_ids {
+            if let Some(s) = self.sessions.get_mut(&id)
+                && !s.is_live_game()
+                && s.is_wrapper_missing_error()
+            {
+                s.lamp = AccountLamp::Ready;
+                s.status_text = "Ready".into();
+            }
+        }
+    }
+
+    pub(super) fn resume_background_for_ready_install(&mut self, inst_id: &str) {
+        if self.update_job.as_ref().is_some_and(|j| j.active) {
+            return;
+        }
+        let is_up_to_date = matches!(
+            self.install_update_status.get(inst_id),
+            Some(InstallUpdateStatus::UpToDate { .. })
+        );
+        if is_up_to_date && self.has_eligible_auto_presign_for_install(inst_id) {
+            self.queue_auto_presign_for_install(inst_id);
+        }
+        if self.config.settings.warm_standby {
+            self.maybe_park_warm_standby_for_install(inst_id);
+        }
+    }
+
+    pub(super) fn on_wrapper_ready(&mut self, wrapper: GraphicsWrapper) {
+        let matching_installs: Vec<String> = self
+            .config
+            .installations
+            .iter()
+            .filter(|i| i.wrapper == wrapper)
+            .map(|i| i.id.clone())
+            .collect();
+        for inst_id in matching_installs {
+            self.clear_wrapper_errors_for_install(&inst_id);
+            self.resume_background_for_ready_install(&inst_id);
+        }
+    }
+
     pub(super) fn resolve_wrapper_host(
         &self,
         inst: &Installation,
@@ -382,7 +445,9 @@ impl Engine {
         else {
             return;
         };
-        if !Self::install_exists_on_disk(&inst) {
+        if !Self::install_exists_on_disk(&inst)
+            || !self.is_wrapper_ready_for_auto_presign(inst.wrapper)
+        {
             return;
         }
         let candidates = self.warm_standby_candidates(inst_id);
@@ -483,7 +548,9 @@ impl Engine {
         else {
             return;
         };
-        if !Self::install_exists_on_disk(&inst) {
+        if !Self::install_exists_on_disk(&inst)
+            || !self.is_wrapper_ready_for_auto_presign(inst.wrapper)
+        {
             return;
         }
         let mut eligible: Vec<(usize, String)> = Vec::new();

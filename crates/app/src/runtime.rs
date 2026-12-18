@@ -3,19 +3,76 @@ use crate::widgets::is_bidi_control;
 use crate::CrystalApp;
 use crystal_core::{
     ffxiah_server_id, i18n_fmt as fmt, is_japanese, windows_desktop, AppSnapshot, Engine,
-    EngineAction, MonitorInfo, VanaClock,
+    EngineAction, HookUpdateState, MonitorInfo, ReleaseUpdateState, VanaClock,
 };
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Debug, Clone, Copy, Default)]
+struct CloseWorkInputs<'a> {
+    running_count: usize,
+    update_job_active: bool,
+    install_job_active: bool,
+    prereq_job_active: bool,
+    tool_install_job_active: bool,
+    dg_job_active: bool,
+    xiris_job_active: bool,
+    windower_update: Option<&'a HookUpdateState>,
+    ashita_update: Option<&'a HookUpdateState>,
+    hook_busy_item: bool,
+    hook_github_batch_busy: bool,
+    release_update: Option<&'a ReleaseUpdateState>,
+}
+
+impl CloseWorkInputs<'_> {
+    fn from_snapshot(snap: &AppSnapshot) -> CloseWorkInputs<'_> {
+        CloseWorkInputs {
+            running_count: snap.running_count,
+            update_job_active: snap.update_job.as_ref().is_some_and(|j| j.active),
+            install_job_active: snap.install_job.as_ref().is_some_and(|j| j.active),
+            prereq_job_active: snap.prereq_job.as_ref().is_some_and(|j| j.active),
+            tool_install_job_active: snap.tool_install_job.as_ref().is_some_and(|j| j.active),
+            dg_job_active: snap.dg_job.as_ref().is_some_and(|j| j.active),
+            xiris_job_active: snap.xiris_job.as_ref().is_some_and(|j| j.active),
+            windower_update: Some(&snap.windower_update),
+            ashita_update: Some(&snap.ashita_update),
+            hook_busy_item: snap.hook_manager.busy_item.is_some(),
+            hook_github_batch_busy: snap.hook_manager.github_batch_busy,
+            release_update: Some(&snap.release_update),
+        }
+    }
+
+    fn has_active_tool_or_update_task(&self) -> bool {
+        self.prereq_job_active
+            || self.tool_install_job_active
+            || self.dg_job_active
+            || self.xiris_job_active
+            || matches!(self.windower_update, Some(HookUpdateState::Updating { .. }))
+            || matches!(self.ashita_update, Some(HookUpdateState::Updating { .. }))
+            || self.hook_busy_item
+            || self.hook_github_batch_busy
+            || matches!(
+                self.release_update,
+                Some(ReleaseUpdateState::Downloading { .. } | ReleaseUpdateState::Applying { .. })
+            )
+    }
+
+    fn has_active_background_work(&self) -> bool {
+        self.running_count > 0
+            || self.update_job_active
+            || self.install_job_active
+            || self.has_active_tool_or_update_task()
+    }
+}
+
+pub(crate) fn has_active_tool_or_update_task(snap: &AppSnapshot) -> bool {
+    CloseWorkInputs::from_snapshot(snap).has_active_tool_or_update_task()
+}
+
 impl CrystalApp {
     fn has_active_background_work(snap: &AppSnapshot) -> bool {
-        snap.running_count > 0
-            || snap.update_job.as_ref().is_some_and(|j| j.active)
-            || snap.install_job.as_ref().is_some_and(|j| j.active)
-            || snap.prereq_job.as_ref().is_some_and(|j| j.active)
-            || snap.tool_install_job.as_ref().is_some_and(|j| j.active)
+        CloseWorkInputs::from_snapshot(snap).has_active_background_work()
     }
 
     pub(crate) fn quit_launcher(&mut self, shutdown_games: bool, cx: &mut Context<Self>) {
@@ -608,5 +665,31 @@ mod tests {
         let ((w2, h2), (mw2, mh2)) = compute_initial_window_dims(1280.0, 720.0);
         assert_eq!((w2, h2), (1248.0, 672.0));
         assert_eq!((mw2, mh2), (900.0, 650.0));
+    }
+
+    #[core::prelude::v1::test]
+    fn close_confirmation_includes_wrapper_hook_addon_and_release_jobs() {
+        let idle = CloseWorkInputs::default();
+        assert!(!idle.has_active_background_work());
+        assert!(!idle.has_active_tool_or_update_task());
+
+        assert!(CloseWorkInputs { dg_job_active: true, ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { xiris_job_active: true, ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { hook_busy_item: true, ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { hook_github_batch_busy: true, ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { hook_github_batch_busy: true, ..idle }.has_active_tool_or_update_task());
+
+        let updating = HookUpdateState::Updating { percent: 40, step: "Downloading".into() };
+        let checking = HookUpdateState::Checking;
+        assert!(CloseWorkInputs { windower_update: Some(&updating), ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { ashita_update: Some(&updating), ..idle }.has_active_background_work());
+        assert!(!CloseWorkInputs { windower_update: Some(&checking), ..idle }.has_active_background_work());
+
+        let downloading = ReleaseUpdateState::Downloading { version: "1.3.0".into() };
+        let applying = ReleaseUpdateState::Applying { version: "1.3.0".into() };
+        let rel_checking = ReleaseUpdateState::Checking;
+        assert!(CloseWorkInputs { release_update: Some(&downloading), ..idle }.has_active_background_work());
+        assert!(CloseWorkInputs { release_update: Some(&applying), ..idle }.has_active_background_work());
+        assert!(!CloseWorkInputs { release_update: Some(&rel_checking), ..idle }.has_active_background_work());
     }
 }

@@ -355,12 +355,59 @@ impl VirtualRegistry {
         true
     }
 
-    #[cfg(all(windows, target_arch = "x86"))]
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub fn set_ffxi_dword(&mut self, key: &str, val: u32) {
         self.buckets
             .entry(VirtualBucket::FfxiConfig)
             .or_default()
             .insert(key.to_ascii_lowercase(), RegValue::Dword(val));
+    }
+
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn get_ffxi_dword(&self, key: &str) -> Option<u32> {
+        match self
+            .buckets
+            .get(&VirtualBucket::FfxiConfig)?
+            .get(&key.to_ascii_lowercase())?
+        {
+            RegValue::Dword(v) => Some(*v),
+            _ => None,
+        }
+    }
+
+    /// Apply Windower 4 profile display settings into `VirtualBucket::FfxiConfig`, preserving
+    /// Crystal's "Borderless windowed" (`0034 = 2`) when borderless is active and `0034` was `2`.
+    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    pub fn sync_windower_display(
+        &mut self,
+        width: i32,
+        height: i32,
+        ui_width: i32,
+        ui_height: i32,
+        fullscreen: u8,
+        borderless: u8,
+    ) {
+        for (key, val) in [
+            ("0001", width),
+            ("0002", height),
+            ("0037", ui_width),
+            ("0038", ui_height),
+        ] {
+            if val > 0 {
+                self.set_ffxi_dword(key, val as u32);
+            }
+        }
+        let mode_dword = if fullscreen != 0 {
+            0
+        } else if borderless != 0 {
+            match self.get_ffxi_dword("0034") {
+                Some(2) => 2,
+                _ => 3,
+            }
+        } else {
+            1
+        };
+        self.set_ffxi_dword("0034", mode_dword);
     }
 
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -433,24 +480,7 @@ pub fn sync_windower_display_to_virtual_registry(
     let Ok(mut reg) = lock.lock() else {
         return;
     };
-    for (key, val) in [
-        ("0001", width),
-        ("0002", height),
-        ("0037", ui_width),
-        ("0038", ui_height),
-    ] {
-        if val > 0 {
-            reg.set_ffxi_dword(key, val as u32);
-        }
-    }
-    let mode_dword = if fullscreen != 0 {
-        0
-    } else if borderless != 0 {
-        3
-    } else {
-        1
-    };
-    reg.set_ffxi_dword("0034", mode_dword);
+    reg.sync_windower_display(width, height, ui_width, ui_height, fullscreen, borderless);
 }
 
 /// Default values for `HKLM\SOFTWARE\PlayOnline[US|EU]\SquareEnix\FinalFantasyXI`

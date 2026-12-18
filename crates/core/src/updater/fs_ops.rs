@@ -2,15 +2,27 @@
 
 use super::manifest::resolve_safe_path;
 use crate::util::{
-    create_dirs_confined, is_real_file, join_case_insensitive, reject_if_symlink, rename_with_retry,
+    create_dirs_confined, is_real_file, join_case_insensitive, reject_if_symlink,
+    reject_symlink_ancestors_in_root, rename_with_retry,
 };
 use std::fs::{self, File};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 pub(super) fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
+}
+
+/// Resolve the `.tmp2` sibling of `target` case-insensitively on Unix (preferring exact case)
+/// so staged downloads and pre-existing `.tmp2` files match consistently across scan, pool, and
+/// commit phases.
+pub(super) fn resolve_tmp2_path(target: &Path) -> PathBuf {
+    let exact = sibling_with_suffix(target, ".tmp2");
+    match (exact.parent(), exact.file_name()) {
+        (Some(parent), Some(fname)) => join_case_insensitive(parent, fname),
+        _ => exact,
+    }
 }
 
 pub(super) fn make_writable(path: &Path) {
@@ -42,34 +54,7 @@ pub(super) fn make_writable(path: &Path) {
 
 /// Verify that `root` and every path component from `root` down to `target` is free of symlinks.
 pub(super) fn reject_symlink_ancestors(root: &Path, target: &Path) -> std::io::Result<()> {
-    reject_if_symlink(root)?;
-    let rel = target.strip_prefix(root).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::PermissionDenied,
-            format!(
-                "refusing patch write outside root '{}': {}",
-                root.display(),
-                target.display()
-            ),
-        )
-    })?;
-    let mut cur = root.to_path_buf();
-    for comp in rel.components() {
-        match comp {
-            Component::Normal(seg) => {
-                cur.push(seg);
-                reject_if_symlink(&cur)?;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("refusing traversal in patch path: {}", target.display()),
-                ));
-            }
-        }
-    }
-    Ok(())
+    reject_symlink_ancestors_in_root(root, target)
 }
 
 /// Create parent directories under `root` while verifying no component from `root` to `target`
@@ -100,13 +85,18 @@ pub(super) fn clear_readonly_and_replace(staged: &Path, target: &Path) -> std::i
     rename_with_retry(staged, target)
 }
 
-/// Write a patched file atomically via an exclusive randomized sibling temp file + rename.
-pub fn stage_and_commit_atomic(target: &Path, payload: &[u8]) -> std::io::Result<()> {
+/// Write a patched file atomically under `root`, enforcing root-confined symlink checks so
+/// symlinked OS/user ancestors above `root` (e.g. `/home -> /var/home`, symlinked `~/Games`, or
+/// NTFS junctions) work while blocking symlink escapes inside `root`.
+pub(super) fn stage_and_commit_atomic_under(
+    root: &Path,
+    target: &Path,
+    payload: &[u8],
+) -> std::io::Result<()> {
     use std::io::Write;
-    crate::util::reject_ancestor_symlinks(target)?;
+    reject_symlink_ancestors(root, target)?;
     if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-        reject_if_symlink(parent)?;
+        create_dirs_confined(root, parent)?;
     }
     let tmp = sibling_with_suffix(target, &format!(".{:016x}.crystal-stage.tmp", rand::random::<u64>()));
     let write_res = (|| -> std::io::Result<()> {
@@ -119,7 +109,7 @@ pub fn stage_and_commit_atomic(target: &Path, payload: &[u8]) -> std::io::Result
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
-    if let Err(err) = clear_readonly_and_replace(&tmp, target) {
+    if let Err(err) = clear_readonly_and_replace_under(root, &tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -159,9 +149,30 @@ fn wine_drive_c_prefix_for(norm_pol: &str) -> Option<String> {
     Some(format!("c:/{tail}"))
 }
 
+fn strip_tmp2_suffix_ci(rel: &str) -> Option<(&str, &str)> {
+    let bytes = rel.as_bytes();
+    const SUFFIX_LEN: usize = 5; // ".tmp2"
+    if bytes.len() <= SUFFIX_LEN {
+        return None;
+    }
+    let split = bytes.len() - SUFFIX_LEN;
+    if rel.is_char_boundary(split) && rel[split..].eq_ignore_ascii_case(".tmp2") {
+        Some((&rel[..split], &rel[split..]))
+    } else {
+        None
+    }
+}
+
 /// Parse and confine a `[Rename]` path from `patch.ini` strictly inside `pol_dir` via
 /// `resolve_safe_path`, rejecting `..` traversal, symlinks, and non-`.dll`/`.exe` targets.
-fn resolve_patch_ini_rename_entry(pol_dir: &Path, raw_entry: &str) -> Option<PathBuf> {
+/// When `allow_tmp2_src` is `true`, strips a trailing `.tmp2` suffix before validating the
+/// underlying `.dll`/`.exe` stem and resolves the confined `.tmp2` sibling (matching official
+/// PlayOnline `patch.ini` `[Rename]` lines of the form `<dst>=<dst>.tmp2`).
+fn resolve_patch_ini_rename_entry(
+    pol_dir: &Path,
+    raw_entry: &str,
+    allow_tmp2_src: bool,
+) -> Option<PathBuf> {
     let trimmed = raw_entry.trim().trim_matches('"').trim();
     if trimmed.is_empty() || trimmed.contains('\0') {
         return None;
@@ -187,10 +198,24 @@ fn resolve_patch_ini_rename_entry(pol_dir: &Path, raw_entry: &str) -> Option<Pat
     } else {
         return None;
     };
-    let resolved = resolve_safe_path(pol_dir, rel).ok()?;
-    if !is_viewer_executable_or_dll(&resolved) {
-        return None;
-    }
+    let resolved = if allow_tmp2_src
+        && let Some((base_rel, tmp2_ext)) = strip_tmp2_suffix_ci(rel)
+    {
+        let base_resolved = resolve_safe_path(pol_dir, base_rel).ok()?;
+        if !is_viewer_executable_or_dll(&base_resolved) {
+            return None;
+        }
+        let parent = base_resolved.parent()?;
+        let mut fname = base_resolved.file_name()?.to_os_string();
+        fname.push(tmp2_ext);
+        join_case_insensitive(parent, &fname)
+    } else {
+        let base_resolved = resolve_safe_path(pol_dir, rel).ok()?;
+        if !is_viewer_executable_or_dll(&base_resolved) {
+            return None;
+        }
+        base_resolved
+    };
     reject_symlink_ancestors(pol_dir, &resolved).ok()?;
     Some(resolved)
 }
@@ -225,8 +250,8 @@ pub fn sync_viewer_boot_copies(pol_dir: &Path) -> std::io::Result<usize> {
                 continue;
             };
             let (Some(dst), Some(src)) = (
-                resolve_patch_ini_rename_entry(pol_dir, dst_raw),
-                resolve_patch_ini_rename_entry(pol_dir, src_raw),
+                resolve_patch_ini_rename_entry(pol_dir, dst_raw, false),
+                resolve_patch_ini_rename_entry(pol_dir, src_raw, true),
             ) else {
                 all_succeeded = false;
                 continue;
@@ -267,14 +292,20 @@ pub fn sync_viewer_boot_copies(pol_dir: &Path) -> std::io::Result<usize> {
             let tmp_copy = sibling_with_suffix(&live, ".crystal-bootcopy.tmp");
             reject_if_symlink(&tmp_copy)?;
             make_writable(&tmp_copy);
-            fs::copy(&staged, &tmp_copy)?;
-            make_writable(&tmp_copy);
-            if let Ok(mtime) = fs::symlink_metadata(&staged).and_then(|m| m.modified())
-                && let Ok(f) = File::options().write(true).open(&tmp_copy)
-            {
-                let _ = f.set_modified(mtime);
+            let copy_res = (|| -> std::io::Result<()> {
+                fs::copy(&staged, &tmp_copy)?;
+                make_writable(&tmp_copy);
+                if let Ok(mtime) = fs::symlink_metadata(&staged).and_then(|m| m.modified())
+                    && let Ok(f) = File::options().write(true).open(&tmp_copy)
+                {
+                    let _ = f.set_modified(mtime);
+                }
+                clear_readonly_and_replace_under(pol_dir, &tmp_copy, &live)
+            })();
+            if let Err(err) = copy_res {
+                let _ = fs::remove_file(&tmp_copy);
+                return Err(err);
             }
-            clear_readonly_and_replace_under(pol_dir, &tmp_copy, &live)?;
             copied += 1;
         }
     }

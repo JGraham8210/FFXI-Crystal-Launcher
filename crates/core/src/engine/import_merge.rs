@@ -1,6 +1,6 @@
-use crate::config::LauncherConfig;
+use crate::config::{Installation, LauncherConfig};
 use crate::discovery::{
-    has_polcore_dll, probe_pol_dir,
+    has_polcore_dll, probe_pol_dir, unique_install_id,
 };
 #[cfg(any(target_os = "windows", test))]
 use crate::graphics;
@@ -12,8 +12,43 @@ use crate::vault::CredentialVault;
 #[cfg(any(target_os = "windows", test))]
 use crystal_ipc::{EcoMode, GraphicsWrapper};
 use crystal_ipc::Region;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+
+pub(super) fn deduplicate_installation_ids(installations: &mut [Installation]) -> bool {
+    let mut reserved: HashSet<String> = installations
+        .iter()
+        .map(|i| i.id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut seen: HashSet<String> = HashSet::with_capacity(installations.len());
+    let mut changed = false;
+    for inst in installations.iter_mut() {
+        let base = if inst.id.trim().is_empty() {
+            "retail".to_string()
+        } else {
+            inst.id.trim().to_string()
+        };
+        if seen.insert(base.clone()) {
+            reserved.insert(base.clone());
+            if inst.id != base {
+                inst.id = base;
+                changed = true;
+            }
+            continue;
+        }
+        for suffix in 2usize.. {
+            let candidate = format!("{base}-{suffix}");
+            if !reserved.contains(&candidate) && seen.insert(candidate.clone()) {
+                reserved.insert(candidate.clone());
+                inst.id = candidate;
+                changed = true;
+                break;
+            }
+        }
+    }
+    changed
+}
 
 
 #[derive(Default)]
@@ -43,7 +78,7 @@ pub(super) fn apply_bundle_to_state(
     let source = bundle.source_name;
 
     let mut install_id_remap: HashMap<String, String> = HashMap::new();
-    for inst in bundle.installations {
+    for mut inst in bundle.installations {
         let orig_id = inst.id.clone();
         if let Some(existing) = config
             .installations
@@ -55,8 +90,11 @@ pub(super) fn apply_bundle_to_state(
             }
             install_id_remap.insert(orig_id, existing.id.clone());
         } else {
+            let base = if orig_id.trim().is_empty() { "retail" } else { orig_id.trim() };
+            let unique_id = unique_install_id(base, &config.installations);
+            inst.id = unique_id.clone();
             config.installations.insert(0, inst);
-            install_id_remap.insert(orig_id.clone(), orig_id);
+            install_id_remap.insert(orig_id, unique_id);
         }
     }
 

@@ -70,6 +70,25 @@ fn default_windower_profile(profiles: &[WindowerProfileSummary]) -> WindowerProf
     profiles.iter().find(|p| p.is_default()).cloned().unwrap_or_default()
 }
 
+/// Returns the previous profile name to remove when saving an edited non-Default Windower profile
+/// under a different (case-insensitive) name so renaming never leaves an orphaned duplicate.
+fn renamed_profile_previous_name(
+    is_default: bool,
+    creating_new: bool,
+    selected_name: Option<&str>,
+    new_name: &str,
+) -> Option<String> {
+    if is_default || creating_new {
+        return None;
+    }
+    let orig = selected_name?.trim();
+    let next = new_name.trim();
+    if orig.is_empty() || next.is_empty() || orig.eq_ignore_ascii_case(next) {
+        return None;
+    }
+    Some(orig.to_string())
+}
+
 pub(super) fn render_windower_profiles_panel(
     snap: &AppSnapshot,
     ui: &AddonsUiState,
@@ -212,9 +231,21 @@ pub(super) fn render_windower_profiles_panel(
                         }
                         let mut profile = this.addons_ui.profile_draft.clone();
                         profile.name = if is_default { String::new() } else { profile.name.trim().to_string() };
+                        let rename_from = renamed_profile_previous_name(
+                            is_default,
+                            this.addons_ui.profile_creating_new,
+                            this.addons_ui.profile_selected_name.as_deref(),
+                            &profile.name,
+                        );
                         this.addons_ui.confirm_delete_profile = None;
                         this.addons_ui.dismissed_notice = None;
-                        this.dispatch(EngineAction::SaveWindowerProfile { profile: profile.clone() }, cx);
+                        this.dispatch(
+                            EngineAction::SaveWindowerProfile {
+                                profile: profile.clone(),
+                                rename_from,
+                            },
+                            cx,
+                        );
                         if !matches!(this.engine.snapshot().hook_manager.status_notice, Some((false, _))) {
                             this.addons_ui.profile_creating_new = false;
                             this.addons_ui.profile_selected_name = (!profile.name.is_empty()).then(|| profile.name.clone());
@@ -289,5 +320,41 @@ fn render_delete_action(
         }))
         .whitespace_nowrap()
         .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn renamed_windower_profile_returns_origin_only_on_non_default_rename() {
+        // Real rename of an existing non-Default profile returns the original name.
+        assert_eq!(
+            renamed_profile_previous_name(false, false, Some("Main"), "Raid").as_deref(),
+            Some("Main")
+        );
+        // Case-only edit updates in place; never delete the profile just saved.
+        assert_eq!(
+            renamed_profile_previous_name(false, false, Some("main"), "Main"),
+            None
+        );
+        // Unchanged name, default profile, and newly created profiles never trigger deletion.
+        assert_eq!(
+            renamed_profile_previous_name(false, false, Some("Main"), "Main"),
+            None
+        );
+        assert_eq!(
+            renamed_profile_previous_name(true, false, Some("Main"), "Raid"),
+            None
+        );
+        assert_eq!(
+            renamed_profile_previous_name(false, true, Some("Main"), "Raid"),
+            None
+        );
+        assert_eq!(
+            renamed_profile_previous_name(false, false, None, "Raid"),
+            None
+        );
     }
 }

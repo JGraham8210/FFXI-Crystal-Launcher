@@ -13,7 +13,8 @@ pub(crate) use super::direct_reg_apply::apply_registration_plan_linux;
 pub use super::direct_reg_apply::apply_registration_plan_windows;
 #[cfg(test)]
 pub(crate) use super::direct_reg_apply::{
-    parse_existing_wine_system_reg, render_wine_reg_text, render_wine_reg_text_filtered,
+    is_wine_system_reg_win32, parse_existing_wine_system_reg, render_wine_reg_text,
+    render_wine_reg_text_filtered, render_wine_reg_text_filtered_arch,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +67,25 @@ pub struct RegistrationPlan {
     pub grant_acl_dirs: Vec<String>,
     pub dx_redist_dir: Option<String>,
     pub check_prereqs: bool,
+}
+
+impl RegistrationPlan {
+    /// Return the planned `Interface\<product_code>` (`"1000"` or `"0001"`) string value, used
+    /// as a fallback when writing `patch.ver` before Wine flushes `system.reg` to disk.
+    pub(crate) fn interface_value(&self, product_code: &str) -> Option<&str> {
+        self.reg_entries.iter().rev().find_map(|e| {
+            if e.root == RegRoot::Hklm32
+                && e.key.to_ascii_lowercase().ends_with("\\interface")
+                && e.name == product_code
+                && let RegValueKind::Sz(ref v) = e.value
+                && !v.trim().is_empty()
+            {
+                Some(v.as_str())
+            } else {
+                None
+            }
+        })
+    }
 }
 
 fn push_hkcr_sz(out: &mut Vec<RegEntry>, key: String, name: &str, val: String) {

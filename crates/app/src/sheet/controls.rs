@@ -625,9 +625,10 @@ pub(super) fn render_totp_section(
             ("sheet-toggle-totp", if draft.show_totp && !privacy_on { t("Hide") } else { t("Show") }),
             theme,
             focus_field(SheetField::TotpSecret, cx),
-            cx.listener(|this, _, _, cx| {
-                this.sheet_draft.show_totp = !this.sheet_draft.show_totp;
-                cx.notify();
+            cx.listener(move |this, _, _, cx| {
+                if this.sheet_draft.toggle_show_totp(privacy_on) {
+                    cx.notify();
+                }
             }),
         ))
         .child(

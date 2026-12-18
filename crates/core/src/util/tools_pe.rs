@@ -4,7 +4,7 @@ use super::fs::is_real_file;
 #[cfg(not(windows))]
 use std::fs;
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -404,6 +404,160 @@ pub(crate) fn pe32_export_names(bytes: &[u8], max_names: usize) -> Option<Vec<&s
             && let Ok(sym) = std::str::from_utf8(&slice[..end])
         {
             out.push(sym);
+        }
+    }
+    Some(out)
+}
+
+fn read_exact_or_eof_at(f: &mut File, off: u64, dst: &mut [u8]) -> Option<usize> {
+    f.seek(SeekFrom::Start(off)).ok()?;
+    let mut total = 0usize;
+    while total < dst.len() {
+        match f.read(&mut dst[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(total)
+}
+
+/// Extract up to `max_names` ASCII export symbol names from a PE32 DLL on disk by parsing only
+/// the PE headers/section table and seek-reading the Export Directory (`DataDirectory[0]`).
+/// Handles arbitrarily large DLLs (e.g. >14 MiB Ashita v4 `addons.dll`) without full-file reads.
+pub(crate) fn pe32_export_names_from_file(path: &Path, max_names: usize) -> Option<Vec<String>> {
+    const HEADER_CAP: usize = 64 * 1024;
+    const MAX_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+
+    if !is_real_file(path) {
+        return None;
+    }
+    let mut f = File::open(path).ok()?;
+    let file_len = f.metadata().ok()?.len();
+    if file_len == 0 {
+        return None;
+    }
+
+    let hdr_want = (file_len.min(HEADER_CAP as u64)) as usize;
+    let mut hdr_buf = vec![0u8; hdr_want];
+    let hdr_read = read_exact_or_eof_at(&mut f, 0, &mut hdr_buf)?;
+    hdr_buf.truncate(hdr_read);
+    if file_len <= HEADER_CAP as u64 {
+        return pe32_export_names(&hdr_buf, max_names)
+            .map(|list| list.into_iter().map(String::from).collect());
+    }
+
+    let hdr = parse_pe32_header(&hdr_buf)?;
+    if hdr.opt_size < 104 || hdr.num_data_dirs < 1 || hdr.num_sections > 96 {
+        return None;
+    }
+    let exp_rva = u64::from(read_le_u32(&hdr_buf, hdr.opt_off.checked_add(96)?)?);
+    let exp_size = u64::from(read_le_u32(&hdr_buf, hdr.opt_off.checked_add(100)?)?);
+    if exp_rva == 0 || exp_size == 0 {
+        return None;
+    }
+
+    let sec_table = hdr.opt_off.checked_add(hdr.opt_size)?;
+    let sec_end = sec_table.checked_add(hdr.num_sections.checked_mul(40)?)?;
+    if sec_end > hdr_buf.len() {
+        return None;
+    }
+    let mut sections: Vec<(u64, u64, u64, u64)> = Vec::with_capacity(hdr.num_sections);
+    for i in 0..hdr.num_sections {
+        let s = sec_table + i * 40;
+        let vsize = u64::from(read_le_u32(&hdr_buf, s + 8)?);
+        let va = u64::from(read_le_u32(&hdr_buf, s + 12)?);
+        let raw_size = u64::from(read_le_u32(&hdr_buf, s + 16)?);
+        let raw_ptr = u64::from(read_le_u32(&hdr_buf, s + 20)?);
+        sections.push((va, vsize.max(raw_size), raw_ptr, raw_size));
+    }
+
+    let rva_to_off = |rva: u64| -> Option<u64> {
+        if sections.is_empty() {
+            return (rva < file_len).then_some(rva);
+        }
+        for &(va, span, raw_ptr, raw_size) in &sections {
+            if rva >= va && rva < va.saturating_add(span) {
+                let delta = rva - va;
+                if delta < raw_size {
+                    let off = raw_ptr.checked_add(delta)?;
+                    return (off < file_len).then_some(off);
+                }
+                return None;
+            }
+        }
+        None
+    };
+
+    let exp_off = rva_to_off(exp_rva)?;
+    let mut exp_dir = [0u8; 40];
+    if read_exact_or_eof_at(&mut f, exp_off, &mut exp_dir)? < 40 {
+        return None;
+    }
+    let num_names = (read_le_u32(&exp_dir, 24)? as usize).min(max_names);
+    let names_rva = u64::from(read_le_u32(&exp_dir, 32)?);
+    if num_names == 0 {
+        return Some(Vec::new());
+    }
+
+    let names_off = rva_to_off(names_rva)?;
+    let names_bytes = num_names.checked_mul(4)?;
+    let mut names_buf = vec![0u8; names_bytes];
+    let names_read = read_exact_or_eof_at(&mut f, names_off, &mut names_buf)?;
+    let actual_entries = names_read / 4;
+
+    let mut name_offs: Vec<u64> = Vec::with_capacity(actual_entries.min(64));
+    for i in 0..actual_entries {
+        if let Some(name_rva) = read_le_u32(&names_buf, i * 4).map(u64::from)
+            && let Some(off) = rva_to_off(name_rva)
+        {
+            name_offs.push(off);
+        }
+    }
+    if name_offs.is_empty() {
+        return Some(Vec::new());
+    }
+
+    let min_off = name_offs.iter().copied().min().unwrap_or(0);
+    let max_off = name_offs.iter().copied().max().unwrap_or(0);
+    let window_end = max_off.saturating_add(129).min(file_len);
+    let window_len = window_end.saturating_sub(min_off);
+
+    let mut out = Vec::with_capacity(name_offs.len().min(64));
+    if window_len <= MAX_WINDOW_BYTES {
+        let mut window = vec![0u8; window_len as usize];
+        let got = read_exact_or_eof_at(&mut f, min_off, &mut window)?;
+        window.truncate(got);
+        for off in name_offs {
+            let rel = (off - min_off) as usize;
+            if rel >= window.len() {
+                continue;
+            }
+            let cap = (window.len() - rel).min(129);
+            let slice = &window[rel..rel + cap];
+            if let Some(end) = slice.iter().position(|&b| b == 0)
+                && end > 0
+                && end <= 128
+                && let Ok(sym) = std::str::from_utf8(&slice[..end])
+            {
+                out.push(sym.to_string());
+            }
+        }
+    } else {
+        let mut cbuf = [0u8; 129];
+        for off in name_offs {
+            let Some(got) = read_exact_or_eof_at(&mut f, off, &mut cbuf) else {
+                continue;
+            };
+            let slice = &cbuf[..got];
+            if let Some(end) = slice.iter().position(|&b| b == 0)
+                && end > 0
+                && end <= 128
+                && let Ok(sym) = std::str::from_utf8(&slice[..end])
+            {
+                out.push(sym.to_string());
+            }
         }
     }
     Some(out)

@@ -70,8 +70,19 @@ impl FriendsUiState {
             FriendsInputField::Otp => Some(&mut self.otp_draft),
             FriendsInputField::Search => Some(&mut self.search_query),
             FriendsInputField::AddFriend => Some(&mut self.add_friend_draft),
-            FriendsInputField::Subject => Some(&mut self.subject_draft),
+            FriendsInputField::Subject if self.show_subject => Some(&mut self.subject_draft),
+            FriendsInputField::Subject => None,
             FriendsInputField::Composer => Some(&mut self.composer_draft),
+        }
+    }
+
+    pub fn toggle_subject(&mut self) {
+        self.show_subject = !self.show_subject;
+        if self.show_subject {
+            self.active_input = Some(FriendsInputField::Subject);
+        } else {
+            self.subject_draft.clear();
+            self.active_input = Some(FriendsInputField::Composer);
         }
     }
 
@@ -761,5 +772,25 @@ mod tests {
         let private_only = vec![sample_social_account(0, "lsb-1", true)];
         assert!(resolve_active_social_account(&private_only, Some("lsb-1")).is_none());
         assert!(resolve_active_social_account(&private_only, None).is_none());
+    }
+
+    #[core::prelude::v1::test]
+    fn toggling_subject_off_moves_focus_to_composer_and_blocks_hidden_subject_input() {
+        let mut ui = FriendsUiState::default();
+        ui.toggle_subject();
+        assert!(ui.show_subject);
+        assert_eq!(ui.active_input, Some(FriendsInputField::Subject));
+        ui.active_buf_mut()
+            .expect("visible subject must expose buffer")
+            .push_str("Secret subject");
+
+        ui.toggle_subject();
+        assert!(!ui.show_subject);
+        assert!(ui.subject_draft.is_empty());
+        assert_eq!(ui.active_input, Some(FriendsInputField::Composer));
+
+        // Even if active_input were somehow left on Subject while hidden, active_buf_mut refuses it.
+        ui.active_input = Some(FriendsInputField::Subject);
+        assert!(ui.active_buf_mut().is_none());
     }
 }

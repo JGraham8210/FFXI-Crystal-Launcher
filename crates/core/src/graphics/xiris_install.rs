@@ -442,13 +442,13 @@ pub fn install_xiris_addons(
         let src = dir.join("windower").join("xiris");
         let dst = wdir.join("addons").join("xiris");
         copy_lua_files(&src, &dst)?;
-        installed.push("Windower 4 (//lua load xiris)".to_string());
+        installed.push("Windower 4 (auto-loaded · //xiris)".to_string());
     }
     if let Some(adir) = ashita_dir {
         let src = dir.join("addons").join("xiris");
         let dst = adir.join("addons").join("xiris");
         copy_lua_files(&src, &dst)?;
-        installed.push("Ashita v4 (/addon load xiris)".to_string());
+        installed.push("Ashita v4 (auto-loaded · /xiris)".to_string());
     }
     if installed.is_empty() {
         return Err(io::Error::new(

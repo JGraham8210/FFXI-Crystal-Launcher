@@ -394,7 +394,10 @@ pub enum EngineAction {
     ToggleWindowerAutoload { kind: HookItemKind, name: String, enable: bool },
     InstallWindowerItem { kind: HookItemKind, name: String },
     UninstallWindowerItem { kind: HookItemKind, name: String },
-    SaveWindowerProfile { profile: WindowerProfileSummary },
+    SaveWindowerProfile {
+        profile: WindowerProfileSummary,
+        rename_from: Option<String>,
+    },
     DeleteWindowerProfile { name: String },
     SelectAshitaBootIni { ini_name: String },
     ToggleAshitaItem { kind: HookItemKind, name: String, enable: bool },
@@ -612,6 +615,12 @@ impl LiveSession {
     pub(super) fn is_live_game(&self) -> bool {
         self.lamp == AccountLamp::Game
             || (self.lamp == AccountLamp::Working && !self.pre_signing_in)
+    }
+
+    pub(super) fn is_wrapper_missing_error(&self) -> bool {
+        self.lamp == AccountLamp::Error
+            && self.status_text.starts_with("Install ")
+            && self.status_text.ends_with(" in Settings -> Graphics")
     }
 
     pub(super) fn reset_to_ready(&mut self) {

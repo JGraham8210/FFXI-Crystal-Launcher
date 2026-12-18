@@ -276,16 +276,23 @@ pub(super) fn swap_package_dir(pkg_root: &Path, target_exe: &Path) -> Result<(),
         return Err(err);
     }
 
-    // 4. Commit `pol.exe` swap (rename aside if running, or rollback main exe if pol.exe fails).
+    // 4. Commit `pol.exe` swap (move aside into `.crystal-inuse-<stamp>/pol.exe` so the running
+    //    basename stays `pol.exe` for live reattach, or rollback main exe if pol.exe fails).
     if updating_pol && let Err(err) = replace_file_atomic(&staged_pol, &dst_pol) {
         let mut swapped_via_rename_aside = false;
         if dst_pol.exists() {
-            let aside = install_dir.join(format!(".crystal-inuse-pol-{stamp}.exe"));
-            if fs::rename(&dst_pol, &aside).is_ok() {
-                if rename_with_retry(&staged_pol, &dst_pol).is_ok() {
-                    swapped_via_rename_aside = true;
+            let aside_dir = install_dir.join(format!(".crystal-inuse-{stamp}"));
+            let aside_pol = aside_dir.join("pol.exe");
+            if fs::create_dir(&aside_dir).is_ok() {
+                if fs::rename(&dst_pol, &aside_pol).is_ok() {
+                    if rename_with_retry(&staged_pol, &dst_pol).is_ok() {
+                        swapped_via_rename_aside = true;
+                    } else {
+                        let _ = fs::rename(&aside_pol, &dst_pol);
+                        let _ = fs::remove_dir(&aside_dir);
+                    }
                 } else {
-                    let _ = fs::rename(&aside, &dst_pol);
+                    let _ = fs::remove_dir(&aside_dir);
                 }
             }
         }

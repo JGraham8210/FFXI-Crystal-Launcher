@@ -371,6 +371,18 @@ pub fn spawn_install_prereq(
         });
 }
 
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_CLOUD_BASE: u32 = 0x9000_001A;
+#[cfg(any(windows, test))]
+const IO_REPARSE_TAG_CLOUD_MASK: u32 = 0x0000_F000;
+
+/// Fail closed on every NTFS reparse point tag except Windows Cloud Files / OneDrive
+/// (`IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`, `0x9000_001A`..`0x9000_F01A`).
+#[cfg(any(windows, test))]
+fn is_disallowed_reparse_tag(tag: u32) -> bool {
+    (tag & !IO_REPARSE_TAG_CLOUD_MASK) != IO_REPARSE_TAG_CLOUD_BASE
+}
+
 #[cfg(windows)]
 mod win32_install {
     use super::*;
@@ -383,22 +395,23 @@ mod win32_install {
     use std::fs;
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
-    use std::path::{Path, PathBuf};
-    use windows_sys::Win32::Foundation::HANDLE;
+    use std::path::{Component, Path, PathBuf};
+    use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileAttributesExW, GetFileExInfoStandard, GetFinalPathNameByHandleW,
-        WIN32_FILE_ATTRIBUTE_DATA,
+        FindClose, FindFirstFileW, GetFileAttributesExW, GetFileExInfoStandard,
+        GetFinalPathNameByHandleW, WIN32_FILE_ATTRIBUTE_DATA, WIN32_FIND_DATAW,
     };
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
     fn ensure_no_reparse_ancestors(path: &Path) -> Result<(), String> {
-        let mut cur: Option<&Path> = Some(path);
-        while let Some(p) = cur {
-            if p.as_os_str().is_empty() {
-                break;
+        let mut cur = PathBuf::new();
+        for comp in path.components() {
+            cur.push(comp);
+            if matches!(comp, Component::Prefix(_) | Component::RootDir) {
+                continue;
             }
-            let wide = wide_nul(p.as_os_str());
+            let wide = wide_nul(cur.as_os_str());
             let mut data: WIN32_FILE_ATTRIBUTE_DATA = unsafe { core::mem::zeroed() };
             let ok = unsafe {
                 GetFileAttributesExW(
@@ -410,16 +423,28 @@ mod win32_install {
             if ok == 0 {
                 return Err(format!(
                     "Could not inspect path attributes for '{}'.",
-                    p.display()
+                    cur.display()
                 ));
             }
             if (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-                return Err(format!(
-                    "Refusing installer path traversing reparse point or junction '{}'.",
-                    p.display()
-                ));
+                let mut find_data: WIN32_FIND_DATAW = unsafe { core::mem::zeroed() };
+                let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut find_data) };
+                if handle == INVALID_HANDLE_VALUE {
+                    return Err(format!(
+                        "Could not inspect reparse tag for '{}'.",
+                        cur.display()
+                    ));
+                }
+                unsafe {
+                    FindClose(handle);
+                }
+                if is_disallowed_reparse_tag(find_data.dwReserved0) {
+                    return Err(format!(
+                        "Refusing installer path traversing reparse point or junction '{}'.",
+                        cur.display()
+                    ));
+                }
             }
-            cur = p.parent();
         }
         Ok(())
     }
@@ -761,5 +786,30 @@ mod tests {
             .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
             .collect();
         assert_eq!(String::from_utf16(&utf16).unwrap(), "Write-Output 'ok'");
+    }
+
+    #[test]
+    fn reparse_tag_policy_is_fail_closed_except_onedrive_cloud() {
+        const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+        const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+        const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
+        const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+
+        assert!(is_disallowed_reparse_tag(0));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_SYMLINK));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_MOUNT_POINT));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_LX_SYMLINK));
+        assert!(is_disallowed_reparse_tag(IO_REPARSE_TAG_APPEXECLINK));
+        assert!(is_disallowed_reparse_tag(0x8000_0013));
+        assert!(is_disallowed_reparse_tag(0xDEAD_BEEF));
+
+        // OneDrive Cloud Files API reparse tags (`IO_REPARSE_TAG_CLOUD`..`IO_REPARSE_TAG_CLOUD_F`)
+        for nibble in 0u32..=0xF {
+            let cloud_tag = IO_REPARSE_TAG_CLOUD_BASE | (nibble << 12);
+            assert!(
+                !is_disallowed_reparse_tag(cloud_tag),
+                "OneDrive cloud reparse tag {cloud_tag:#x} must be permitted"
+            );
+        }
     }
 }

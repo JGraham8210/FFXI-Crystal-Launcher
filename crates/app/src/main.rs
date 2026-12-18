@@ -59,7 +59,7 @@ use sky::render_sky_backdrop;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use theme::SkylineTheme;
-use top_bar::render_linux_csd_resize_grips;
+use top_bar::{render_linux_csd_resize_grips, TopBarLayout};
 use widgets::spawn_path_picker;
 
 /// Pure UI-only navigation tab (never persisted in engine).
@@ -307,6 +307,20 @@ impl CrystalApp {
         );
     }
 
+    pub fn commit_companion_arg_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((path, draft)) = self.companion_arg_edit.take() else {
+            return;
+        };
+        let privacy_mode = self.engine.snapshot().settings.privacy_mode;
+        if let Some(arguments) =
+            crate::system_pane::resolve_companion_arg_commit(privacy_mode, &draft)
+        {
+            self.dispatch(EngineAction::SaveCompanionArguments { path, arguments }, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
     pub fn commit_group_draft(&mut self, cx: &mut Context<Self>) {
         let name = self.group_name_draft.trim().to_string();
         self.group_name_draft.clear();
@@ -412,11 +426,15 @@ impl CrystalApp {
     /// Single funnel from any UI interaction into the UI-agnostic `Engine`.
     pub fn dispatch(&mut self, action: EngineAction, cx: &mut Context<Self>) {
         let refreshed_monitors = matches!(action, EngineAction::RefreshMonitors);
+        let toggled_privacy = matches!(action, EngineAction::TogglePrivacy);
         let refreshed_installs = matches!(
             action,
             EngineAction::DiscoverInstalls | EngineAction::SetCustomGameDir(_)
         );
         self.engine.dispatch(action);
+        if toggled_privacy {
+            self.companion_arg_edit = None;
+        }
         if refreshed_monitors && self.engine.snapshot().monitors.is_empty() {
             let platform_displays = collect_platform_monitors(cx);
             if !platform_displays.is_empty() {
@@ -551,9 +569,14 @@ impl Render for CrystalApp {
                     .child(self.render_top_bar(
                         &snap,
                         theme,
-                        small,
-                        on_home,
-                        (show_csd_controls, can_minimize, can_maximize),
+                        TopBarLayout {
+                            window_width,
+                            small,
+                            on_home,
+                            show_csd_controls,
+                            can_minimize,
+                            can_maximize,
+                        },
                         cx,
                     ))
                     .child(if on_home {

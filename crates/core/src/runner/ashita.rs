@@ -124,14 +124,23 @@ pub(super) fn try_spawn_via_ashita_cli(
     {
         // Route `Ashita-cli.exe` (a Windows CUI binary) through our GUI `pol.exe` trampoline
         // with `CREATE_NO_WINDOW` so Wine/Proton never pops up a visible `conhost.exe` console.
-        let prefix = install.wine_prefix.as_deref().map(Path::new);
+        let resolved_prefix = super::linux::resolve_install_wine_prefix(install);
+        let prefix = resolved_prefix.as_deref();
+        let prefix_owned = resolved_prefix
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let effective_prefix_str = install
+            .wine_prefix
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(prefix_owned.as_deref());
         let cli_wine = super::linux_path_to_wine(
             &prepared.cli_path.to_string_lossy(),
-            install.wine_prefix.as_deref(),
+            effective_prefix_str,
         );
         let dir_wine = super::linux_path_to_wine(
             &prepared.ashita_dir.to_string_lossy(),
-            install.wine_prefix.as_deref(),
+            effective_prefix_str,
         );
         let mut cmd = super::build_linux_compat_command_with_data_dir(
             host_exe,

@@ -489,7 +489,10 @@ unsafe extern "system" fn hook_create_device(
         }
 
         patch_device_table(dev, &outer_always_hooks());
-        if !passthrough {
+        if passthrough {
+            FAST_FRAME_SKIP.store(false, Ordering::Release);
+            FAST_ALLOW_BLACK_CLEAR.store(false, Ordering::Release);
+        } else {
             patch_device_table(dev, &outer_draw_skip_hooks());
             if !hooked_inner {
                 patch_device_table(dev, &outer_direct_only_hooks());

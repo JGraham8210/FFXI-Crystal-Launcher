@@ -337,7 +337,7 @@ where
         #[cfg(not(target_os = "windows"))]
         {
             if let Some(ref prefix) = spec.wine_prefix {
-                super::direct_reg::apply_registration_plan_linux(&reg_plan, prefix)
+                super::direct_reg::apply_registration_plan_linux(&reg_plan, prefix, None)
             } else {
                 Ok(())
             }
@@ -383,7 +383,10 @@ where
     {
         seed_verified_polp(ps, &extracted.pol_polp_applied_indices, &mut pol_cache);
         ps.product
-            .write_patch_ver(&ps.server_version)
+            .write_patch_ver_with_interface_fallback(
+                &ps.server_version,
+                reg_plan.interface_value("1000"),
+            )
             .map_err(|e| InstallerError::Setup(e.to_string()))?;
     }
     if extracted.ffxi_polp_ok
@@ -392,7 +395,10 @@ where
         seed_verified_polp(fs_snap, &extracted.ffxi_polp_applied_indices, &mut ffxi_cache);
         fs_snap
             .product
-            .write_patch_ver(&fs_snap.server_version)
+            .write_patch_ver_with_interface_fallback(
+                &fs_snap.server_version,
+                reg_plan.interface_value("0001"),
+            )
             .map_err(|e| InstallerError::Setup(e.to_string()))?;
     }
 

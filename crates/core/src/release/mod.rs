@@ -208,6 +208,33 @@ pub fn clean_stale_apply_helpers(updates_dir: &Path) -> Vec<String> {
     logged_errors
 }
 
+/// Remove stale `.crystal-inuse-*` directories and legacy `.crystal-inuse-pol-*.exe` files
+/// left in `install_dir` when a previous self-update replaced `pol.exe` while FFXI boxes were
+/// still running. Active Windows processes keep their EXE locked so removal silently skips them.
+pub fn clean_stale_inuse_pol_files(install_dir: &Path) {
+    let Ok(entries) = fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(".crystal-inuse-") {
+            continue;
+        }
+        let p = entry.path();
+        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_symlink()) {
+            continue;
+        }
+        if is_real_dir(&p) {
+            let _ = fs::remove_dir_all(&p);
+        } else if is_real_file(&p) {
+            let _ = fs::remove_file(&p);
+        }
+    }
+}
+
 pub(super) fn append_release_error_to_log(updates_dir: &Path, msg: &str) {
     let Some(data_dir) = updates_dir.parent() else {
         return;

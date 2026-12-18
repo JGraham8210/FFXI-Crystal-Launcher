@@ -52,6 +52,7 @@ impl GameKey {
 pub enum Screen {
     Loading,
     Lobby { cursor: u8 },
+    License { cursor: u8 },
     Characters { cursor: u8, total: u8 },
     Confirm { cursor: u8 },
     StillLoggedInDialog,
@@ -115,6 +116,7 @@ pub struct AutoLoginMachine {
     target_slot: u8,
     done: bool,
     timed_out: bool,
+    confirmed: bool,
     cooldown_frames: u32,
     same_screen_frames: u32,
     total_frames: u32,
@@ -143,6 +145,7 @@ impl AutoLoginMachine {
             target_slot: target_slot_1_based.saturating_sub(1),
             done: false,
             timed_out: false,
+            confirmed: false,
             cooldown_frames: 0,
             same_screen_frames: 0,
             total_frames: 0,
@@ -175,16 +178,22 @@ impl AutoLoginMachine {
             self.same_screen_frames = 0;
             self.cooldown_frames = 2; // 2-frame settle after any screen transition
             match screen {
-                Screen::Lobby { .. } => Some(RuntimeStage::Lobby),
-                Screen::Characters { cursor, total } if total > 0 => {
+                Screen::Lobby { .. } | Screen::License { .. } if !self.confirmed => {
+                    Some(RuntimeStage::Lobby)
+                }
+                Screen::Characters { cursor, total } if !self.confirmed && total > 0 => {
                     Some(RuntimeStage::Characters {
                         slot: cursor + 1,
                         total,
                     })
                 }
-                Screen::Characters { .. } => None,
-                Screen::Confirm { .. } => Some(RuntimeStage::Confirm),
+                Screen::Lobby { .. } | Screen::License { .. } | Screen::Characters { .. } => None,
+                Screen::Confirm { .. } => {
+                    self.confirmed = false;
+                    Some(RuntimeStage::Confirm)
+                }
                 Screen::StillLoggedInDialog => {
+                    self.confirmed = false;
                     self.retry_attempts += 1;
                     Some(RuntimeStage::StillLoggedInRetry {
                         attempt: self.retry_attempts,
@@ -221,8 +230,25 @@ impl AutoLoginMachine {
 
         let should_enter = self.same_screen_frames == 2
             || self.same_screen_frames.is_multiple_of(Self::REPRESS_WAIT_FRAMES);
+        let horizontal_dialog_key = |cursor: u8| {
+            if cursor != 0 {
+                // `ptc6yesn` (Yes/No) and `ptc8lice` (Accept/Decline) are horizontal 2-button
+                // dialogs (`LEFT`/`RIGHT` only; `UP`/`DOWN` are no-ops in `ROM/176/74.DAT`).
+                let use_right = self.same_screen_frames >= Self::REPRESS_WAIT_FRAMES
+                    && !(self.same_screen_frames / Self::REPRESS_WAIT_FRAMES).is_multiple_of(2);
+                Some(if use_right {
+                    GameKey::Right
+                } else {
+                    GameKey::Left
+                })
+            } else if should_enter {
+                Some(GameKey::Enter)
+            } else {
+                None
+            }
+        };
         let key = match screen {
-            Screen::Lobby { cursor } => {
+            Screen::Lobby { cursor } if !self.confirmed => {
                 if cursor != 0 {
                     Some(GameKey::Up)
                 } else if should_enter {
@@ -231,24 +257,15 @@ impl AutoLoginMachine {
                     None
                 }
             }
+            Screen::License { cursor } if !self.confirmed => horizontal_dialog_key(cursor),
             Screen::Confirm { cursor } => {
-                if cursor != 0 {
-                    // `ptc6yesn` (Yes/No) and `ptc8lice` (Accept/Decline) are horizontal 2-button
-                    // dialogs (`LEFT`/`RIGHT` only; `UP`/`DOWN` are no-ops in `ROM/176/74.DAT`).
-                    let use_right = self.same_screen_frames >= Self::REPRESS_WAIT_FRAMES
-                        && !(self.same_screen_frames / Self::REPRESS_WAIT_FRAMES).is_multiple_of(2);
-                    Some(if use_right {
-                        GameKey::Right
-                    } else {
-                        GameKey::Left
-                    })
-                } else if should_enter {
-                    Some(GameKey::Enter)
-                } else {
-                    None
+                let k = horizontal_dialog_key(cursor);
+                if cursor == 0 && k == Some(GameKey::Enter) {
+                    self.confirmed = true;
                 }
+                k
             }
-            Screen::Characters { cursor, total } => {
+            Screen::Characters { cursor, total } if !self.confirmed => {
                 if total == 0 {
                     if self.same_screen_frames >= Self::CHAR_FADE_IN_FRAMES {
                         self.done = true;
@@ -276,7 +293,12 @@ impl AutoLoginMachine {
             {
                 Some(GameKey::Enter)
             }
-            Screen::StillLoggedInDialog | Screen::Loading | Screen::InGame => None,
+            Screen::Lobby { .. }
+            | Screen::License { .. }
+            | Screen::Characters { .. }
+            | Screen::StillLoggedInDialog
+            | Screen::Loading
+            | Screen::InGame => None,
         };
         if key.is_some() {
             self.cooldown_frames = Self::TAP_COOLDOWN_FRAMES;
@@ -473,13 +495,16 @@ mod tests {
 
         let mut m = AutoLoginMachine::new(3); // 0-based target = 2
 
-        // Horizontal confirm dialog (`ptc6yesn` / `ptc8lice`): injects Left (never Up).
-        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, None);
-        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, None);
-        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }).0, Some(GameKey::Left));
-        m.on_frame(Screen::Confirm { cursor: 0 });
-        m.on_frame(Screen::Confirm { cursor: 0 });
-        assert_eq!(m.on_frame(Screen::Confirm { cursor: 0 }).0, Some(GameKey::Enter));
+        // Horizontal license/terms dialog (`ptc8lice`): emits Lobby (not Confirm), injects Left (never Up).
+        assert_eq!(
+            m.on_frame(Screen::License { cursor: 1 }),
+            (None, Some(RuntimeStage::Lobby))
+        );
+        assert_eq!(m.on_frame(Screen::License { cursor: 1 }).0, None);
+        assert_eq!(m.on_frame(Screen::License { cursor: 1 }).0, Some(GameKey::Left));
+        m.on_frame(Screen::License { cursor: 0 });
+        m.on_frame(Screen::License { cursor: 0 });
+        assert_eq!(m.on_frame(Screen::License { cursor: 0 }).0, Some(GameKey::Enter));
 
         // Lobby still uses Up/Enter.
         let (k, s) = m.on_frame(Screen::Lobby { cursor: 0 });
@@ -531,6 +556,97 @@ mod tests {
 
         let (_, stage) = m.on_frame(Screen::InGame);
         assert_eq!(stage, Some(RuntimeStage::InGame { zone: None }));
+        assert!(!m.is_active());
+        assert!(!m.timed_out());
+    }
+
+    #[test]
+    fn confirm_latch_suppresses_closing_dbnamese_bounce_and_clears_on_retry_or_reopen() {
+        let mut m = AutoLoginMachine::new(1);
+
+        // `ptc8lice` (License) reports Lobby and never latches `confirmed`.
+        assert_eq!(
+            m.on_frame(Screen::License { cursor: 0 }),
+            (None, Some(RuntimeStage::Lobby))
+        );
+        assert_eq!(m.on_frame(Screen::License { cursor: 0 }), (None, None));
+        assert_eq!(
+            m.on_frame(Screen::License { cursor: 0 }),
+            (Some(GameKey::Enter), None)
+        );
+        assert_eq!(
+            m.on_frame(Screen::Characters { cursor: 0, total: 2 }),
+            (None, Some(RuntimeStage::Characters { slot: 1, total: 2 }))
+        );
+
+        // Enter Confirm (`ptc6yesn`) -> emits Confirm -> presses Enter at frame 2 and latches `confirmed`.
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 0 }),
+            (None, Some(RuntimeStage::Confirm))
+        );
+        assert_eq!(m.on_frame(Screen::Confirm { cursor: 0 }), (None, None));
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 0 }),
+            (Some(GameKey::Enter), None)
+        );
+
+        // `ptc6yesn` closes BEFORE `dbnamese` across 40 fade frames: must NOT bounce to Characters
+        // and must NOT inject a stray Enter at frame 10 or disarm if `total` drops to 0 during teardown.
+        for _ in 0..40 {
+            assert_eq!(
+                m.on_frame(Screen::Characters { cursor: 0, total: 2 }),
+                (None, None)
+            );
+        }
+        for _ in 0..15 {
+            assert_eq!(
+                m.on_frame(Screen::Characters { cursor: 0, total: 0 }),
+                (None, None)
+            );
+            assert!(m.is_active());
+            assert!(!m.timed_out());
+        }
+        assert_eq!(m.on_frame(Screen::Loading), (None, None));
+
+        // `StillLoggedInDialog` clears the confirm latch so subsequent Characters selection works again.
+        assert_eq!(
+            m.on_frame(Screen::StillLoggedInDialog),
+            (None, Some(RuntimeStage::StillLoggedInRetry { attempt: 1 }))
+        );
+        assert_eq!(
+            m.on_frame(Screen::Characters { cursor: 0, total: 2 }),
+            (None, Some(RuntimeStage::Characters { slot: 1, total: 2 }))
+        );
+
+        // Re-opening `ptc6yesn` also clears the confirm latch and presses Enter again.
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 0 }),
+            (None, Some(RuntimeStage::Confirm))
+        );
+        assert_eq!(m.on_frame(Screen::Confirm { cursor: 0 }), (None, None));
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 0 }),
+            (Some(GameKey::Enter), None)
+        );
+        assert_eq!(
+            m.on_frame(Screen::Characters { cursor: 0, total: 2 }),
+            (None, None)
+        );
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 1 }),
+            (None, Some(RuntimeStage::Confirm))
+        );
+        assert_eq!(m.on_frame(Screen::Confirm { cursor: 1 }), (None, None));
+        assert_eq!(
+            m.on_frame(Screen::Confirm { cursor: 1 }),
+            (Some(GameKey::Left), None)
+        );
+
+        // Finally reaching InGame completes cleanly.
+        assert_eq!(
+            m.on_frame(Screen::InGame),
+            (None, Some(RuntimeStage::InGame { zone: None }))
+        );
         assert!(!m.is_active());
         assert!(!m.timed_out());
     }

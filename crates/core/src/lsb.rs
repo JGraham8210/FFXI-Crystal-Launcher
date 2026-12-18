@@ -367,6 +367,46 @@ fn execute_json_with_fallback(
     Ok((resp, fp, first_seen))
 }
 
+fn verify_lsb_cert_fingerprint(
+    data_dir: &Path,
+    endpoint: &LsbEndpoint,
+    actual_hex: &str,
+) -> Result<(String, bool), LsbError> {
+    let actual_norm = actual_hex.trim().to_ascii_lowercase();
+    if let Some(cfg_fp) = endpoint
+        .pinned_fingerprint_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let expected = cfg_fp.to_ascii_lowercase();
+        if !is_valid_sha256_hex(&expected)
+            || !is_valid_sha256_hex(&actual_norm)
+            || !ct_eq(expected.as_bytes(), actual_norm.as_bytes())
+        {
+            return Err(LsbError::FingerprintMismatch {
+                expected,
+                actual: actual_norm,
+            });
+        }
+        return Ok((actual_norm, false));
+    }
+    let mut store = KnownServers::load_or_default(data_dir);
+    match store.verify_tofu(&endpoint.host, endpoint.auth_port, &actual_norm) {
+        TrustDecision::Trusted => Ok((actual_norm, false)),
+        TrustDecision::FirstSeen { fingerprint } => {
+            store.save(data_dir)?;
+            Ok((fingerprint, true))
+        }
+        TrustDecision::Mismatch { expected, actual } => {
+            Err(LsbError::FingerprintMismatch { expected, actual })
+        }
+        TrustDecision::InvalidFingerprint { actual } => {
+            Err(LsbError::Tls(format!("invalid SHA-256 '{actual}'")))
+        }
+    }
+}
+
 fn execute_single_json_roundtrip(
     data_dir: &Path,
     endpoint: &LsbEndpoint,
@@ -378,24 +418,10 @@ fn execute_single_json_roundtrip(
     let mut first_seen = false;
 
     let mut stream = LsbStream::connect(addr, &endpoint.host, endpoint.tls, AUTH_TIMEOUT, |actual_hex| {
-        if let Some(cfg_fp) = endpoint.pinned_fingerprint_sha256.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let expected = cfg_fp.to_ascii_lowercase();
-            if !is_valid_sha256_hex(&expected) || !ct_eq(expected.as_bytes(), actual_hex.as_bytes()) {
-                return Err(LsbError::FingerprintMismatch { expected, actual: actual_hex.into() });
-            }
-        }
-        let mut store = KnownServers::load_or_default(data_dir);
-        match store.verify_tofu(&endpoint.host, endpoint.auth_port, actual_hex) {
-            TrustDecision::Trusted => { verified_fp = Some(actual_hex.into()); Ok(()) }
-            TrustDecision::FirstSeen { fingerprint } => {
-                store.save(data_dir)?;
-                verified_fp = Some(fingerprint);
-                first_seen = true;
-                Ok(())
-            }
-            TrustDecision::Mismatch { expected, actual } => Err(LsbError::FingerprintMismatch { expected, actual }),
-            TrustDecision::InvalidFingerprint { actual } => Err(LsbError::Tls(format!("invalid SHA-256 '{actual}'"))),
-        }
+        let (fp, seen) = verify_lsb_cert_fingerprint(data_dir, endpoint, actual_hex)?;
+        verified_fp = Some(fp);
+        first_seen = seen;
+        Ok(())
     })?;
     let mut payload = encode_auth_json(req);
     let write_res = stream.write_all(&payload).and_then(|()| stream.flush());
@@ -497,6 +523,61 @@ mod tests {
         let mut reloaded = KnownServers::load_or_default(dir.path());
         assert_eq!(reloaded.remove_fingerprint("play.example.org", 54231), Some(fp1));
         assert_eq!(reloaded.get_fingerprint("play.example.org", 54231), None);
+    }
+
+    #[test]
+    fn explicit_pinned_fingerprint_bypasses_stale_tofu_entry() {
+        let dir = crate::util::TestDir::new("crystal-lsb-pin-bypass");
+        let old_fp = "11".repeat(32);
+        let new_fp = "22".repeat(32);
+        let mut store = KnownServers::default();
+        assert!(matches!(
+            store.verify_tofu("play.example.org", 54231, &old_fp),
+            TrustDecision::FirstSeen { .. }
+        ));
+        store.save(dir.path()).unwrap();
+
+        // Without an explicit pin, rotated cert triggers TOFU mismatch against stale `old_fp`.
+        let unpinned = LsbEndpoint {
+            host: "play.example.org".into(),
+            auth_port: 54231,
+            tls: true,
+            pinned_fingerprint_sha256: None,
+        };
+        assert!(matches!(
+            verify_lsb_cert_fingerprint(dir.path(), &unpinned, &new_fp),
+            Err(LsbError::FingerprintMismatch { .. })
+        ));
+
+        // With an explicit pin matching the rotated cert, TOFU is bypassed cleanly.
+        let pinned_ok = LsbEndpoint {
+            host: "play.example.org".into(),
+            auth_port: 54231,
+            tls: true,
+            pinned_fingerprint_sha256: Some(new_fp.to_ascii_uppercase()),
+        };
+        assert_eq!(
+            verify_lsb_cert_fingerprint(dir.path(), &pinned_ok, &new_fp).unwrap(),
+            (new_fp.clone(), false)
+        );
+        // Stale TOFU file was not overwritten by explicit pin path.
+        let reloaded = KnownServers::load_or_default(dir.path());
+        assert_eq!(
+            reloaded.get_fingerprint("play.example.org", 54231),
+            Some(old_fp.as_str())
+        );
+
+        // Wrong explicit pin still fails even if cert matches TOFU store.
+        let pinned_wrong = LsbEndpoint {
+            host: "play.example.org".into(),
+            auth_port: 54231,
+            tls: true,
+            pinned_fingerprint_sha256: Some(new_fp),
+        };
+        assert!(matches!(
+            verify_lsb_cert_fingerprint(dir.path(), &pinned_wrong, &old_fp),
+            Err(LsbError::FingerprintMismatch { .. })
+        ));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Binary TCP `POLP` wire framing, MD5 header sealing, version probes, and socket link.
 
-use super::fs_ops::stage_and_commit_atomic;
+use super::fs_ops::stage_and_commit_atomic_under;
 use super::manifest::{
     is_version_up_to_date, read_patch_ver_only, unescape_pol_path,
 };
@@ -134,15 +134,24 @@ impl PolpProduct {
     }
 
     pub(crate) fn write_patch_ver(&self, server_version: &str) -> Result<(), UpdaterError> {
+        self.write_patch_ver_with_interface_fallback(server_version, None)
+    }
+
+    pub(crate) fn write_patch_ver_with_interface_fallback(
+        &self,
+        server_version: &str,
+        fallback_interface: Option<&str>,
+    ) -> Result<(), UpdaterError> {
         let iface = read_interface_value(
             self.region,
             self.id,
             self.wine_prefix.as_deref(),
             Some(&self.folder),
-        );
+        )
+        .or_else(|| fallback_interface.map(str::to_string));
         let key = patch_ver_key(self.id, iface.as_deref());
         let blob = encode_patch_ver(server_version, key)?;
-        stage_and_commit_atomic(&self.folder.join("patch.ver"), &blob)?;
+        stage_and_commit_atomic_under(&self.folder, &self.folder.join("patch.ver"), &blob)?;
         Ok(())
     }
 }

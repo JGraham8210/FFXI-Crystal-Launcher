@@ -165,14 +165,17 @@ pub fn apply_linux_compositor_window_rect(req: WaylandPlacement<'_>) -> Result<S
                     if let Some(out) = target_output
                         && win.output.as_deref() != Some(out)
                     {
-                        let _ = linux_ipc::run_cmd_ok(
-                            "hyprctl",
-                            &[
-                                "dispatch".into(),
-                                "movewindow".into(),
-                                format!("mon:{out},{target}"),
-                            ],
-                        );
+                        let mons_json = linux_ipc::query_hyprland_monitors_json();
+                        let args = build_hyprland_move_to_output_dispatch(
+                            mons_json.as_deref(),
+                            out,
+                            &target,
+                        )?;
+                        if !linux_ipc::run_cmd_ok("hyprctl", &args) {
+                            return Err(format!(
+                                "hyprctl movetoworkspacesilent failed for '{account_name}' -> {out}"
+                            ));
+                        }
                     }
                     Ok(format!(
                         "Placed '{account_name}' via Hyprland on {} (tiled full)",
@@ -423,6 +426,87 @@ pub fn query_linux_compositor_window_rect(
             }
         }
         _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn hyprland_monitor_active_workspace_spec(monitors_json: &str, output_name: &str) -> Option<String> {
+    let arr = serde_json::from_str::<Vec<serde_json::Value>>(monitors_json).ok()?;
+    for mon in arr {
+        if mon.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        if mon.get("name").and_then(|v| v.as_str()) != Some(output_name) {
+            continue;
+        }
+        let ws = mon.get("activeWorkspace")?;
+        if let Some(id) = ws.get("id").and_then(|v| v.as_i64()) {
+            if id > 0 {
+                return Some(id.to_string());
+            }
+            if id < 0
+                && let Some(name) = ws
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty() && !n.contains(','))
+            {
+                return Some(format!("name:{name}"));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn build_hyprland_move_to_output_dispatch(
+    monitors_json: Option<&str>,
+    output_name: &str,
+    target: &str,
+) -> Result<Vec<String>, String> {
+    let ws_spec = monitors_json
+        .and_then(|raw| hyprland_monitor_active_workspace_spec(raw, output_name))
+        .ok_or_else(|| {
+            format!("could not resolve active Hyprland workspace for monitor '{output_name}'")
+        })?;
+    Ok(vec![
+        "dispatch".into(),
+        "movetoworkspacesilent".into(),
+        format!("{ws_spec},{target}"),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hyprland_cross_monitor_dispatch_uses_movetoworkspacesilent_for_active_workspace() {
+        let monitors_json = r#"[
+            { "name": "DP-1", "disabled": false, "activeWorkspace": { "id": 1, "name": "1" } },
+            { "name": "HDMI-A-1", "disabled": true, "activeWorkspace": { "id": 99, "name": "99" } },
+            { "name": "HDMI-A-1", "disabled": false, "activeWorkspace": { "id": 4, "name": "4" } },
+            { "name": "DP-2", "disabled": false, "activeWorkspace": { "id": -1337, "name": "ffxi" } }
+        ]"#;
+
+        assert_eq!(
+            build_hyprland_move_to_output_dispatch(Some(monitors_json), "HDMI-A-1", "address:0xdeadbeef"),
+            Ok(vec![
+                "dispatch".to_string(),
+                "movetoworkspacesilent".to_string(),
+                "4,address:0xdeadbeef".to_string(),
+            ])
+        );
+        assert_eq!(
+            build_hyprland_move_to_output_dispatch(Some(monitors_json), "DP-2", "address:0x1234"),
+            Ok(vec![
+                "dispatch".to_string(),
+                "movetoworkspacesilent".to_string(),
+                "name:ffxi,address:0x1234".to_string(),
+            ])
+        );
+        assert!(build_hyprland_move_to_output_dispatch(Some(monitors_json), "DP-9", "address:0x1").is_err());
+        assert!(build_hyprland_move_to_output_dispatch(None, "DP-1", "address:0x1").is_err());
     }
 }
 

@@ -9,6 +9,8 @@ use crystal_ipc::{
 };
 use std::collections::HashMap;
 use std::net::{TcpListener, TcpStream};
+#[cfg(not(target_os = "windows"))]
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -23,9 +25,43 @@ pub(super) struct SessionDriveCtx<'a> {
     pub supports_sibling_spawn: &'a Arc<AtomicBool>,
     pub hosts: &'a Arc<Mutex<HashMap<String, ActiveHost>>>,
     #[cfg(not(target_os = "windows"))]
+    pub prefix_key: Option<&'a PathBuf>,
+    #[cfg(not(target_os = "windows"))]
     pub pending_siblings: &'a PendingSiblingsMap,
     pub evt_tx: &'a Sender<SessionEvent>,
     pub logs: &'a LogRing,
+}
+
+fn can_terminate_spawned_child(ctx: &SessionDriveCtx<'_>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = ctx;
+        true
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        ctx.hosts.lock().ok().is_some_and(|guard| {
+            !super::has_remaining_prefix_sibling(&guard, ctx.prefix_key, Some(ctx.account_id))
+        })
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn update_host_child_pid_from_hello(
+    hosts: &Arc<Mutex<HashMap<String, ActiveHost>>>,
+    account_id: &str,
+    session_id: u64,
+    pid: u32,
+) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(mut guard) = hosts.lock()
+        && let Some(host) = guard.get_mut(account_id)
+        && host.session_id == session_id
+    {
+        host.child_pid = Some(pid);
+    }
 }
 
 pub(super) fn accept_and_drive(
@@ -44,7 +80,9 @@ pub(super) fn accept_and_drive(
     let mut child_exit_at: Option<(Instant, i32)> = None;
     let stream = loop {
         if ctx.detached.load(Ordering::Acquire) {
-            if let Some(proc_child) = child.as_deref_mut() {
+            if can_terminate_spawned_child(ctx)
+                && let Some(proc_child) = child.as_deref_mut()
+            {
                 terminate_spawned_child(proc_child);
             }
             return Ok((true, Some(0)));
@@ -108,7 +146,9 @@ pub(super) fn accept_and_drive(
                     }
                 }
                 if Instant::now() >= connect_deadline {
-                    if let Some(proc_child) = child.as_deref_mut() {
+                    if can_terminate_spawned_child(ctx)
+                        && let Some(proc_child) = child.as_deref_mut()
+                    {
                         terminate_spawned_child(proc_child);
                     }
                     return Err(WireError::Io(std::io::Error::new(
@@ -124,7 +164,9 @@ pub(super) fn accept_and_drive(
                 thread::sleep(poll_sleep);
             }
             Err(err) => {
-                if let Some(proc_child) = child.as_deref_mut() {
+                if can_terminate_spawned_child(ctx)
+                    && let Some(proc_child) = child.as_deref_mut()
+                {
                     terminate_spawned_child(proc_child);
                 }
                 return Err(WireError::Io(err));
@@ -175,6 +217,7 @@ pub(super) fn drive_connected_stream(
     });
 
     let mut clean_exit_seen = false;
+    let mut saw_crash_or_fatal = false;
     let mut reported_exit_code: Option<i32> = None;
     let mut read_err: Option<WireError> = None;
     loop {
@@ -200,12 +243,17 @@ pub(super) fn drive_connected_stream(
 
         if let HostEvent::Hello {
             supports_eco_policy,
+            pid,
             ..
         } = event
         {
             ctx.connected.store(true, Ordering::Release);
             ctx.supports_sibling_spawn
                 .store(supports_eco_policy, Ordering::Release);
+            #[cfg(target_os = "windows")]
+            update_host_child_pid_from_hello(ctx.hosts, ctx.account_id, ctx.session_id, pid);
+            #[cfg(not(target_os = "windows"))]
+            let _ = pid;
         } else if let HostEvent::SiblingSpawnResult {
             request_id,
             ok,
@@ -226,11 +274,17 @@ pub(super) fn drive_connected_stream(
             #[cfg(target_os = "windows")]
             let _ = (request_id, ok, pid, error);
         } else if let HostEvent::Stage(RuntimeStage::Exited { code }) = event {
-            reported_exit_code = Some(code);
+            if code != 0
+                || !saw_crash_or_fatal
+                || explicit_shutdown_sent.load(Ordering::Acquire)
+            {
+                reported_exit_code = Some(code);
+            }
         } else if matches!(
             event,
             HostEvent::CrashNotice { .. } | HostEvent::FatalError { .. }
         ) {
+            saw_crash_or_fatal = true;
             reported_exit_code.get_or_insert(-1);
         }
         if matches!(
@@ -240,7 +294,8 @@ pub(super) fn drive_connected_stream(
                     | RuntimeStage::SigningOut
                     | RuntimeStage::Disconnected
             )
-        ) {
+        ) && (!saw_crash_or_fatal || explicit_shutdown_sent.load(Ordering::Acquire))
+        {
             clean_exit_seen = true;
         }
         if !ctx.detached.load(Ordering::Acquire) {

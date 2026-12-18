@@ -340,8 +340,11 @@ unsafe fn read_screen(menus: &MenuPointers) -> Screen {
         if open_menu(menus.ok_dialog).is_some() {
             return Screen::StillLoggedInDialog;
         }
-        if let Some((_, prim)) = open_menu(menus.ptc6yesn).or_else(|| open_menu(menus.ptc8lice)) {
+        if let Some((_, prim)) = open_menu(menus.ptc6yesn) {
             return Screen::Confirm { cursor: read_cursor(prim) };
+        }
+        if let Some((_, prim)) = open_menu(menus.ptc8lice) {
+            return Screen::License { cursor: read_cursor(prim) };
         }
         if let Some((obj, prim)) = open_menu(menus.dbnamese) {
             return Screen::Characters {

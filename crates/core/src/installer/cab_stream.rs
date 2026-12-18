@@ -166,10 +166,27 @@ impl StreamingCabFeeder {
             }
         }
         for dir in parent_dirs {
-            crate::util::reject_ancestor_symlinks(&dir)
-                .map_err(|e| InstallerError::Extract(e.to_string()))?;
-            fs::create_dir_all(&dir)?;
+            if crate::util::is_real_dir(&dir) {
+                continue;
+            }
             reject_if_symlink(&dir).map_err(|e| InstallerError::Extract(e.to_string()))?;
+            let mut base = dir.as_path();
+            while fs::symlink_metadata(base).is_err() {
+                let Some(parent) = base.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                base = parent;
+            }
+            if fs::symlink_metadata(base).is_ok() {
+                crate::util::create_dirs_confined(base, &dir)
+                    .map_err(|e| InstallerError::Extract(e.to_string()))?;
+            } else {
+                fs::create_dir_all(&dir)?;
+                reject_if_symlink(&dir).map_err(|e| InstallerError::Extract(e.to_string()))?;
+            }
         }
 
         let mut needed_folders = vec![false; hdr.folders.len()];

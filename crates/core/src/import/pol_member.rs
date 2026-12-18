@@ -107,7 +107,19 @@ pub(super) fn collect_pol_member_candidates_from_roots(
         for pf_sub in ["Program Files (x86)", "Program Files"] {
             for (publisher, def_reg) in default_roots {
                 let pol = vs.join(pf_sub).join("PlayOnline").join(publisher).join("PlayOnlineViewer");
-                push_login_w(infer_pol_viewer_region(&pol, def_reg), &pol);
+                let real_pol = program_files_dirs
+                    .iter()
+                    .find(|d| {
+                        d.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case(pf_sub))
+                    })
+                    .map(|base| base.join("PlayOnline").join(publisher).join("PlayOnlineViewer"));
+                let reg = real_pol
+                    .as_deref()
+                    .map(|rp| infer_pol_viewer_region(rp, def_reg))
+                    .unwrap_or_else(|| infer_pol_viewer_region(&pol, def_reg));
+                push_login_w(reg, &pol);
             }
         }
     }
@@ -170,6 +182,163 @@ pub fn discover_playonline_member_files(installations: &[Installation]) -> Vec<(
     }
 }
 
+fn split_virtualstore_program_files(dir: &Path) -> Option<(Option<PathBuf>, String, PathBuf)> {
+    let mut comps = dir.components();
+    let mut before_vs = PathBuf::new();
+    let mut drive_c_root: Option<PathBuf> = None;
+    let mut saw_vs = false;
+    for c in comps.by_ref() {
+        match c {
+            std::path::Component::Normal(name)
+                if name
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("VirtualStore")) =>
+            {
+                saw_vs = true;
+                break;
+            }
+            other => {
+                before_vs.push(other.as_os_str());
+                if let std::path::Component::Normal(name) = other
+                    && name
+                        .to_str()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("drive_c"))
+                {
+                    drive_c_root = Some(before_vs.clone());
+                }
+            }
+        }
+    }
+    if !saw_vs {
+        return None;
+    }
+    let pf_name = match comps.next()? {
+        std::path::Component::Normal(name) => {
+            let s = name.to_str()?;
+            if s.eq_ignore_ascii_case("Program Files (x86)")
+                || s.eq_ignore_ascii_case("Program Files")
+            {
+                s.to_string()
+            } else {
+                return None;
+            }
+        }
+        _ => return None,
+    };
+    let mut rel = PathBuf::new();
+    for rest in comps {
+        if let std::path::Component::Normal(n) = rest {
+            rel.push(n);
+        } else {
+            return None;
+        }
+    }
+    Some((drive_c_root, pf_name, rel))
+}
+
+fn join_rel_ci(base: &Path, rel: &Path) -> PathBuf {
+    let mut cur = base.to_path_buf();
+    for c in rel.components() {
+        if let std::path::Component::Normal(n) = c {
+            cur = join_case_insensitive(&cur, n);
+        }
+    }
+    cur
+}
+
+/// Resolve `noramim.bin` beside `login_w.bin`, falling back to the mirrored real
+/// `Program Files (x86)` / `Program Files` directory when `login_w.bin` lives under
+/// Windows UAC `VirtualStore` (which only virtualizes modified files, leaving read-only
+/// `noramim.bin` in the real Program Files folder).
+pub(super) fn resolve_noramim_path_with_roots(
+    parent_dir: &Path,
+    program_files_dirs: &[PathBuf],
+    system_drive: Option<&Path>,
+) -> Option<PathBuf> {
+    let direct = join_case_insensitive(parent_dir, std::ffi::OsStr::new("noramim.bin"));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let (drive_c_root, pf_name, rel) = split_virtualstore_program_files(parent_dir)?;
+    let mut candidate_pf_roots: Vec<PathBuf> = Vec::new();
+    for pf_dir in program_files_dirs {
+        if pf_dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(&pf_name))
+            && !candidate_pf_roots.contains(pf_dir)
+        {
+            candidate_pf_roots.push(pf_dir.clone());
+        }
+    }
+    if let Some(drive_c) = drive_c_root {
+        let p = join_case_insensitive(&drive_c, std::ffi::OsStr::new(&pf_name));
+        if !candidate_pf_roots.contains(&p) {
+            candidate_pf_roots.push(p);
+        }
+    }
+    if let Some(sys_drive) = system_drive {
+        let p = join_case_insensitive(sys_drive, std::ffi::OsStr::new(&pf_name));
+        if !candidate_pf_roots.contains(&p) {
+            candidate_pf_roots.push(p);
+        }
+    }
+    let mut comps = parent_dir.components();
+    if let (Some(std::path::Component::Prefix(pfx)), Some(std::path::Component::RootDir)) =
+        (comps.next(), comps.next())
+    {
+        let mut drive_root = PathBuf::from(pfx.as_os_str());
+        drive_root.push(std::path::MAIN_SEPARATOR_STR);
+        let p = join_case_insensitive(&drive_root, std::ffi::OsStr::new(&pf_name));
+        if !candidate_pf_roots.contains(&p) {
+            candidate_pf_roots.push(p);
+        }
+    }
+    for pf_root in candidate_pf_roots {
+        let real_dir = join_rel_ci(&pf_root, &rel);
+        let mirrored = join_case_insensitive(&real_dir, std::ffi::OsStr::new("noramim.bin"));
+        if mirrored.is_file() {
+            return Some(mirrored);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn windows_system_drive_root() -> Option<PathBuf> {
+    let raw = std::env::var("SystemDrive").ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.ends_with(['\\', '/']) {
+        Some(PathBuf::from(trimmed))
+    } else {
+        Some(PathBuf::from(format!(r"{trimmed}\")))
+    }
+}
+
+fn resolve_noramim_path(parent_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let mut pf_dirs = Vec::new();
+        for env_var in ["ProgramFiles(x86)", "ProgramFiles"] {
+            if let Some(base) = std::env::var_os(env_var) {
+                let p = PathBuf::from(base);
+                if !pf_dirs.contains(&p) {
+                    pf_dirs.push(p);
+                }
+            }
+        }
+        let sys_drive = windows_system_drive_root();
+        resolve_noramim_path_with_roots(parent_dir, &pf_dirs, sys_drive.as_deref())
+    }
+    #[cfg(not(windows))]
+    {
+        resolve_noramim_path_with_roots(parent_dir, &[], None)
+    }
+}
+
 /// Read-only native PlayOnline Viewer member importer (`login_w.bin` + optional `noramim.bin`).
 ///
 /// Format & crypto verified against PlayOnline Viewer `app.dll`:
@@ -191,10 +360,9 @@ pub fn import_from_playonline(
     }
     let mut data = std::fs::read(login_w_path)?;
     let parent_dir = login_w_path.parent().unwrap_or_else(|| Path::new("."));
-    let key_path = join_case_insensitive(parent_dir, std::ffi::OsStr::new("noramim.bin"));
-    let mut noramim = if key_path.is_file() {
+    let mut noramim = if let Some(key_path) = resolve_noramim_path(parent_dir) {
         let km = std::fs::symlink_metadata(&key_path)?;
-        if km.len() != 512 {
+        if !km.is_file() || km.len() != 512 {
             zeroize_bytes(&mut data);
             return Err(ImportError::Format("noramim.bin has unexpected size".into()));
         }

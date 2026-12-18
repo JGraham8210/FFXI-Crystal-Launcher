@@ -552,6 +552,7 @@ unsafe extern "system" fn hook_free_library(module: *mut c_void) -> BOOL {
                 && check == module;
             if !still_mapped {
                 evict_unloaded_module(module);
+                crate::crash::clear_child_unhandled_filter_if_unmapped();
             }
         }
         ok

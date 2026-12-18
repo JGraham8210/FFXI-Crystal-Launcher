@@ -13,6 +13,40 @@ use crystal_core::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+/// Returns `Some(arguments)` to persist, or `None` to leave existing saved arguments untouched
+/// when Privacy Mode is active and the blank replacement draft was not filled in.
+pub(crate) fn resolve_companion_arg_commit(privacy_mode: bool, draft: &str) -> Option<String> {
+    let trimmed = draft.trim();
+    if privacy_mode && (trimmed.is_empty() || trimmed == "••••••••") {
+        None
+    } else {
+        Some(draft.to_string())
+    }
+}
+
+fn release_update_action_kind(state: &ReleaseUpdateState) -> u8 {
+    match state {
+        ReleaseUpdateState::Checking => 1,
+        ReleaseUpdateState::Available(_) => 2,
+        ReleaseUpdateState::Downloaded { .. } => 3,
+        ReleaseUpdateState::Applying { .. } => 4,
+        ReleaseUpdateState::Downloading { .. } => 5,
+        ReleaseUpdateState::Idle
+        | ReleaseUpdateState::Unpublished
+        | ReleaseUpdateState::UpToDate
+        | ReleaseUpdateState::Failed(_) => 0,
+    }
+}
+
+fn release_update_check_btn_label(action_kind: u8) -> &'static str {
+    match action_kind {
+        1 => "Checking…",
+        4 => "Applying…",
+        5 => "Downloading…",
+        _ => "Check for updates",
+    }
+}
+
 pub fn render_system_pane(
     snap: &AppSnapshot,
     prereq_confirm: Option<PrereqComponent>,
@@ -33,29 +67,23 @@ pub fn render_system_pane(
     let ffxi_dir_display = primary_inst
         .map(|i| redact_user_path(&i.ffxi_dir, privacy_mode))
         .filter(|s| !s.trim().is_empty());
-    let (status_text, action_kind) = match &snap.release_update {
-        ReleaseUpdateState::Idle => (fmt::sys_release_idle(env!("CARGO_PKG_VERSION")), 0u8),
-        ReleaseUpdateState::Checking => (t("Checking for updates…").into(), 1),
-        ReleaseUpdateState::Unpublished => (
-            fmt::sys_release_unpublished(env!("CARGO_PKG_VERSION")),
-            0,
+    let action_kind = release_update_action_kind(&snap.release_update);
+    let status_text = match &snap.release_update {
+        ReleaseUpdateState::Idle => fmt::sys_release_idle(env!("CARGO_PKG_VERSION")),
+        ReleaseUpdateState::Checking => t("Checking for updates…").into(),
+        ReleaseUpdateState::Unpublished => fmt::sys_release_unpublished(env!("CARGO_PKG_VERSION")),
+        ReleaseUpdateState::UpToDate => fmt::sys_release_up_to_date(env!("CARGO_PKG_VERSION")),
+        ReleaseUpdateState::Available(rel) => {
+            fmt::sys_release_ready_download(&rel.version, &rel.filename)
+        }
+        ReleaseUpdateState::Downloading { version } => fmt::sys_release_downloading(version),
+        ReleaseUpdateState::Downloaded { version, path, .. } => fmt::sys_release_ready_install(
+            version,
+            &redact_user_path(&path.to_string_lossy(), privacy_mode),
         ),
-        ReleaseUpdateState::UpToDate => (fmt::sys_release_up_to_date(env!("CARGO_PKG_VERSION")), 0),
-        ReleaseUpdateState::Available(rel) => (
-            fmt::sys_release_ready_download(&rel.version, &rel.filename),
-            2,
-        ),
-        ReleaseUpdateState::Downloading { version } => (fmt::sys_release_downloading(version), 1),
-        ReleaseUpdateState::Downloaded { version, path, .. } => (
-            fmt::sys_release_ready_install(
-                version,
-                &redact_user_path(&path.to_string_lossy(), privacy_mode),
-            ),
-            3,
-        ),
-        ReleaseUpdateState::Applying { version } => (fmt::sys_release_applying(version), 4),
+        ReleaseUpdateState::Applying { version } => fmt::sys_release_applying(version),
         ReleaseUpdateState::Failed(err) => {
-            (fmt::sys_release_failed(&redact_sensitive_text(err, snap)), 0)
+            fmt::sys_release_failed(&redact_sensitive_text(err, snap))
         }
     };
     let (auto_check, auto_dl) = (
@@ -79,7 +107,7 @@ pub fn render_system_pane(
             card(16.0, 12.0, theme)
                 .child(left_toggle_row("sys-launch-companions", t("Launch companion programs with FFXI"), t("Start helper tools automatically when launching an account (skips duplicates)."), snap.settings.launch_companions, theme, cx.listener(|this, _, _, cx| this.dispatch(EngineAction::ToggleLaunchCompanions, cx))))
                 .children(snap.settings.companion_programs.iter().enumerate().map(|(i, prog)| {
-                    let (p_toggle, p_remove, p_edit, p_save) = (prog.path.clone(), prog.path.clone(), prog.path.clone(), prog.path.clone());
+                    let (p_toggle, p_remove, p_edit, p_clear) = (prog.path.clone(), prog.path.clone(), prog.path.clone(), prog.path.clone());
                     let saved_args = prog.arguments.clone();
                     let has_saved_args = !saved_args.trim().is_empty();
                     let is_editing = companion_arg_edit.is_some_and(|(p, _)| p == &prog.path);
@@ -167,10 +195,15 @@ pub fn render_system_pane(
                                     .when(use_mono_args, |el| el.font_family(SkylineTheme::FONT_MONO)),
                                 )
                                 .when(is_editing, |row| {
-                                    row.child(action_btn(SharedString::from(format!("comp-args-save-{i}")), t("Save"), true, theme, cx.listener(move |this, _, _, cx| {
-                                        let arguments = this.companion_arg_edit.take().map(|(_, s)| s).unwrap_or_default();
-                                        this.dispatch(EngineAction::SaveCompanionArguments { path: p_save.clone(), arguments }, cx);
+                                    row.child(action_btn(SharedString::from(format!("comp-args-save-{i}")), t("Save"), true, theme, cx.listener(|this, _, _, cx| {
+                                        this.commit_companion_arg_edit(cx);
                                     })))
+                                    .when(privacy_mode && has_saved_args, |r| {
+                                        r.child(action_btn(SharedString::from(format!("comp-args-clear-{i}")), t("Clear"), false, theme, cx.listener(move |this, _, _, cx| {
+                                            this.companion_arg_edit = None;
+                                            this.dispatch(EngineAction::SaveCompanionArguments { path: p_clear.clone(), arguments: String::new() }, cx);
+                                        })))
+                                    })
                                     .child(action_btn(SharedString::from(format!("comp-args-cancel-{i}")), t("Cancel"), false, theme, cx.listener(|this, _, _, cx| {
                                         this.companion_arg_edit = None;
                                         cx.notify();
@@ -395,11 +428,7 @@ pub fn render_system_pane(
                                 })
                                 .child(action_btn(
                                     "sys-check-release",
-                                    t(match action_kind {
-                                        1 => "Checking…",
-                                        4 => "Applying…",
-                                        _ => "Check for updates",
-                                    }),
+                                    t(release_update_check_btn_label(action_kind)),
                                     false,
                                     theme,
                                     cx.listener(|this, _, _, cx| this.dispatch(EngineAction::CheckLauncherUpdate, cx)),
@@ -435,4 +464,43 @@ pub fn render_system_pane(
                 .child(txt(12.0, theme.faint, fmt::about_version_line(env!("CARGO_PKG_VERSION"))))
                 .child(txt(11.5, theme.faint, t("Independent launcher. Not affiliated with or endorsed by Square Enix."))),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn companion_arg_commit_preserves_existing_args_in_privacy_mode() {
+        assert_eq!(resolve_companion_arg_commit(true, ""), None);
+        assert_eq!(resolve_companion_arg_commit(true, "   "), None);
+        assert_eq!(resolve_companion_arg_commit(true, "••••••••"), None);
+        assert_eq!(
+            resolve_companion_arg_commit(true, "--minimized"),
+            Some("--minimized".to_string())
+        );
+        // Outside privacy mode, saving an empty string explicitly clears arguments.
+        assert_eq!(resolve_companion_arg_commit(false, ""), Some(String::new()));
+        assert_eq!(
+            resolve_companion_arg_commit(false, "--tray"),
+            Some("--tray".to_string())
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn release_update_downloading_has_distinct_button_label() {
+        let checking = release_update_action_kind(&ReleaseUpdateState::Checking);
+        let downloading = release_update_action_kind(&ReleaseUpdateState::Downloading {
+            version: "1.3.0".into(),
+        });
+        let applying = release_update_action_kind(&ReleaseUpdateState::Applying {
+            version: "1.3.0".into(),
+        });
+        let idle = release_update_action_kind(&ReleaseUpdateState::Idle);
+        assert_ne!(checking, downloading);
+        assert_eq!(release_update_check_btn_label(checking), "Checking…");
+        assert_eq!(release_update_check_btn_label(downloading), "Downloading…");
+        assert_eq!(release_update_check_btn_label(applying), "Applying…");
+        assert_eq!(release_update_check_btn_label(idle), "Check for updates");
+    }
 }

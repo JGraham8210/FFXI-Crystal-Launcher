@@ -140,6 +140,15 @@ where
         }
 
         let pol_dir = PathBuf::from(&spec.virtual_config.pol_dir);
+        if matches!(spec.target, crystal_ipc::ServerTarget::ExternalBootloader { .. }) {
+            let _ = spec.retail_auth.take();
+            let _ = spec.private_session.take();
+            drop(parked_pol);
+            return Err(
+                "External bootloader accounts are not supported by pol.exe — edit this account and migrate it to native LandSandBoat"
+                    .into(),
+            );
+        }
         let private_plan = PrivateLaunchPlan::from_target(&spec.target);
         let private_session_spec = spec.private_session.take();
         if private_plan.is_some() && private_session_spec.is_none() {
@@ -223,6 +232,7 @@ where
             let auth = spec.retail_auth.take().ok_or_else(|| {
                 "Retail launch requires PlayOnline + Square Enix credentials in Crystal Vault (edit account to configure credentials)".to_string()
             })?;
+            let _auth_timer = crate::enable_high_res_timer();
             (callbacks.emit_stage)(RuntimeStage::Authenticating);
             let login_res = if auth.defer_sqex_auth {
                 pol_session.login_headless_with_deferred(
@@ -298,6 +308,9 @@ where
                                 windower_attached,
                                 &mut callbacks.emit_log,
                             );
+                            if let Some(ref guard) = windower_guard {
+                                guard.reapply_display_sync();
+                            }
                             should_launch = true;
                             break;
                         }
@@ -338,6 +351,8 @@ where
                 &spec,
                 &mut pol_session,
                 gfx,
+                keep_signed_in,
+                shutdown_requested,
                 &mut callbacks.emit_log,
                 &callbacks.emit_stage,
             )?;
@@ -356,6 +371,7 @@ where
             {
                 match pol_session.return_from_game(shutdown_requested, &mut callbacks.emit_log) {
                     Ok(()) => {
+                        crate::crash::set_shutdown_teardown(false);
                         start_game_now = false;
                         continue;
                     }

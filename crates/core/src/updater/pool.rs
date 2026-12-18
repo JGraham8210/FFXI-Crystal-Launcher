@@ -1,6 +1,6 @@
 //! 16-stream adaptive-pipelined `POLP` chunk network workers and pool coordinator.
 
-use super::fs_ops::sibling_with_suffix;
+use super::fs_ops::{resolve_tmp2_path, sibling_with_suffix};
 use super::manifest::{resolve_safe_path, unescape_pol_path, FilePlan, FilePlanKind, PatchFileBlock};
 pub(super) use super::polp_wire::{
     check_product_version, polp_manifest_request, polp_range_request, polp_verify_frame, PolpDownloadConfig, PolpLink, PolpProduct, POLP_CMD_MANIFEST_DATA,
@@ -351,7 +351,7 @@ where
         let target_path = resolve_safe_path(&product.folder, &block.name)?;
         let tmp_path = sibling_with_suffix(&target_path, ".tmp");
         let state_path = sibling_with_suffix(&tmp_path, ".state");
-        let tmp2_path = sibling_with_suffix(&target_path, ".tmp2");
+        let tmp2_path = resolve_tmp2_path(&target_path);
         let tmp3_path = sibling_with_suffix(&target_path, ".tmp3");
         let display_name: Arc<str> = Arc::from(unescape_pol_path(&block.name).as_ref());
 
@@ -478,6 +478,7 @@ where
         .min(files_total.max(1));
 
     let shared = SharedPool {
+        root: product.folder.clone(),
         scheduler: Mutex::new(ChunkScheduler {
             pipelined: initial_tickets,
             serial_files: VecDeque::new(),

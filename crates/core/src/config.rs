@@ -191,18 +191,21 @@ impl AccountProfile {
                 .entry(key.to_string())
                 .or_insert(default_val);
         }
-        // `0007` = Sound enabled. Only force-default `pad_sin` when `pad_mode` actually enables
-        // the gamepad (leading flag `'1'`, e.g. `"1,1,0,0,1,0"`), so controller-off configs never
-        // get spurious `padsin000` overrides while pad-enabled configs without `pad_sin` always
-        // receive a valid 27-slot XInput button map.
+        // `0007` = Sound enabled. Upgrade any legacy DirectInput `padsin000` preset written by
+        // earlier V2 builds, and populate the verified 32-slot XInput default when `pad_mode`
+        // enables the gamepad (leading flag `'1'`, e.g. `"1,1,0,0,1,0"`) without a custom `pad_sin`.
         if virtual_config
-            .pad_mode
+            .pad_sin
             .as_deref()
-            .is_some_and(|m| m.trim_start().starts_with('1'))
-            && virtual_config
-                .pad_sin
+            .is_some_and(crate::gamepad::is_legacy_directinput_padsin)
+            || (virtual_config
+                .pad_mode
                 .as_deref()
-                .is_none_or(|s| s.trim().is_empty())
+                .is_some_and(|m| m.trim_start().starts_with('1'))
+                && virtual_config
+                    .pad_sin
+                    .as_deref()
+                    .is_none_or(|s| s.trim().is_empty()))
         {
             virtual_config.pad_sin =
                 Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR.to_string());
@@ -634,6 +637,20 @@ ah_server = "Asura"
             Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR)
         );
 
+        // Legacy mis-mapped DirectInput `padsin000` string from early V2 builds upgrades transparently.
+        acc.virtual_config.pad_sin = Some(crate::gamepad::LEGACY_DIRECTINPUT_PADSIN.into());
+        let upgraded = acc.to_launch_spec(&inst, None, None, &AppSettings::default(), None);
+        assert_eq!(
+            upgraded.virtual_config.pad_sin.as_deref(),
+            Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR)
+        );
+
+        // Custom user `pad_sin` is preserved intact.
+        let custom_sin = "8,9,13,12,10,3,1,0,2,15,-1,-1,14,-33,-33,32,32,-36,-36,35,35,6,7,5,4,11,-1,-1,-1,-1,-1,-1";
+        acc.virtual_config.pad_sin = Some(custom_sin.into());
+        let preserved = acc.to_launch_spec(&inst, None, None, &AppSettings::default(), None);
+        assert_eq!(preserved.virtual_config.pad_sin.as_deref(), Some(custom_sin));
+
         // Reset sound & interface defaults preserves custom graphics resolution
         acc.virtual_config.dwords.insert("0001".into(), 2560);
         acc.virtual_config.dwords.insert("0007".into(), 0);
@@ -653,12 +670,21 @@ ah_server = "Asura"
         assert!(cfg.settings.auto_update_hooks);
 
         cfg.settings.eco_policy.zone_fps_cap = None;
+        cfg.settings.hotkeys.cycle_next = None;
+        cfg.settings.hotkeys.auto_tile = None;
         let toml_text = toml::to_string_pretty(&cfg).unwrap();
         let reloaded: LauncherConfig = toml::from_str(&toml_text).unwrap();
         assert_eq!(
             reloaded.settings.eco_policy.zone_fps_cap, None,
             "zone_fps_cap = None must persist as 0 in TOML instead of reverting to Some(60)"
         );
+        assert_eq!(
+            reloaded.settings.hotkeys.cycle_next, None,
+            "cleared global hotkey must stay None after full LauncherConfig TOML roundtrip"
+        );
+        assert_eq!(reloaded.settings.hotkeys.auto_tile, None);
+        assert!(reloaded.settings.hotkeys.cycle_prev.is_some());
+        assert!(reloaded.settings.hotkeys.toggle_eco.is_some());
     }
 
     #[test]

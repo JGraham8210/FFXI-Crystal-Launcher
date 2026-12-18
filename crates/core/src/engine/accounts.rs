@@ -149,6 +149,28 @@ impl Engine {
         }
     }
 
+    pub(super) fn sign_out_idle_host_for_index(&mut self, idx: usize) {
+        let Some(acc) = self.config.accounts.get(idx) else {
+            return;
+        };
+        let is_idle_host = self.sessions.get(&acc.id).is_some_and(|s| {
+            !s.is_live_game()
+                && (s.signed_in
+                    || s.parked
+                    || s.pre_signing_in
+                    || matches!(s.lamp, AccountLamp::SignedIn | AccountLamp::Code))
+        });
+        let has_queued_presign = self.pending_presigns.iter().any(|p| p.idx == idx)
+            || self
+                .deferred_totp_launches
+                .iter()
+                .any(|d| d.account_id == acc.id && !d.start_game);
+        if is_idle_host || has_queued_presign {
+            self.sign_out_index(idx);
+            self.sync_live_sessions_file();
+        }
+    }
+
     pub(super) fn update_account_identity(
         &mut self,
         idx: usize,
@@ -158,7 +180,11 @@ impl Engine {
         target: ServerTarget,
     ) {
         let privacy_on = self.config.settings.privacy_mode;
+        let mut identity_changed = false;
         if let Some(acc) = self.config.accounts.get_mut(idx) {
+            let old_pol_id = acc.pol_id.clone();
+            let old_install_id = acc.install_id.clone();
+            let old_target = acc.target.clone();
             let masked_name = format!("Account {}", idx + 1);
             let trimmed_name = name.trim();
             if !trimmed_name.is_empty()
@@ -256,6 +282,9 @@ impl Engine {
                 (other, _) => other,
             };
             acc.target = next_target;
+            identity_changed = acc.pol_id != old_pol_id
+                || acc.install_id != old_install_id
+                || acc.target != old_target;
             self.logs.info(
                 "accounts",
                 format!("Updated profile '{}' ({})", acc.name, acc.target.short_name()),
@@ -266,6 +295,9 @@ impl Engine {
             );
             self.revalidate_social_account_id();
             self.save_config();
+        }
+        if identity_changed {
+            self.sign_out_idle_host_for_index(idx);
         }
     }
 
@@ -305,7 +337,8 @@ impl Engine {
         }
         // Smart merge: preserve existing vaulted secrets when a form field is left blank.
         // Explicit empty string (`Some("")`) clears TOTP, while `None` preserves it.
-        let mut merged = self.vault.get(&id).cloned().unwrap_or_default();
+        let prev = self.vault.get(&id).cloned();
+        let mut merged = prev.clone().unwrap_or_default();
         if !creds.se_id.trim().is_empty() {
             merged.se_id = creds.se_id.trim().to_string();
         }
@@ -335,6 +368,7 @@ impl Engine {
             }
             crate::util::zeroize_string(&mut secret);
         }
+        let creds_changed = prev.as_ref() != Some(&merged);
         if self.vault.access_error.is_some() {
             self.vault.set_temporary(id, merged);
             self.logs.warn(
@@ -360,6 +394,9 @@ impl Engine {
                     );
                 }
             }
+        }
+        if creds_changed {
+            self.sign_out_idle_host_for_index(idx);
         }
     }
 

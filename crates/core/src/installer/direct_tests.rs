@@ -445,6 +445,13 @@ use crate::util::TestDir;
         assert!(validate_direct_install_spec(&good_spec, false).is_ok());
         assert!(is_allowed_elevated_job_file(
             std::path::Path::new(
+                r"C:\Users\alice\AppData\Local\Crystal Launcher\install-jobs\direct-prog-deadbeef.json"
+            ),
+            "direct-prog-",
+            ".json",
+        ));
+        assert!(!is_allowed_elevated_job_file(
+            std::path::Path::new(
                 r"C:\Users\alice\AppData\Roaming\CrystalLauncher\install-jobs\direct-prog-deadbeef.json"
             ),
             "direct-prog-",
@@ -477,5 +484,88 @@ use crate::util::TestDir;
         bad_elev_target.progress_file = None;
         bad_elev_target.cancel_file = None;
         assert!(validate_direct_install_spec(&bad_elev_target, true).is_err());
+    }
+
+    #[test]
+    fn b5_installer_regions_compatdata_win32_arch_and_interface_fallback() {
+        use super::direct_cli::{default_direct_install_dirs, region_install_subdir};
+        use super::direct_reg::{
+            is_wine_system_reg_win32, parse_existing_wine_system_reg,
+            render_wine_reg_text_filtered_arch,
+        };
+
+        assert_eq!(region_install_subdir(Region::Us), "SquareEnix");
+        assert_eq!(region_install_subdir(Region::Jp), "SQUARE");
+        assert_eq!(region_install_subdir(Region::Eu), "SquareEnixEU");
+
+        #[cfg(target_os = "windows")]
+        {
+            let (us_pol, _, _) = default_direct_install_dirs(Region::Us, None).unwrap();
+            let (jp_pol, _, _) = default_direct_install_dirs(Region::Jp, None).unwrap();
+            let (eu_pol, _, _) = default_direct_install_dirs(Region::Eu, None).unwrap();
+            assert!(us_pol.to_string_lossy().contains(r"PlayOnline\SquareEnix\"));
+            assert!(jp_pol.to_string_lossy().contains(r"PlayOnline\SQUARE\"));
+            assert!(eu_pol.to_string_lossy().contains(r"PlayOnline\SquareEnixEU\"));
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let tmp = TestDir::new("b5-compatdata");
+            let compat = tmp.join("compatdata/230330");
+            std::fs::create_dir_all(compat.join("pfx/drive_c")).unwrap();
+            let (pol_dir, ffxi_dir, prefix) =
+                default_direct_install_dirs(Region::Us, Some(&compat.to_string_lossy())).unwrap();
+            assert_eq!(prefix.as_deref(), Some(compat.as_path()));
+            assert!(
+                pol_dir.starts_with(compat.join("pfx/drive_c")),
+                "Steam compatdata install must target pfx/drive_c, got {}",
+                pol_dir.display()
+            );
+            assert!(ffxi_dir.starts_with(compat.join("pfx/drive_c")));
+
+            let (jp_pol, _, _) =
+                default_direct_install_dirs(Region::Jp, Some(&compat.to_string_lossy())).unwrap();
+            let (eu_pol, _, _) =
+                default_direct_install_dirs(Region::Eu, Some(&compat.to_string_lossy())).unwrap();
+            assert!(jp_pol.to_string_lossy().contains("PlayOnline/SQUARE/"));
+            assert!(eu_pol.to_string_lossy().contains("PlayOnline/SquareEnixEU/"));
+        }
+
+        // `#arch=win32` detection and omission of `Wow6432Node`.
+        assert!(is_wine_system_reg_win32("WINE REGISTRY Version 2\n#arch=win32\n"));
+        assert!(!is_wine_system_reg_win32("WINE REGISTRY Version 2\n#arch=win64\n"));
+
+        let inst = crate::config::Installation {
+            id: "us".into(),
+            name: "Retail US".into(),
+            region: Region::Us,
+            ffxi_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI".into(),
+            pol_dir: r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer".into(),
+            patch_locked: false,
+            wrapper: crystal_ipc::GraphicsWrapper::Native,
+            wine_prefix: None,
+            proton_path: None,
+        };
+        let plan = super::direct_reg::build_repair_registration_plan(&inst);
+        assert_eq!(plan.interface_value("1000"), Some("001b1394"));
+
+        let reg64 = render_wine_reg_text_filtered_arch(&plan, None, false).unwrap();
+        let reg32 = render_wine_reg_text_filtered_arch(&plan, None, true).unwrap();
+        assert!(reg64.contains("SOFTWARE\\Wow6432Node\\PlayOnlineUS"));
+        assert!(!reg32.contains("Wow6432Node"));
+        assert!(reg32.contains("[HKEY_LOCAL_MACHINE\\SOFTWARE\\PlayOnlineUS\\Interface]"));
+
+        // Non-UTF-8 Shift-JIS bytes decoded lossily still preserve `overwrite: false` values.
+        let mut raw_sys_reg = Vec::new();
+        raw_sys_reg.extend_from_slice(b"WINE REGISTRY Version 2\n#arch=win64\n[Software\\\\Legacy]\n\"SJIS\"=\"");
+        raw_sys_reg.extend_from_slice(&[0x82, 0xA0, 0xFF]);
+        raw_sys_reg.extend_from_slice(
+            b"\"\n[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\Square\\\\FinalFantasyXI]\n\"0001\"=dword:00000500\n",
+        );
+        let lossy = String::from_utf8_lossy(&raw_sys_reg);
+        let existing = parse_existing_wine_system_reg(&lossy);
+        assert!(existing.contains(&(
+            "hkey_local_machine\\software\\wow6432node\\playonlineus\\square\\finalfantasyxi".into(),
+            "0001".into()
+        )));
     }
 

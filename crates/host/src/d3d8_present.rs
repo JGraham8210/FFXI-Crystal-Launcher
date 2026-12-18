@@ -2,10 +2,10 @@
 //! cutscene/zone/FPS probes, 3D-only anisotropic filtering, and ultrawide projection scaling.
 
 use crate::d3d8::{
-    classify_coop_level_hr, classify_texture_stage_aniso, gfx_state, is_2d_ui_vertex_shader,
-    scale_ultrawide_projection, should_virtualize_hr, DeviceLostGuard, FrameRateDivisorTracker,
-    GfxRuntimeState, D3DTEXF_ANISOTROPIC, D3DTEXF_LINEAR, D3DTS_PROJECTION,
-    D3DTSS_MAXANISOTROPY, D3DTSS_MINFILTER, D3D_OK, S_PRESENT_MODE_CHANGED,
+    classify_coop_level_hr, classify_texture_stage_aniso, effective_skip_gpu_draw, gfx_state,
+    is_2d_ui_vertex_shader, scale_ultrawide_projection, should_virtualize_hr, DeviceLostGuard,
+    FrameRateDivisorTracker, GfxRuntimeState, D3DTEXF_ANISOTROPIC, D3DTEXF_LINEAR,
+    D3DTS_PROJECTION, D3DTSS_MAXANISOTROPY, D3DTSS_MINFILTER, D3D_OK, S_PRESENT_MODE_CHANGED,
 };
 use crate::d3d8_hooks::{
     read_usize_at, readable, CUR_FRAME_ALLOW_BLACK, CUR_FRAME_PRESENT_SKIP,
@@ -25,7 +25,8 @@ use std::sync::Mutex;
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible,
+    BringWindowToTop, GetForegroundWindow, GetWindowTextW, IsIconic, IsWindowVisible,
+    SetForegroundWindow,
 };
 
 const D3DCLEAR_TARGET: u32 = 0x0000_0001;
@@ -119,7 +120,7 @@ pub(crate) fn reset_present_state() {
 
 #[inline(always)]
 pub(crate) fn frame_skip_active() -> bool {
-    FAST_FRAME_SKIP.load(Ordering::Relaxed) || DEVICE_LOST_VIRTUALIZED.load(Ordering::Relaxed)
+    FAST_FRAME_SKIP.load(Ordering::Relaxed)
 }
 
 unsafe fn poll_ffxi_game_context(state: &GfxRuntimeState) {
@@ -201,11 +202,12 @@ fn handle_present_hr(real_hr: i32, state: Option<&GfxRuntimeState>) -> i32 {
     if !should_virtualize_hr(real_hr) {
         return real_hr;
     }
+    let passthrough = state.is_some_and(GfxRuntimeState::is_passthrough_only);
     let masked = DEVICE_LOST_GUARD
         .lock()
         .map_or(D3D_OK, |mut guard| guard.on_present(real_hr, monotonic_now_ms()));
     DEVICE_LOST_VIRTUALIZED.store(true, Ordering::Release);
-    FAST_FRAME_SKIP.store(true, Ordering::Relaxed);
+    FAST_FRAME_SKIP.store(effective_skip_gpu_draw(passthrough, true, false), Ordering::Relaxed);
     FAST_ALLOW_BLACK_CLEAR.store(false, Ordering::Relaxed);
     if let Some(s) = state {
         s.set_device_lost_virtualized(true);
@@ -271,8 +273,11 @@ pub(crate) unsafe extern "system" fn hook_test_cooperative_level(this: *mut c_vo
         }
         if let Some(state) = gfx_state() {
             state.set_device_lost_virtualized(action.virtualized);
-            let skip = action.virtualized
-                || (!state.is_passthrough_only() && state.eco.should_skip_gpu_draw());
+            let skip = effective_skip_gpu_draw(
+                state.is_passthrough_only(),
+                action.virtualized,
+                state.eco.should_skip_gpu_draw(),
+            );
             FAST_FRAME_SKIP.store(skip, Ordering::Relaxed);
         } else {
             FAST_FRAME_SKIP.store(action.virtualized, Ordering::Relaxed);
@@ -330,8 +335,11 @@ pub(crate) unsafe extern "system" fn hook_present(
         let passthrough = state.is_passthrough_only();
         let dev_lost_before = DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
         let inner_hooked = !passthrough && state.is_inner_real_hooked();
-        let cur_skip_gpu =
-            dev_lost_before || (!passthrough && FAST_FRAME_SKIP.load(Ordering::Relaxed));
+        let cur_skip_gpu = effective_skip_gpu_draw(
+            passthrough,
+            dev_lost_before,
+            FAST_FRAME_SKIP.load(Ordering::Relaxed),
+        );
         let cur_allow_black =
             !dev_lost_before && !passthrough && FAST_ALLOW_BLACK_CLEAR.load(Ordering::Relaxed);
 
@@ -372,16 +380,22 @@ pub(crate) unsafe extern "system" fn hook_present(
         let hwnd = state.game_hwnd.load(Ordering::Acquire) as HWND;
 
         if !hwnd.is_null() {
-            if !is_fast_full || frames == 1 || frames.is_multiple_of(15) {
-                let fg = GetForegroundWindow();
-                let visible = IsWindowVisible(hwnd) != 0;
-                let iconic = IsIconic(hwnd) != 0;
-                let focused = visible
-                    && !iconic
-                    && fg == hwnd
-                    && (!is_running_under_wine() || state.wm_focused());
-                state.eco.set_focused(focused);
+            if state.has_pending_foreground()
+                && IsWindowVisible(hwnd) != 0
+                && IsIconic(hwnd) == 0
+                && state.take_pending_foreground()
+            {
+                BringWindowToTop(hwnd);
+                let _ = SetForegroundWindow(hwnd);
             }
+            let fg = GetForegroundWindow();
+            let visible = IsWindowVisible(hwnd) != 0;
+            let iconic = IsIconic(hwnd) != 0;
+            let focused = visible
+                && !iconic
+                && fg == hwnd
+                && (!is_running_under_wine() || state.wm_focused());
+            state.eco.set_focused(focused);
             if !passthrough && state.eco.hover_to_peek_enabled() {
                 x86_window::poll_hover_to_peek(hwnd, state);
             } else if !passthrough {
@@ -423,8 +437,14 @@ pub(crate) unsafe extern "system" fn hook_present(
 
         let decision = state.eco.decide_next_frame();
         let dev_lost_now = DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);
-        FAST_FRAME_SKIP.store(decision.skip_gpu_draw || dev_lost_now, Ordering::Relaxed);
-        FAST_ALLOW_BLACK_CLEAR.store(!dev_lost_now && decision.allow_black_clear, Ordering::Relaxed);
+        FAST_FRAME_SKIP.store(
+            effective_skip_gpu_draw(passthrough, dev_lost_now, decision.skip_gpu_draw),
+            Ordering::Relaxed,
+        );
+        FAST_ALLOW_BLACK_CLEAR.store(
+            !passthrough && !dev_lost_now && decision.allow_black_clear,
+            Ordering::Relaxed,
+        );
         state.set_eco_state(decision.state);
         if dev_lost_now || !decision.skip_gpu_draw || !decision.allow_black_clear {
             state.reset_black_clear_budget();

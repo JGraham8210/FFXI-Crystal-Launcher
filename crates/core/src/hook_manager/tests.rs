@@ -492,3 +492,22 @@ fn edge_cases_self_closing_uppercase_autoload_missing_section_dup_keys_dll_ci_an
     let (_, _, _, a_items3, _) = scan_ashita_inventory(&adir, Some("bom.ini"));
     assert!(!a_items3.iter().find(|i| i.id == "sandbox").unwrap().enabled);
 }
+
+#[test]
+fn ashita_default_boot_ini_prefers_example_retail_over_privateserver() {
+    let dir = TestDir::new("hm-ashita-retail-ini");
+    fs::create_dir_all(dir.join("config/boot")).unwrap();
+    fs::write(dir.join("config/boot/example-privateserver.ini"), "[ashita.boot]\nscript = priv.txt\n").unwrap();
+    fs::write(dir.join("config/boot/example-retail.ini"), "[ashita.boot]\nscript = retail.txt\n").unwrap();
+    fs::write(dir.join("config/boot/example.ini"), "[ashita.boot]\nscript = default.txt\n").unwrap();
+
+    let (_, active, script, _, _) = scan_ashita_inventory(&dir, None);
+    assert_eq!(active, "example-retail.ini");
+    assert_eq!(script, "retail.txt");
+
+    // Non-example user INI still takes priority over example-retail.ini.
+    fs::write(dir.join("config/boot/custom.ini"), "[ashita.boot]\nscript = custom.txt\n").unwrap();
+    let (_, active2, script2, _, _) = scan_ashita_inventory(&dir, None);
+    assert_eq!(active2, "custom.ini");
+    assert_eq!(script2, "custom.txt");
+}

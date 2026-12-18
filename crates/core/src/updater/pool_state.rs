@@ -337,6 +337,7 @@ impl<F: FnMut(usize, usize, u64, u64, u64, &str)> SpeedTracker<F> {
 }
 
 pub(super) struct SharedPool<F> {
+    pub(super) root: PathBuf,
     pub(super) scheduler: Mutex<ChunkScheduler>,
     pub(super) sched_cv: Condvar,
     pub(super) aborted: AtomicBool,

@@ -18,8 +18,9 @@ pub(crate) use fs::{
     canonicalize_with_tail, canonicalize_with_tail_no_symlink, copy_file_atomic_retry,
     copy_tree_with, create_dirs_confined, find_case_insensitive_entry, is_dir_writable,
     is_real_dir, is_real_file, join_case_insensitive, probe_dir_writable,
-    reject_ancestor_symlinks, reject_if_symlink, reject_symlinks_in_tree, rename_with_retry,
-    split_safe_rel_path, write_all_at, ScratchDir, TreeCopyAction, TreeCopyOpts,
+    reject_ancestor_symlinks, reject_if_symlink, reject_symlink_ancestors_in_root,
+    reject_symlinks_in_tree, rename_with_retry, split_safe_rel_path, write_all_at, ScratchDir,
+    TreeCopyAction, TreeCopyOpts,
 };
 #[cfg(any(windows, test))]
 pub(crate) use tools_pe::quote_win32_arg;
@@ -29,7 +30,8 @@ pub(crate) use tools_pe::{
 };
 pub(crate) use tools_pe::{
     find_on_path, inspect_pe32_file, is_valid_pe, parse_pe32_header, pe32_export_names,
-    pe32_imports_dll_symbol, system_curl, system_curl_supports_http2, system_tar,
+    pe32_export_names_from_file, pe32_imports_dll_symbol, system_curl, system_curl_supports_http2,
+    system_tar,
 };
 #[cfg(test)]
 pub(crate) use tools_pe::parse_curl_version_supports_http2;

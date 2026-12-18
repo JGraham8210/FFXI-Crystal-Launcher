@@ -22,7 +22,7 @@ use crate::windower_mmf::win32::WindowerMmfGuard;
 use crystal_ipc::{GraphicsWrapper, HookLayer, LaunchSpec, LogLevel, RuntimeStage};
 use std::ffi::c_void;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::FreeLibrary;
 use windows_sys::Win32::System::Com::CoFreeUnusedLibraries;
@@ -312,21 +312,34 @@ pub(crate) unsafe fn run_single_game<FLog>(
     spec: &LaunchSpec,
     pol_session: &mut PolCoreSession,
     gfx: &Arc<GfxRuntimeState>,
+    keep_signed_in: &Arc<AtomicBool>,
+    shutdown_requested: &Arc<AtomicBool>,
     emit_log: &mut FLog,
     emit_stage: &Arc<dyn Fn(RuntimeStage) + Send + Sync>,
 ) -> Result<GameExitStatus, String>
 where
     FLog: FnMut(LogLevel, &str, String),
 {
-    struct ModuleCleanup {
+    struct ModuleCleanup<'a> {
         h_main: *mut c_void,
         h_ffxi: *mut c_void,
+        is_private: bool,
+        keep_signed_in: &'a AtomicBool,
+        shutdown_requested: &'a AtomicBool,
+        exited_with_error: bool,
     }
-    impl Drop for ModuleCleanup {
+    impl Drop for ModuleCleanup<'_> {
         fn drop(&mut self) {
             PRELOADED_FFXI_MAIN.store(0, Ordering::SeqCst);
             ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
             crate::crash::clear_child_unhandled_filter();
+            let will_stay_alive = !self.shutdown_requested.load(Ordering::Acquire)
+                && !self.exited_with_error
+                && !self.is_private
+                && self.keep_signed_in.load(Ordering::Acquire);
+            if !will_stay_alive {
+                return;
+            }
             unsafe {
                 if !self.h_main.is_null() {
                     evict_unloaded_module(self.h_main);
@@ -346,6 +359,8 @@ where
     let pol_dir = Path::new(&spec.virtual_config.pol_dir);
 
     unsafe {
+        crate::crash::set_shutdown_teardown(false);
+        crate::crash::reset_wm_close_watchdog();
         let _timer_guard = crate::enable_high_res_timer();
         let _exec_state_guard = ExecutionStateGuard::acquire();
         let _screensaver_guard = ScreensaverGuard::acquire();
@@ -361,6 +376,10 @@ where
         let mut cleanup = ModuleCleanup {
             h_main: std::ptr::null_mut(),
             h_ffxi,
+            is_private: spec.target.is_private(),
+            keep_signed_in: keep_signed_in.as_ref(),
+            shutdown_requested: shutdown_requested.as_ref(),
+            exited_with_error: true,
         };
         if try_claim_hooked_module(h_ffxi) {
             install_module_hooks(h_ffxi);
@@ -483,6 +502,7 @@ where
         let (pol_exit_code, pol_exit_msg) = pol_session.exit_status();
         let frames = gfx.frame_count.load(Ordering::Relaxed);
         let is_error_exit = !pol_exit_msg.is_empty() || !matches!(pol_exit_code, 0 | -14 | -15);
+        cleanup.exited_with_error = is_error_exit;
 
         emit_log(
             if is_error_exit { LogLevel::Warn } else { LogLevel::Info },

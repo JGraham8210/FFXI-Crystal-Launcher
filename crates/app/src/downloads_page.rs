@@ -15,6 +15,41 @@ use crystal_ipc::Region;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrimaryUpdateAction {
+    None,
+    CheckRetailUpdates,
+    UpdateInstall,
+}
+
+fn resolve_primary_update_action(
+    has_primary_retail: bool,
+    ffxi_installed: bool,
+    any_needs_upd: bool,
+    update_job_active: bool,
+    status: &InstallUpdateStatus,
+) -> PrimaryUpdateAction {
+    if !has_primary_retail
+        || !ffxi_installed
+        || update_job_active
+        || matches!(status, InstallUpdateStatus::Checking)
+    {
+        return PrimaryUpdateAction::None;
+    }
+    if any_needs_upd {
+        return PrimaryUpdateAction::UpdateInstall;
+    }
+    match status {
+        InstallUpdateStatus::UpdateAvailable { .. } | InstallUpdateStatus::Error(_) => {
+            PrimaryUpdateAction::UpdateInstall
+        }
+        InstallUpdateStatus::Unknown => PrimaryUpdateAction::CheckRetailUpdates,
+        InstallUpdateStatus::Checking | InstallUpdateStatus::UpToDate { .. } => {
+            PrimaryUpdateAction::None
+        }
+    }
+}
+
 /// Two-column Downloads workspace with installer, updates, and verification controls.
 pub fn render_downloads_page(
     snap: &AppSnapshot,
@@ -62,7 +97,9 @@ pub fn render_downloads_page(
         && matches!(primary_status, InstallUpdateStatus::UpdateAvailable { ffxi_needs_update: true, .. });
     let pol_needs_upd = pol_installed
         && matches!(primary_status, InstallUpdateStatus::UpdateAvailable { pol_needs_update: true, .. });
-    let any_needs_upd = ffxi_installed
+    let has_primary_retail = primary_retail.is_some();
+    let any_needs_upd = has_primary_retail
+        && ffxi_installed
         && (primary_status.needs_update() || ffxi_ver.is_none() || (pol_installed && pol_ver.is_none()));
     let pol_dir_label = primary_any.map(|i| i.pol_dir.as_str()).filter(|s| !s.is_empty()).map(|s| redact_user_path(s, privacy_on)).unwrap_or_else(|| t("Not detected").into());
     let game_dir_label = primary_any.map(|i| i.ffxi_dir.as_str()).filter(|s| !s.is_empty()).map(|s| redact_user_path(s, privacy_on)).unwrap_or_else(|| t("Not selected").into());
@@ -219,23 +256,36 @@ pub fn render_downloads_page(
                         )
                         .child({
                             let rid = first_retail_id.clone();
-                            let ffxi_ok = ffxi_installed && primary_status.is_up_to_date() && !ffxi_needs_upd;
-                            let status_badge = t(if primary_retail.is_none() {
+                            let update_job_active = job.is_some_and(|j| j.active);
+                            let is_checking = matches!(primary_status, InstallUpdateStatus::Checking);
+                            let primary_action = resolve_primary_update_action(
+                                has_primary_retail,
+                                ffxi_installed,
+                                any_needs_upd,
+                                update_job_active,
+                                &primary_status,
+                            );
+                            let show_primary_pill = any_needs_upd && !is_checking && !update_job_active;
+                            let ffxi_ok = has_primary_retail && ffxi_installed && primary_status.is_up_to_date() && !ffxi_needs_upd;
+                            let status_badge = t(if !has_primary_retail {
                                 if snap.installations.is_empty() { "Not installed" } else { "Patch-locked" }
                             } else if !ffxi_installed {
                                 "Not installed"
+                            } else if is_checking {
+                                "Checking…"
                             } else if any_needs_upd {
                                 "Update now"
                             } else {
                                 match &primary_status {
-                                    InstallUpdateStatus::Checking => "Checking…",
                                     InstallUpdateStatus::UpToDate { .. } => "Up to date",
                                     InstallUpdateStatus::Error(_) => "Retry update",
                                     _ => "Check now",
                                 }
                             });
-                            let status_sub = t(if primary_retail.is_some() && !ffxi_installed {
+                            let status_sub = t(if has_primary_retail && !ffxi_installed {
                                 "Run Install PlayOnline and FFXI below, or click Browse… beside Game folder"
+                            } else if !has_primary_retail && !snap.installations.is_empty() {
+                                "Patch-locked (Private Servers)"
                             } else {
                                 match &primary_status {
                                     InstallUpdateStatus::UpToDate { .. } => "Latest official version · Click Check files to verify",
@@ -271,18 +321,26 @@ pub fn render_downloads_page(
                                         .child(
                                             bold_txt(
                                                 13.0,
-                                                if primary_retail.is_none() || !ffxi_installed { theme.warn } else if any_needs_upd { theme.ice_ink } else if ffxi_ok { theme.ok } else { theme.ice },
+                                                if !has_primary_retail || !ffxi_installed { theme.warn } else if show_primary_pill { theme.ice_ink } else if ffxi_ok { theme.ok } else { theme.ice },
                                                 status_badge,
                                             )
                                             .id("dl-update-primary")
-                                            .px(if any_needs_upd { px(10.0) } else { px(0.0) })
-                                            .py(if any_needs_upd { px(5.0) } else { px(0.0) })
+                                            .px(if show_primary_pill { px(10.0) } else { px(0.0) })
+                                            .py(if show_primary_pill { px(5.0) } else { px(0.0) })
                                             .rounded(px(7.0))
-                                            .when(any_needs_upd, |b| b.bg(theme.ice))
-                                            .when(ffxi_installed, |el| {
+                                            .when(show_primary_pill, |b| b.bg(theme.ice))
+                                            .when(primary_action != PrimaryUpdateAction::None, |el| {
                                                 el.hover(|s| s.opacity(0.88)).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
-                                                    if let Some(ref id) = rid {
-                                                        this.dispatch(EngineAction::UpdateInstall { install_id: id.clone(), launch_after: Vec::new() }, cx);
+                                                    match primary_action {
+                                                        PrimaryUpdateAction::CheckRetailUpdates => {
+                                                            this.dispatch(EngineAction::CheckRetailUpdates, cx);
+                                                        }
+                                                        PrimaryUpdateAction::UpdateInstall => {
+                                                            if let Some(ref id) = rid {
+                                                                this.dispatch(EngineAction::UpdateInstall { install_id: id.clone(), launch_after: Vec::new() }, cx);
+                                                            }
+                                                        }
+                                                        PrimaryUpdateAction::None => {}
                                                     }
                                                 }))
                                             }),
@@ -790,4 +848,67 @@ fn install_step_row(
                 ),
         )
         .child(action_btn(btn_id, btn_label.into(), false, theme, on_click).flex_shrink_0().whitespace_nowrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[core::prelude::v1::test]
+    fn primary_update_action_gates_patch_locked_checking_unknown_and_up_to_date() {
+        // Patch-locked / missing retail install is never clickable.
+        assert_eq!(
+            resolve_primary_update_action(false, true, false, false, &InstallUpdateStatus::Unknown),
+            PrimaryUpdateAction::None
+        );
+        // Missing game directory is never clickable.
+        assert_eq!(
+            resolve_primary_update_action(true, false, true, false, &InstallUpdateStatus::Unknown),
+            PrimaryUpdateAction::None
+        );
+        // Active update job suppresses clicks.
+        assert_eq!(
+            resolve_primary_update_action(true, true, true, true, &InstallUpdateStatus::Unknown),
+            PrimaryUpdateAction::None
+        );
+        // Checking status is a no-op even when unpatched (`any_needs_upd == true`).
+        assert_eq!(
+            resolve_primary_update_action(true, true, true, false, &InstallUpdateStatus::Checking),
+            PrimaryUpdateAction::None
+        );
+        // Retail install with Unknown status and versions present dispatches CheckRetailUpdates.
+        assert_eq!(
+            resolve_primary_update_action(true, true, false, false, &InstallUpdateStatus::Unknown),
+            PrimaryUpdateAction::CheckRetailUpdates
+        );
+        // Retail install that is UpToDate is not clickable.
+        assert_eq!(
+            resolve_primary_update_action(
+                true,
+                true,
+                false,
+                false,
+                &InstallUpdateStatus::UpToDate {
+                    pol_ver: "20261022_0".into(),
+                    ffxi_ver: "30261102_1".into(),
+                }
+            ),
+            PrimaryUpdateAction::None
+        );
+        // Retail install needing update or retrying error dispatches UpdateInstall.
+        assert_eq!(
+            resolve_primary_update_action(true, true, true, false, &InstallUpdateStatus::Unknown),
+            PrimaryUpdateAction::UpdateInstall
+        );
+        assert_eq!(
+            resolve_primary_update_action(
+                true,
+                true,
+                false,
+                false,
+                &InstallUpdateStatus::Error("timeout".into())
+            ),
+            PrimaryUpdateAction::UpdateInstall
+        );
+    }
 }

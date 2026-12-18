@@ -11,7 +11,9 @@ use super::direct_cli::{write_progress_step, DirectInstallSpec};
 use super::direct_install::{
     plan_msi_vs_polp, precreate_confined_target_dirs, DirectExtractOutput,
 };
-use super::direct_pipelines::{is_safe_single_filename, map_polp_err, merge_sibling_results};
+use super::direct_pipelines::{
+    is_safe_single_filename, map_polp_err, merge_sibling_results, DoneGuard, DoneSignal,
+};
 use super::fxpk_tar::{stream_fxpk_to_sink, FxpkByteSource, MultiPartReader, OfficialManifest};
 use super::http_fxpk_stream::HttpFxpkStreamReader;
 use super::msi_cfb::{MsiDatabase, ParsedMsiPackage};
@@ -74,10 +76,10 @@ impl DirectInstallTarSink<'_> {
 
     fn ensure_stage_dir(&mut self) -> Result<&Path, InstallerError> {
         if !self.stage_created {
-            crate::util::reject_ancestor_symlinks(&self.stage_dir)
-                .map_err(|e| InstallerError::Extract(e.to_string()))?;
             #[cfg(target_os = "windows")]
             {
+                crate::util::reject_ancestor_symlinks(&self.stage_dir)
+                    .map_err(|e| InstallerError::Extract(e.to_string()))?;
                 fs::create_dir(&self.stage_dir)?;
                 reject_if_symlink(&self.stage_dir)
                     .map_err(|e| InstallerError::Extract(e.to_string()))?;
@@ -105,6 +107,13 @@ impl DirectInstallTarSink<'_> {
             }
             #[cfg(not(target_os = "windows"))]
             {
+                if let Some(parent) = self.stage_dir.parent() {
+                    fs::create_dir_all(parent)?;
+                    reject_if_symlink(parent)
+                        .map_err(|e| InstallerError::Extract(e.to_string()))?;
+                }
+                reject_if_symlink(&self.stage_dir)
+                    .map_err(|e| InstallerError::Extract(e.to_string()))?;
                 let _ = fs::remove_dir_all(&self.stage_dir);
                 fs::create_dir_all(&self.stage_dir)?;
                 reject_if_symlink(&self.stage_dir)
@@ -456,13 +465,20 @@ where
         dx_dir_out: None,
     };
 
+    let polp_done = DoneSignal::new();
     let (stream_res, pool_res, polp_res) = std::thread::scope(|scope| {
         let abort_p = Arc::clone(&shared_abort);
+        let polp_done_ref = &polp_done;
         let h_polp = scope.spawn(move || -> Result<(bool, bool, usize), InstallerError> {
+            let _done_guard = DoneGuard(polp_done_ref);
             let mut applied = 0usize;
             let mut pol_ok = false;
             let mut ffxi_ok = false;
             while let Ok((is_viewer, indices)) = polp_rx.recv() {
+                if cancel.load(Ordering::Relaxed) || abort_p.load(Ordering::Relaxed) {
+                    abort_p.store(true, Ordering::Relaxed);
+                    return Err(InstallerError::Cancelled);
+                }
                 let snap = if is_viewer { pol_snap } else { ffxi_snap };
                 let Some(s) = snap else { continue };
                 match run_polp_direct_work(s, &indices, &abort_p, |_, _, _, _, _, _| {
@@ -576,6 +592,7 @@ where
         if pool_res.is_err() {
             abort_s.store(true, Ordering::Relaxed);
         }
+        polp_done.wait_forwarding_cancel(cancel, &abort_s);
         let polp_res = h_polp
             .join()
             .unwrap_or_else(|_| Err(InstallerError::Network("POLP worker panicked".into())));

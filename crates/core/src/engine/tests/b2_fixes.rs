@@ -424,6 +424,7 @@ fn multi_install_update_gating_queues_all_installs_and_chains_second_install() {
         install_id: "inst-a".into(),
         install_name: "Retail US".into(),
         active: true,
+        is_verify: false,
         step: "Updating…".into(),
         current_file: String::new(),
         checked: 0,

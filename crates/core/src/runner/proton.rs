@@ -92,8 +92,48 @@ fn current_effective_uid() -> Option<u32> {
     None
 }
 
+#[cfg(unix)]
+fn current_effective_gid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata("/proc/self") {
+        return Some(meta.gid());
+    }
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("Gid:") {
+            let mut cols = rest.split_whitespace();
+            let _real = cols.next()?;
+            let eff = cols.next()?;
+            return eff.parse::<u32>().ok();
+        }
+    }
+    None
+}
+
+#[cfg(unix)]
+pub(super) fn is_trusted_proton_metadata(
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    euid: Option<u32>,
+    egid: Option<u32>,
+) -> bool {
+    if (mode & 0o002) != 0 {
+        return false;
+    }
+    let owner_ok = uid == 0 || Some(uid) == euid;
+    if !owner_ok {
+        return false;
+    }
+    if (mode & 0o020) != 0 && (uid == 0 || Some(gid) != egid) {
+        return false;
+    }
+    true
+}
+
 /// Verify that a candidate Proton directory (and its `proton` entrypoint script) is owned by
-/// `root` (`0`) or the current effective UID and is neither group- nor world-writable.
+/// `root` (`0`) or the current effective UID, is never world-writable (`0o002`), and is only
+/// group-writable (`0o020`) when owned by the current user with their own primary effective GID.
 fn is_trusted_proton_dir(dir: &Path) -> bool {
     let script = dir.join("proton");
     #[cfg(not(unix))]
@@ -118,12 +158,16 @@ fn is_trusted_proton_dir(dir: &Path) -> bool {
         ) else {
             return false;
         };
-        if (dir_meta.mode() & 0o022) != 0 || (script_meta.mode() & 0o022) != 0 {
-            return false;
-        }
         let euid = current_effective_uid();
-        let owner_ok = |uid: u32| uid == 0 || Some(uid) == euid;
-        owner_ok(dir_meta.uid()) && owner_ok(script_meta.uid())
+        let egid = current_effective_gid();
+        is_trusted_proton_metadata(dir_meta.mode(), dir_meta.uid(), dir_meta.gid(), euid, egid)
+            && is_trusted_proton_metadata(
+                script_meta.mode(),
+                script_meta.uid(),
+                script_meta.gid(),
+                euid,
+                egid,
+            )
     }
 }
 

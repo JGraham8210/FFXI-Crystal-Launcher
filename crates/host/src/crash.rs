@@ -30,10 +30,16 @@ use std::sync::OnceLock;
 pub const MAX_ROLLING_MINIDUMPS: usize = 5;
 
 static MINIDUMPS_ENABLED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_TEARDOWN: AtomicBool = AtomicBool::new(false);
+static KEEP_SIGNED_IN_HINT: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, target_arch = "x86"))]
+static WM_CLOSE_WATCHDOG_ARMED: AtomicBool = AtomicBool::new(false);
 static CRASH_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(windows)]
-type CrashCallback = Box<dyn Fn(String, Option<String>) + Send + Sync + 'static>;
+type CrashCallback = Box<dyn Fn(&str, Option<&str>) + Send + Sync + 'static>;
+#[cfg(windows)]
+type ShutdownFaultCallback = Box<dyn Fn(&str) + Send + Sync + 'static>;
 
 #[cfg(windows)]
 type FnUnhandledExceptionFilter = unsafe extern "system" fn(
@@ -43,11 +49,229 @@ type FnUnhandledExceptionFilter = unsafe extern "system" fn(
 #[cfg(windows)]
 static CRASH_CALLBACK: OnceLock<CrashCallback> = OnceLock::new();
 #[cfg(windows)]
+static SHUTDOWN_FAULT_CALLBACK: OnceLock<ShutdownFaultCallback> = OnceLock::new();
+#[cfg(windows)]
 static REPORTED: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static CHILD_UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, target_arch = "x86"))]
 static ORIG_SET_UNHANDLED_FILTER: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(any(test, windows))]
+const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+#[cfg(any(test, windows))]
+const EXCEPTION_EXECUTE_HANDLER: i32 = 1;
+#[cfg(any(test, windows))]
+const MSVC_CPP_EH_CODE: u32 = 0xE06D_7363;
+#[cfg(any(test, windows))]
+const STATUS_STACK_OVERFLOW: u32 = 0xC000_00FD;
+#[cfg(any(test, windows))]
+const STATUS_HEAP_CORRUPTION: u32 = 0xC000_0374;
+
+/// Fixed-capacity stack string builder implementing `fmt::Write` with zero heap allocation
+/// so crash/shutdown exception filters never acquire the process heap lock or `LdrpLoaderLock`.
+pub(crate) struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    pub const fn new() -> Self {
+        Self { buf: [0u8; N], len: 0 }
+    }
+
+    #[cfg(any(test, windows))]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).unwrap_or("")
+    }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+
+    pub fn push_str_trunc(&mut self, s: &str) {
+        self.push_str_trunc_reserved(s, 0);
+    }
+
+    fn push_str_trunc_reserved(&mut self, s: &str, reserve_tail: usize) {
+        let cap = N.saturating_sub(reserve_tail);
+        let avail = cap.saturating_sub(self.len);
+        if avail == 0 {
+            return;
+        }
+        let mut take = s.len().min(avail);
+        while take > 0 && !s.is_char_boundary(take) {
+            take -= 1;
+        }
+        self.buf[self.len..self.len + take].copy_from_slice(&s.as_bytes()[..take]);
+        self.len += take;
+    }
+
+    /// Append `s` escaped for a JSON string literal (without surrounding quotes), reserving
+    /// `reserve_tail` bytes so the caller's closing `"}` always fits and JSON stays valid.
+    pub fn push_json_escaped_reserved(&mut self, s: &str, reserve_tail: usize) {
+        let cap = N.saturating_sub(reserve_tail);
+        for ch in s.chars() {
+            let mut tmp = [0u8; 4];
+            let chunk: &str = match ch {
+                '"' => "\\\"",
+                '\\' => "\\\\",
+                '\n' => "\\n",
+                '\r' => "\\r",
+                '\t' => "\\t",
+                c if (c as u32) < 0x20 => " ",
+                c => c.encode_utf8(&mut tmp),
+            };
+            if self.len.saturating_add(chunk.len()) > cap {
+                break;
+            }
+            self.buf[self.len..self.len + chunk.len()].copy_from_slice(chunk.as_bytes());
+            self.len += chunk.len();
+        }
+    }
+}
+
+impl<const N: usize> std::fmt::Write for StackBuf<N> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.push_str_trunc(s);
+        Ok(())
+    }
+}
+
+/// True when the exception code indicates a compromised stack or process heap where heap
+/// allocation, `GetModuleHandleExA` (`LdrpLoaderLock`), or `MiniDumpWriteDump` could deadlock.
+#[cfg(any(test, windows))]
+pub(crate) const fn is_heap_or_stack_unsafe_exception(code: u32) -> bool {
+    matches!(code, STATUS_STACK_OVERFLOW | STATUS_HEAP_CORRUPTION)
+}
+
+/// Format a fatal fault code + instruction address into a fixed stack buffer with zero heap
+/// allocations and zero `GetModuleHandleExA` (`LdrpLoaderLock`) calls.
+#[cfg(any(test, windows))]
+pub(crate) fn format_stack_fault_summary(
+    buf: &mut StackBuf<256>,
+    code: u32,
+    addr: usize,
+    av_info: Option<(usize, usize)>,
+) {
+    use std::fmt::Write as _;
+    if code == 0 {
+        let _ = buf.write_str("exception (no record)");
+        return;
+    }
+    if code == STATUS_STACK_OVERFLOW {
+        let _ = write!(
+            buf,
+            "[Blame: Unknown] Unhandled STATUS_STACK_OVERFLOW (0x{code:08X}) at 0x{addr:08X}"
+        );
+        return;
+    }
+    if code == STATUS_HEAP_CORRUPTION {
+        let _ = write!(
+            buf,
+            "[Blame: Unknown] Unhandled STATUS_HEAP_CORRUPTION (0x{code:08X}) at 0x{addr:08X}"
+        );
+        return;
+    }
+    if let Some((op_code, target)) = av_info {
+        let op = match op_code {
+            0 => "read",
+            1 => "write",
+            8 => "exec",
+            _ => "access",
+        };
+        let _ = write!(buf, "0x{code:08X} at 0x{addr:08X} ({op} 0x{target:08X})");
+    } else {
+        let _ = write!(buf, "0x{code:08X} at 0x{addr:08X}");
+    }
+}
+
+/// Mark whether `pol.exe` is currently tearing down a live game session via graceful shutdown
+/// (`HostCommand::Shutdown`/`SignOut`, `WM_CLOSE`, or unreattached IPC EOF). Secondary plugin
+/// faults (e.g. Windower's `LuaCore.dll` worker thread racing `FFXiMain` heap decommit during
+/// D3D12 teardown) are logged as warnings and exited cleanly with code `0` without touching heap
+/// or `LdrpLoaderLock`, writing minidumps, or stalling in WER.
+pub fn set_shutdown_teardown(active: bool) {
+    SHUTDOWN_TEARDOWN.store(active, Ordering::Release);
+}
+
+/// Mirror the active `keep_signed_in` policy so `WM_CLOSE` knows whether `pol.exe` is exiting
+/// permanently (safe to arm a bounded fallback watchdog) or returning to `SignedIn` idle.
+pub fn set_keep_signed_in_hint(enabled: bool) {
+    KEEP_SIGNED_IN_HINT.store(enabled, Ordering::Release);
+}
+
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) fn reset_wm_close_watchdog() {
+    WM_CLOSE_WATCHDOG_ARMED.store(false, Ordering::Release);
+}
+
+/// Arm a bounded 6 s fallback watchdog when the user closes the FFXI window via `WM_CLOSE`
+/// (`X` / `Alt+F4`) and `Keep Signed In` is off, so a silent `_Thrd_join` teardown deadlock
+/// never leaves `pol.exe` hanging indefinitely.
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) fn arm_wm_close_fallback_watchdog() {
+    if KEEP_SIGNED_IN_HINT.load(Ordering::Acquire) {
+        return;
+    }
+    if WM_CLOSE_WATCHDOG_ARMED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("crystal-wmclose-watchdog".into())
+        .spawn(|| {
+            std::thread::sleep(std::time::Duration::from_secs(6));
+            if SHUTDOWN_TEARDOWN.load(Ordering::Acquire)
+                && !KEEP_SIGNED_IN_HINT.load(Ordering::Acquire)
+            {
+                if REPORTED
+                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+                {
+                    if let Some(cb) = SHUTDOWN_FAULT_CALLBACK.get() {
+                        cb("WM_CLOSE teardown timed out after 6s");
+                    }
+                } else {
+                    unsafe {
+                        windows_sys::Win32::System::Threading::Sleep(250);
+                    }
+                }
+                crate::com::force_exit();
+            }
+        });
+}
+
+#[cfg(test)]
+pub(crate) fn is_shutdown_teardown() -> bool {
+    SHUTDOWN_TEARDOWN.load(Ordering::Acquire)
+}
+
+/// Only chain a child DLL's `SetUnhandledExceptionFilter` for MSVC C++ exceptions (`0xE06D_7363`)
+/// when the filter address still resolves to a mapped module.
+#[cfg(any(test, windows))]
+pub(crate) const fn should_chain_child_filter(
+    exc_code: u32,
+    child_addr: usize,
+    our_addr: usize,
+    child_module_mapped: bool,
+) -> bool {
+    exc_code == MSVC_CPP_EH_CODE
+        && child_addr != 0
+        && child_addr != our_addr
+        && child_module_mapped
+}
+
+/// Normalize `EXCEPTION_CONTINUE_SEARCH` (`0`) to `EXCEPTION_EXECUTE_HANDLER` (`1`) so child
+/// exception filters (such as `FFXiMain!TopLevelExceptionFilter`) never stall crashes in
+/// `WerFault.exe`.
+#[cfg(any(test, windows))]
+pub(crate) const fn normalize_filter_disposition(raw: i32) -> i32 {
+    if raw == EXCEPTION_CONTINUE_SEARCH {
+        EXCEPTION_EXECUTE_HANDLER
+    } else {
+        raw
+    }
+}
 
 /// Summary of free 32-bit virtual address space at the time of a crash.
 #[cfg(any(test, windows))]
@@ -346,15 +570,18 @@ pub fn prune_old_minidumps(crash_dir: &Path, max_files: usize) {
     }
 }
 
-/// Install the process-wide unhandled exception filter receiving `(summary, optional_minidump_path)`.
-pub fn install_crash_handler_with_dump<F>(on_crash: F)
+/// Install the process-wide unhandled exception filter receiving `(summary, optional_minidump_path)`
+/// for live-session crashes and `summary` for suppressed shutdown-teardown faults.
+pub fn install_crash_handler_with_dump<F, G>(on_crash: F, on_shutdown_fault: G)
 where
-    F: Fn(String, Option<String>) + Send + Sync + 'static,
+    F: Fn(&str, Option<&str>) + Send + Sync + 'static,
+    G: Fn(&str) + Send + Sync + 'static,
 {
     #[cfg(windows)]
     unsafe {
         use windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter;
         let _ = CRASH_CALLBACK.set(Box::new(on_crash));
+        let _ = SHUTDOWN_FAULT_CALLBACK.set(Box::new(on_shutdown_fault));
         let prev = SetUnhandledExceptionFilter(Some(unhandled_filter));
         if let Some(prev_fn) = prev {
             let prev_addr = prev_fn as usize;
@@ -370,7 +597,7 @@ where
     }
     #[cfg(not(windows))]
     {
-        let _ = on_crash;
+        let _ = (on_crash, on_shutdown_fault);
     }
 }
 
@@ -388,6 +615,23 @@ unsafe fn install_filter_hook_with(
 #[cfg(all(windows, target_arch = "x86"))]
 pub(crate) fn clear_child_unhandled_filter() {
     CHILD_UNHANDLED_FILTER.store(0, Ordering::Release);
+}
+
+/// Clear `CHILD_UNHANDLED_FILTER` if its target module has just been unloaded via `FreeLibrary`.
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) unsafe fn clear_child_unhandled_filter_if_unmapped() {
+    let child_addr = CHILD_UNHANDLED_FILTER.load(Ordering::Acquire);
+    if child_addr == 0 {
+        return;
+    }
+    if unsafe { crate::win32_util::win::module_from_address(child_addr) }.is_null() {
+        let _ = CHILD_UNHANDLED_FILTER.compare_exchange(
+            child_addr,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
 }
 
 /// Hook `KERNEL32.dll` and `KERNELBASE.dll` `SetUnhandledExceptionFilter` in one loaded module so
@@ -798,35 +1042,50 @@ unsafe fn format_exception_summary(
 }
 
 #[cfg(windows)]
-fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) {
-    let exc_code = unsafe {
+unsafe fn extract_exception_basics(
+    info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+) -> (u32, usize, Option<(usize, usize)>) {
+    unsafe {
         if info.is_null() || (*info).ExceptionRecord.is_null() {
-            return;
+            return (0, 0, None);
         }
-        let code = (*(*info).ExceptionRecord).ExceptionCode as u32;
-        if !is_fatal_exception_code(code) {
-            return;
-        }
-        code
-    };
+        let rec = &*(*info).ExceptionRecord;
+        let code = rec.ExceptionCode as u32;
+        let addr = rec.ExceptionAddress as usize;
+        let av_info = if code == 0xC000_0005 && rec.NumberParameters >= 2 {
+            Some((rec.ExceptionInformation[0], rec.ExceptionInformation[1]))
+        } else {
+            None
+        };
+        (code, addr, av_info)
+    }
+}
+
+#[cfg(windows)]
+fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS) {
+    let (exc_code, exc_addr, av_info) = unsafe { extract_exception_basics(info) };
+    if exc_code == 0 || !is_fatal_exception_code(exc_code) {
+        return;
+    }
     if REPORTED
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
-        // On stack overflow (0xC00000FD) avoid calling into dbghelp.dll which needs substantial
-        // stack space and would double-fault before IPC notification is delivered.
-        let summary = if exc_code == 0xC000_00FD {
-            "[Blame: Unknown] Unhandled STATUS_STACK_OVERFLOW (0xC00000FD)".to_string()
+        // On stack overflow (0xC00000FD) or heap corruption (0xC0000374), format strictly into a
+        // fixed stack buffer without touching heap allocations, `GetModuleHandleExA`
+        // (`LdrpLoaderLock`), or `dbghelp.dll` so IPC reporting cannot deadlock or double-fault.
+        if is_heap_or_stack_unsafe_exception(exc_code) {
+            let mut stack_buf = StackBuf::<256>::new();
+            format_stack_fault_summary(&mut stack_buf, exc_code, exc_addr, av_info);
+            if let Some(cb) = CRASH_CALLBACK.get() {
+                cb(stack_buf.as_str(), None);
+            }
         } else {
-            unsafe { format_exception_summary(info) }
-        };
-        let dump_path = if exc_code == 0xC000_00FD {
-            None
-        } else {
-            unsafe { maybe_write_minidump(info) }
-        };
-        if let Some(cb) = CRASH_CALLBACK.get() {
-            cb(summary, dump_path);
+            let summary = unsafe { format_exception_summary(info) };
+            let dump_path = unsafe { maybe_write_minidump(info) };
+            if let Some(cb) = CRASH_CALLBACK.get() {
+                cb(&summary, dump_path.as_deref());
+            }
         }
     }
 }
@@ -835,16 +1094,46 @@ fn emit_once(info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPT
 unsafe extern "system" fn unhandled_filter(
     info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> i32 {
+    let (exc_code, exc_addr, av_info) = unsafe { extract_exception_basics(info) };
+
+    if SHUTDOWN_TEARDOWN.load(Ordering::Acquire) {
+        if exc_code == 0 || is_fatal_exception_code(exc_code) {
+            if REPORTED
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                let mut stack_buf = StackBuf::<256>::new();
+                format_stack_fault_summary(&mut stack_buf, exc_code, exc_addr, av_info);
+                if let Some(cb) = SHUTDOWN_FAULT_CALLBACK.get() {
+                    cb(stack_buf.as_str());
+                }
+            } else {
+                // Give the winning fault thread a short window to flush `Exited { code: 0 }` over
+                // IPC before terminating the process.
+                unsafe {
+                    windows_sys::Win32::System::Threading::Sleep(250);
+                }
+            }
+            crate::com::force_exit();
+        }
+        return EXCEPTION_EXECUTE_HANDLER;
+    }
+
     emit_once(info);
     let child_addr = CHILD_UNHANDLED_FILTER.load(Ordering::Acquire);
-    if child_addr != 0 && child_addr != unhandled_filter as *const () as usize {
-        unsafe {
-            let child_fn: FnUnhandledExceptionFilter = std::mem::transmute(child_addr);
-            return child_fn(info);
+    let our_addr = unhandled_filter as *const () as usize;
+    if exc_code == MSVC_CPP_EH_CODE && child_addr != 0 && child_addr != our_addr {
+        let mapped =
+            !unsafe { crate::win32_util::win::module_from_address(child_addr) }.is_null();
+        if should_chain_child_filter(exc_code, child_addr, our_addr, mapped) {
+            unsafe {
+                let child_fn: FnUnhandledExceptionFilter = std::mem::transmute(child_addr);
+                return normalize_filter_disposition(child_fn(info));
+            }
         }
     }
-    // EXCEPTION_EXECUTE_HANDLER (1) — exit after notifying supervisor.
-    1
+    // EXCEPTION_EXECUTE_HANDLER (1) — exit after notifying supervisor (never stall in WerFault.exe).
+    EXCEPTION_EXECUTE_HANDLER
 }
 
 #[cfg(test)]
@@ -862,6 +1151,44 @@ mod tests {
         assert!(!is_fatal_exception_code(0x4001_0006)); // DBG_PRINTEXCEPTION_C (OutputDebugStringA)
         assert!(!is_fatal_exception_code(0x8000_0001)); // STATUS_GUARD_PAGE_VIOLATION
         assert!(!is_fatal_exception_code(0x8000_0003)); // STATUS_BREAKPOINT
+    }
+
+    #[test]
+    fn child_filter_chaining_requires_cpp_eh_and_mapped_module_and_normalizes_zero() {
+        let our = 0x0040_1000;
+        let child = 0x1005_2000;
+        // Only chain for MSVC C++ EH (0xE06D7363) when child is distinct and mapped.
+        assert!(should_chain_child_filter(0xE06D_7363, child, our, true));
+        assert!(!should_chain_child_filter(0xC000_0005, child, our, true));
+        assert!(!should_chain_child_filter(0xE06D_7363, child, our, false));
+        assert!(!should_chain_child_filter(0xE06D_7363, 0, our, true));
+        assert!(!should_chain_child_filter(0xE06D_7363, our, our, true));
+
+        // Never return EXCEPTION_CONTINUE_SEARCH (0) to trigger WerFault.exe.
+        assert_eq!(normalize_filter_disposition(0), 1);
+        assert_eq!(normalize_filter_disposition(1), 1);
+        assert_eq!(normalize_filter_disposition(-1), -1);
+
+        set_shutdown_teardown(true);
+        assert!(is_shutdown_teardown());
+        set_shutdown_teardown(false);
+        assert!(!is_shutdown_teardown());
+
+        assert!(is_heap_or_stack_unsafe_exception(STATUS_HEAP_CORRUPTION));
+        assert!(is_heap_or_stack_unsafe_exception(STATUS_STACK_OVERFLOW));
+        assert!(!is_heap_or_stack_unsafe_exception(0xC000_0005));
+
+        let mut heap_buf = StackBuf::<256>::new();
+        format_stack_fault_summary(&mut heap_buf, STATUS_HEAP_CORRUPTION, 0x7712_3456, None);
+        assert!(heap_buf.as_str().contains("STATUS_HEAP_CORRUPTION"));
+        assert!(heap_buf.as_str().contains("0x77123456"));
+
+        let mut av_buf = StackBuf::<256>::new();
+        format_stack_fault_summary(&mut av_buf, 0xC000_0005, 0x1008_2B2F, Some((0, 0x330A_0091)));
+        assert_eq!(
+            av_buf.as_str(),
+            "0xC0000005 at 0x10082B2F (read 0x330A0091)"
+        );
     }
 
     #[test]

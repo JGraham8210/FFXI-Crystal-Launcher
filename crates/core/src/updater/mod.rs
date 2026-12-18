@@ -28,7 +28,7 @@ use crate::config::Installation;
 use crate::pol_codecs::read_pol_env_value_from_file;
 use crate::util::reject_if_symlink;
 use crystal_ipc::Region;
-use fs_ops::sibling_with_suffix;
+use fs_ops::resolve_tmp2_path;
 use manifest::resolve_safe_path;
 use pool::{
     PolpProduct,
@@ -39,7 +39,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use thiserror::Error;
 
-pub use fs_ops::{stage_and_commit_atomic, sync_viewer_boot_copies};
+pub use fs_ops::sync_viewer_boot_copies;
 pub use jobs::{run_parallel_retail_verify, run_retail_polp_repair, run_retail_polp_update};
 pub(crate) use jobs::{
     fetch_polp_manifest_for_install, run_polp_direct_work, DirectManifestSnapshot,
@@ -111,11 +111,13 @@ pub struct VerifyReport {
 }
 
 /// Live progress snapshot streamed from the background updater/verifier to the UI.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UpdateJobProgress {
     pub install_id: String,
     pub install_name: String,
     pub active: bool,
+    #[serde(default)]
+    pub is_verify: bool,
     pub step: String,
     pub current_file: String,
     pub checked: usize,
@@ -151,6 +153,7 @@ impl UpdateJobProgress {
             install_id,
             install_name,
             active: false,
+            is_verify: false,
             step,
             current_file: String::new(),
             checked: 0,
@@ -194,6 +197,7 @@ impl ProgressEmitter<'_> {
             install_id: self.install.id.clone(),
             install_name: self.install.name.clone(),
             active: true,
+            is_verify: false,
             step: p.step,
             current_file: p.current_file,
             checked: p.checked,
@@ -296,14 +300,7 @@ fn check_staged_viewer_env(
         let Ok(target) = resolve_safe_path(&product.folder, &block.name) else {
             continue;
         };
-        let staged = sibling_with_suffix(&target, ".tmp2");
-        let staged = if staged.is_file() {
-            staged
-        } else if let (Some(parent), Some(fname)) = (staged.parent(), staged.file_name()) {
-            crate::util::join_case_insensitive(parent, fname)
-        } else {
-            staged
-        };
+        let staged = resolve_tmp2_path(&target);
         if !staged.is_file() {
             continue;
         }
@@ -313,7 +310,7 @@ fn check_staged_viewer_env(
             if !valid {
                 for &cidx in commit_indices {
                     if let Ok(t) = resolve_safe_path(&product.folder, &manifest[cidx].name) {
-                        let _ = fs::remove_file(sibling_with_suffix(&t, ".tmp2"));
+                        let _ = fs::remove_file(resolve_tmp2_path(&t));
                     }
                 }
                 return Err(UpdaterError::Protocol(

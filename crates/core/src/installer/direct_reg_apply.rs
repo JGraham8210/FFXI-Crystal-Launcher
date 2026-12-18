@@ -443,18 +443,29 @@ fn write_win32_reg_entry(
 
 // ─── Cross-Platform Wine `.reg` Generator (Linux & Unit Tests) ────────────────
 
-/// Map a `RegEntry` onto its exact Wine 64-bit registry section path.
-/// Under `SOFTWARE\Classes`, Windows/Wine only redirects `CLSID\` and `Interface\` into
-/// `Wow6432Node`; ProgIDs (`App.PolAppCom.1`, `FFXi.FFXiEntry.1`) and `TypeLib\` stay directly
-/// under `SOFTWARE\Classes\`.
+/// Detect whether an existing Wine `system.reg` belongs to a 32-bit (`#arch=win32`) prefix.
 #[cfg(any(test, not(target_os = "windows")))]
-fn wine_section_path(e: &RegEntry) -> String {
+pub(crate) fn is_wine_system_reg_win32(text: &str) -> bool {
+    for line in text.lines().take(24) {
+        if let Some(arch) = line.trim().strip_prefix("#arch=") {
+            return arch.trim().eq_ignore_ascii_case("win32");
+        }
+    }
+    false
+}
+
+/// Map a `RegEntry` onto its exact Wine registry section path (`win32_arch == false` routes
+/// 32-bit `SOFTWARE\` / `CLSID\` / `Interface\` under `Wow6432Node`; `win32_arch == true` omits
+/// `Wow6432Node` for pure `#arch=win32` Wine prefixes).
+#[cfg(any(test, not(target_os = "windows")))]
+fn wine_section_path(e: &RegEntry, win32_arch: bool) -> String {
     match e.root {
         RegRoot::Hkcr32 => {
-            if strip_prefix_ascii_ci(&e.key, "CLSID\\").is_some()
-                || e.key.eq_ignore_ascii_case("CLSID")
-                || strip_prefix_ascii_ci(&e.key, "Interface\\").is_some()
-                || e.key.eq_ignore_ascii_case("Interface")
+            if !win32_arch
+                && (strip_prefix_ascii_ci(&e.key, "CLSID\\").is_some()
+                    || e.key.eq_ignore_ascii_case("CLSID")
+                    || strip_prefix_ascii_ci(&e.key, "Interface\\").is_some()
+                    || e.key.eq_ignore_ascii_case("Interface"))
             {
                 format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Classes\\Wow6432Node\\{}", e.key)
             } else {
@@ -462,7 +473,9 @@ fn wine_section_path(e: &RegEntry) -> String {
             }
         }
         RegRoot::Hklm32 => {
-            if let Some(rest) = strip_prefix_ascii_ci(&e.key, "SOFTWARE\\") {
+            if !win32_arch
+                && let Some(rest) = strip_prefix_ascii_ci(&e.key, "SOFTWARE\\")
+            {
                 format!("HKEY_LOCAL_MACHINE\\SOFTWARE\\Wow6432Node\\{rest}")
             } else {
                 format!("HKEY_LOCAL_MACHINE\\{}", e.key)
@@ -505,13 +518,22 @@ pub(crate) fn parse_existing_wine_system_reg(text: &str) -> HashSet<(String, Str
 /// Render a `RegistrationPlan` as a standard Windows Registry Editor v5.00 UTF-16LE `.reg` file.
 #[cfg(test)]
 pub(crate) fn render_wine_reg_text(plan: &RegistrationPlan) -> Result<String, InstallerError> {
-    render_wine_reg_text_filtered(plan, None)
+    render_wine_reg_text_filtered_arch(plan, None, false)
 }
 
-#[cfg(any(test, not(target_os = "windows")))]
+#[cfg(test)]
 pub(crate) fn render_wine_reg_text_filtered(
     plan: &RegistrationPlan,
     existing_hklm: Option<&HashSet<(String, String)>>,
+) -> Result<String, InstallerError> {
+    render_wine_reg_text_filtered_arch(plan, existing_hklm, false)
+}
+
+#[cfg(any(test, not(target_os = "windows")))]
+pub(crate) fn render_wine_reg_text_filtered_arch(
+    plan: &RegistrationPlan,
+    existing_hklm: Option<&HashSet<(String, String)>>,
+    win32_arch: bool,
 ) -> Result<String, InstallerError> {
     validate_registration_plan_for_apply(plan)?;
 
@@ -521,7 +543,7 @@ pub(crate) fn render_wine_reg_text_filtered(
         .iter()
         .chain(plan.deferred_install_folders.iter())
     {
-        let sec = wine_section_path(e);
+        let sec = wine_section_path(e, win32_arch);
         if !e.overwrite
             && let Some(existing) = existing_hklm
             && existing.contains(&(sec.to_ascii_lowercase(), e.name.to_ascii_lowercase()))
@@ -590,17 +612,108 @@ fn format_reg_hex(bytes: &[u8]) -> String {
         .join(",")
 }
 
+#[cfg(not(target_os = "windows"))]
+fn find_matching_wineserver(proton_path: Option<&str>) -> Option<std::path::PathBuf> {
+    use crate::runner::LinuxCompatRunner;
+    match crate::runner::detect_linux_runner(proton_path)? {
+        LinuxCompatRunner::UmuRun {
+            proton_path: Some(proton_dir),
+            ..
+        } => {
+            for sub in ["files/bin/wineserver", "dist/bin/wineserver"] {
+                let cand = proton_dir.join(sub);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            crate::util::find_on_path("wineserver")
+        }
+        LinuxCompatRunner::Proton { proton_script } => {
+            let proton_dir = proton_script.parent().unwrap_or_else(|| Path::new("."));
+            for sub in ["files/bin/wineserver", "dist/bin/wineserver"] {
+                let cand = proton_dir.join(sub);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+            crate::util::find_on_path("wineserver")
+        }
+        LinuxCompatRunner::Wine { wine_bin } => {
+            if let Some(dir) = wine_bin.parent() {
+                let sib = dir.join("wineserver");
+                if sib.is_file() {
+                    return Some(sib);
+                }
+            }
+            crate::util::find_on_path("wineserver")
+        }
+        LinuxCompatRunner::UmuRun { proton_path: None, .. } => {
+            crate::util::find_on_path("wineserver")
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_cold_wineserver_flush(prefix: &Path, proton_path: Option<&str>) {
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    if !crate::runner::is_linux_wineserver_running_for_prefix(Some(prefix)) {
+        return;
+    }
+    let Some(wineserver) = find_matching_wineserver(proton_path) else {
+        return;
+    };
+    let wine_pfx = if prefix.join("drive_c").is_dir() {
+        prefix.to_path_buf()
+    } else if prefix.join("pfx").is_dir() {
+        prefix.join("pfx")
+    } else {
+        prefix.to_path_buf()
+    };
+    let Ok(mut child) = Command::new(wineserver)
+        .arg("-w")
+        .env("WINEPREFIX", &wine_pfx)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Apply `RegistrationPlan` into a Linux Wine/Proton prefix in ~1s via `regedit.exe /s`.
 #[cfg(not(target_os = "windows"))]
 pub(crate) fn apply_registration_plan_linux(
     plan: &RegistrationPlan,
     prefix: &Path,
+    proton_path: Option<&str>,
 ) -> Result<(), InstallerError> {
     std::fs::create_dir_all(prefix)?;
-    let existing = std::fs::read_to_string(prefix.join("system.reg"))
-        .ok()
-        .map(|raw| parse_existing_wine_system_reg(&raw));
-    let reg_text = render_wine_reg_text_filtered(plan, existing.as_ref())?;
+    let was_warm = crate::runner::is_linux_wineserver_running_for_prefix(Some(prefix));
+    let existing_text = crate::winreg::locate_wine_system_reg(prefix.to_str(), None)
+        .and_then(|p| std::fs::read(p).ok())
+        .map(|raw| String::from_utf8_lossy(&raw).into_owned());
+    let win32_arch = existing_text
+        .as_deref()
+        .is_some_and(is_wine_system_reg_win32);
+    let existing = existing_text
+        .as_deref()
+        .map(parse_existing_wine_system_reg);
+    let reg_text = render_wine_reg_text_filtered_arch(plan, existing.as_ref(), win32_arch)?;
     let mut utf16 = Vec::with_capacity(2 + reg_text.len() * 2);
     utf16.extend_from_slice(&[0xFF, 0xFE]); // UTF-16LE BOM
     for unit in reg_text.encode_utf16() {
@@ -616,9 +729,9 @@ pub(crate) fn apply_registration_plan_linux(
     let mut cmd = crate::runner::build_linux_compat_command(
         Path::new("regedit.exe"),
         Some(prefix),
-        None,
+        proton_path,
         crystal_ipc::GraphicsWrapper::Native,
-        false,
+        was_warm,
     )
     .map_err(|e| InstallerError::Setup(e.to_string()))?;
     cmd.args(["/s", &wine_reg]);
@@ -630,6 +743,9 @@ pub(crate) fn apply_registration_plan_linux(
         return Err(InstallerError::Setup(format!(
             "Wine regedit /s exited with {status}"
         )));
+    }
+    if !was_warm {
+        wait_for_cold_wineserver_flush(prefix, proton_path);
     }
     Ok(())
 }

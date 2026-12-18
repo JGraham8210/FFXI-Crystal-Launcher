@@ -510,6 +510,10 @@ pub(super) mod linux_ipc {
         }
     }
 
+    pub(in crate::discovery) fn query_hyprland_monitors_json() -> Option<String> {
+        query_hyprland_ipc(b"j/monitors").or_else(|| run_stdout("hyprctl", &["-j", "monitors"]))
+    }
+
     pub(in crate::discovery) fn query_hyprland_clients_json() -> Option<String> {
         query_hyprland_ipc(b"j/clients").or_else(|| run_stdout("hyprctl", &["-j", "clients"]))
     }

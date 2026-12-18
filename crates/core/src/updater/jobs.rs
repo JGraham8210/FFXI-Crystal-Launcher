@@ -1,12 +1,13 @@
 //! Retail `POLP` update/repair orchestration and parallel offline/online file verifier.
 
 use super::fs_ops::{
-    clear_readonly_and_replace_under, sibling_with_suffix, stage_and_commit_atomic,
+    clear_readonly_and_replace_under, resolve_tmp2_path, stage_and_commit_atomic_under,
     sync_viewer_boot_copies,
 };
 use super::manifest::{
     parse_full_patch_cfg, parse_patch_list, resolve_safe_path, serialize_patch_cfg,
-    unescape_pol_path, FileMetrics, FilePlan, FilePlanKind, PatchFileBlock, PatchManifestEntry,
+    unescape_pol_path, FileMetrics, FilePlan, FilePlanKind, PatchBlockAttr, PatchFileBlock,
+    PatchManifestEntry,
 };
 use super::pool::{
     check_product_version, polp_manifest_request, polp_verify_frame, run_polp_download_pool,
@@ -74,7 +75,7 @@ fn update_one_product(
 
     emitter.send_phase(format!("Fetching {} manifest…", product.name), 0.05);
     let (cfg_bytes, manifest) = fetch_polp_manifest_payload(product, check.endpoint, cancel)?;
-    stage_and_commit_atomic(&product.folder.join("patch.cfg"), &cfg_bytes)?;
+    stage_and_commit_atomic_under(&product.folder, &product.folder.join("patch.cfg"), &cfg_bytes)?;
     let _ = fs::remove_file(product.folder.join("patch2.cfg"));
     let total_files = manifest.len();
 
@@ -253,7 +254,8 @@ fn update_one_product(
     }
 
     let work_refs: Vec<&PatchFileBlock> = work.iter().map(|&(i, _)| &manifest[i]).collect();
-    let _ = stage_and_commit_atomic(
+    let _ = stage_and_commit_atomic_under(
+        &product.folder,
         &product.folder.join("patch2.cfg"),
         serialize_patch_cfg(&work_refs).as_bytes(),
     );
@@ -327,6 +329,7 @@ fn update_one_product(
         if let Ok(target) = resolve_safe_path(&product.folder, &block.name)
             && let Ok(meta) = fs::metadata(&target)
             && let Ok(mt) = meta.modified()
+            && meta.len() == block.latest().sig.len
         {
             updated_cache.insert_entry(
                 normalize_cache_key(&block.name),
@@ -340,11 +343,11 @@ fn update_one_product(
         updated_cache.save_for_root(&product.folder);
     }
 
+    if product.id == 1000 {
+        sync_viewer_boot_copies(&product.pol_dir)?;
+    }
     product.write_patch_ver(&check.server)?;
     let _ = fs::remove_file(product.folder.join("patch2.cfg"));
-    if product.id == 1000 {
-        let _ = sync_viewer_boot_copies(&product.pol_dir);
-    }
 
     Ok((check.server, applied))
 }
@@ -394,7 +397,11 @@ where
     F: FnMut(usize, usize, u64, u64, u64, &str) + Send,
 {
     fs::create_dir_all(&snap.product.folder)?;
-    stage_and_commit_atomic(&snap.product.folder.join("patch.cfg"), &snap.cfg_bytes)?;
+    stage_and_commit_atomic_under(
+        &snap.product.folder,
+        &snap.product.folder.join("patch.cfg"),
+        &snap.cfg_bytes,
+    )?;
     let _ = fs::remove_file(snap.product.folder.join("patch2.cfg"));
 
     let mut work: Vec<(usize, FilePlan)> = manifest_indices
@@ -446,11 +453,15 @@ pub(crate) fn commit_verified_staged_files(
         for &idx in commit_indices {
             let block = &manifest[idx];
             let target = resolve_safe_path(root, &block.name)?;
-            let tmp2 = sibling_with_suffix(&target, ".tmp2");
-            if tmp2.is_file() {
-                clear_readonly_and_replace_under(root, &tmp2, &target)?;
-                applied += 1;
+            let tmp2 = resolve_tmp2_path(&target);
+            if !tmp2.is_file() {
+                return Err(UpdaterError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("staged update file missing before commit: '{}'", block.name),
+                )));
             }
+            clear_readonly_and_replace_under(root, &tmp2, &target)?;
+            applied += 1;
         }
         return Ok(applied);
     }
@@ -478,11 +489,15 @@ pub(crate) fn commit_verified_staged_files(
                 };
                 let block = &manifest[idx];
                 let res = resolve_safe_path(root, &block.name).and_then(|target| {
-                    let tmp2 = sibling_with_suffix(&target, ".tmp2");
-                    if tmp2.is_file() {
-                        clear_readonly_and_replace_under(root, &tmp2, &target)?;
-                        app_ref.fetch_add(1, Ordering::Relaxed);
+                    let tmp2 = resolve_tmp2_path(&target);
+                    if !tmp2.is_file() {
+                        return Err(UpdaterError::Io(std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("staged update file missing before commit: '{}'", block.name),
+                        )));
                     }
+                    clear_readonly_and_replace_under(root, &tmp2, &target)?;
+                    app_ref.fetch_add(1, Ordering::Relaxed);
                     Ok(())
                 });
                 if let Err(err) = res
@@ -608,6 +623,25 @@ fn run_retail_polp_job(
     }
 }
 
+fn load_local_patch_cfg_attrs(
+    root: &Path,
+    region: crystal_ipc::Region,
+) -> Option<std::collections::HashMap<String, PatchBlockAttr>> {
+    let cfg_path = join_case_insensitive(root, std::ffi::OsStr::new("patch.cfg"));
+    let raw = fs::read(&cfg_path).ok()?;
+    let cfg_text: String = raw.iter().map(|&b| b as char).collect();
+    let tag_filter = match region {
+        crystal_ipc::Region::Jp => "W20",
+        crystal_ipc::Region::Us | crystal_ipc::Region::Eu => "W2U",
+    };
+    let blocks = parse_full_patch_cfg(&cfg_text, tag_filter).ok()?;
+    let mut map = std::collections::HashMap::with_capacity(blocks.len());
+    for b in blocks {
+        map.insert(normalize_cache_key(&b.name), b.attr);
+    }
+    Some(map)
+}
+
 /// Stream a parallel, cancellable Retail manifest verification over `patch.txt` / `file.txt`.
 pub fn run_parallel_retail_verify(
     install: &Installation,
@@ -622,11 +656,21 @@ pub fn run_parallel_retail_verify(
         return Err(UpdaterError::MissingDir(install.ffxi_dir.clone()));
     }
 
+    let ffxi_cfg_attrs = load_local_patch_cfg_attrs(&ffxi_root, install.region);
     let mut work: Vec<(PathBuf, PatchManifestEntry)> = Vec::new();
     for manifest_name in ["patch.txt", "file.txt"] {
         let manifest_path = join_case_insensitive(&ffxi_root, std::ffi::OsStr::new(manifest_name));
         if let Ok(txt) = fs::read_to_string(&manifest_path) {
             for entry in parse_patch_list(&txt) {
+                if let Some(ref attrs) = ffxi_cfg_attrs
+                    && attrs.get(&normalize_cache_key(&entry.rel_path))
+                        == Some(&PatchBlockAttr::Option)
+                    && !resolve_safe_path(&ffxi_root, &entry.rel_path)
+                        .ok()
+                        .is_some_and(|p| p.is_file())
+                {
+                    continue;
+                }
                 work.push((ffxi_root.clone(), entry));
             }
             if !work.is_empty() {
@@ -637,14 +681,37 @@ pub fn run_parallel_retail_verify(
 
     let pol_root = PathBuf::from(&install.pol_dir);
     if pol_root.exists() && pol_root != ffxi_root {
+        let pol_cfg_attrs = load_local_patch_cfg_attrs(&pol_root, install.region);
         for manifest_name in ["patch.txt", "file.txt"] {
             let manifest_path = join_case_insensitive(&pol_root, std::ffi::OsStr::new(manifest_name));
             if let Ok(txt) = fs::read_to_string(&manifest_path) {
                 let before = work.len();
                 for entry in parse_patch_list(&txt) {
-                    if !entry.rel_path.starts_with("patchfiles/") {
-                        work.push((pol_root.clone(), entry));
+                    if entry
+                        .rel_path
+                        .to_ascii_lowercase()
+                        .starts_with("patchfiles/")
+                    {
+                        continue;
                     }
+                    // Official `PlayOnlineViewer/patch.txt` still lists legacy/optional files
+                    // (e.g. EU-only `option {}` blocks and retired help/doc assets). When the
+                    // region's `patch.cfg` is present, skip entries absent from `patch.cfg` or
+                    // marked `PatchBlockAttr::Option` whenever they are absent on disk.
+                    if let Some(ref attrs) = pol_cfg_attrs {
+                        let is_optional_or_retired = match attrs.get(&normalize_cache_key(&entry.rel_path)) {
+                            None | Some(PatchBlockAttr::Option) => true,
+                            Some(_) => false,
+                        };
+                        if is_optional_or_retired
+                            && !resolve_safe_path(&pol_root, &entry.rel_path)
+                                .ok()
+                                .is_some_and(|p| p.is_file())
+                        {
+                            continue;
+                        }
+                    }
+                    work.push((pol_root.clone(), entry));
                 }
                 if work.len() > before {
                     break;
@@ -658,6 +725,7 @@ pub fn run_parallel_retail_verify(
         install_id: install.id.clone(),
         install_name: install.name.clone(),
         active: true,
+        is_verify: true,
         step: if total == 0 {
             "No patch.txt manifest found — run Update to sync from PlayOnline".into()
         } else {
@@ -679,14 +747,16 @@ pub fn run_parallel_retail_verify(
     });
 
     if total == 0 {
-        let _ = progress_tx.send(UpdateJobProgress::terminal(
+        let mut done = UpdateJobProgress::terminal(
             install.id.clone(),
             install.name.clone(),
             "Verification finished",
             true,
             100,
             Some("No local patch.txt found yet — use Update now to fetch official files.".into()),
-        ));
+        );
+        done.is_verify = true;
+        let _ = progress_tx.send(done);
         return Ok(VerifyReport {
             total_checked: 0,
             ok_count: 0,
@@ -755,6 +825,7 @@ pub fn run_parallel_retail_verify(
                                 install_id: inst_id.clone(),
                                 install_name: inst_name.clone(),
                                 active: true,
+                                is_verify: true,
                                 step: format!("Verifying Retail files ({done} / {total})"),
                                 current_file: entry.rel_path.clone(),
                                 checked: done,
@@ -805,6 +876,7 @@ pub fn run_parallel_retail_verify(
         )
     };
 
+    let clean = !cancelled && missing_paths.is_empty() && mismatch_paths.is_empty();
     let mut done = UpdateJobProgress::terminal(
         install.id.clone(),
         install.name.clone(),
@@ -813,7 +885,7 @@ pub fn run_parallel_retail_verify(
         } else {
             "Verification complete"
         },
-        !cancelled,
+        clean,
         if cancelled {
             ((checked * 100) / total).min(99) as u8
         } else {
@@ -821,6 +893,7 @@ pub fn run_parallel_retail_verify(
         },
         Some(summary),
     );
+    done.is_verify = true;
     done.checked = checked;
     done.total = total;
     done.ok_count = ok_count;

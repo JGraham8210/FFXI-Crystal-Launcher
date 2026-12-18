@@ -188,6 +188,8 @@ where
         supports_sibling_spawn: &supports_sibling_spawn,
         hosts: &hosts,
         #[cfg(not(target_os = "windows"))]
+        prefix_key: None,
+        #[cfg(not(target_os = "windows"))]
         pending_siblings: &pending_siblings,
         evt_tx: &evt_tx,
         logs: &logs,
@@ -708,4 +710,123 @@ fn attached_lsb_proxy_shuts_down_cleanly_when_host_stops() {
         "local_view_port listener must close once ActiveHost stops"
     );
     drop(view_listener);
+}
+
+#[test]
+fn crash_notice_prevents_late_exit_zero_override_unless_explicit_shutdown_sent() {
+    // 1. Live crash followed by watchdog `Exited { code: 0 }` WITHOUT explicit shutdown
+    //    must preserve `reported_exit_code = Some(-1)` and `clean_exit = false`.
+    let (res_crash, _) = run_mock_drive_session("live-crash", 10, [0x91u8; 32], |addr, token, _| {
+        let mut client = TcpStream::connect(addr).unwrap();
+        write_client_handshake(&mut client, &token).unwrap();
+        write_frame(
+            &mut client,
+            &HostEvent::CrashNotice {
+                summary: "AV in LuaCore.dll".into(),
+                dump_path: None,
+            },
+        )
+        .unwrap();
+        write_frame(&mut client, &HostEvent::Stage(RuntimeStage::Exited { code: 0 })).unwrap();
+        drop(client);
+    });
+    assert_eq!(res_crash.unwrap(), (false, Some(-1)));
+
+    // 2. Crash during explicit shutdown (`HostCommand::Shutdown` sent) allows `Exited { code: 0 }`
+    //    to report clean exit `(true, Some(0))`.
+    let (res_shut, _) =
+        run_mock_drive_session("shutdown-crash", 11, [0x92u8; 32], |addr, token, cmd_tx| {
+            let mut client = TcpStream::connect(addr).unwrap();
+            write_client_handshake(&mut client, &token).unwrap();
+            let _ = cmd_tx.send(Some(HostCommand::Shutdown));
+            let _ = read_frame::<_, HostCommand>(&mut client);
+            write_frame(
+                &mut client,
+                &HostEvent::CrashNotice {
+                    summary: "teardown AV".into(),
+                    dump_path: None,
+                },
+            )
+            .unwrap();
+            write_frame(&mut client, &HostEvent::Stage(RuntimeStage::Exited { code: 0 })).unwrap();
+            drop(client);
+        });
+    assert_eq!(res_shut.unwrap(), (true, Some(0)));
+}
+
+#[test]
+fn p1_15_and_p2_host_image_basename_and_hello_pid_update() {
+    use super::drive::update_host_child_pid_from_hello;
+    use super::process::is_pol_host_image_basename;
+
+    assert!(is_pol_host_image_basename("pol.exe"));
+    assert!(is_pol_host_image_basename("POL.EXE"));
+    assert!(is_pol_host_image_basename(".crystal-inuse-pol-173456.exe"));
+    assert!(is_pol_host_image_basename(".CRYSTAL-INUSE-POL-99.EXE"));
+    assert!(!is_pol_host_image_basename("notepad.exe"));
+    assert!(!is_pol_host_image_basename(".crystal-inuse-pol-173456.dll"));
+    assert!(!is_pol_host_image_basename("pol.exe.bak"));
+
+    let hosts: MockHostsMap = Arc::new(Mutex::new(HashMap::new()));
+    let (cmd_tx, _cmd_rx) = mpsc::channel();
+    hosts.lock().unwrap().insert(
+        "ashita-1".into(),
+        ActiveHost {
+            session_id: 42,
+            cmd_tx,
+            detached: Arc::new(AtomicBool::new(false)),
+            connected: Arc::new(AtomicBool::new(true)),
+            supports_sibling_spawn: Arc::new(AtomicBool::new(true)),
+            token_hex: String::new(),
+            prefix_key: None,
+            wrapper: GraphicsWrapper::Native,
+            #[cfg(not(target_os = "windows"))]
+            used_ashita_cli: true,
+            child_pid: None,
+            exited: Arc::new((Mutex::new(false), Condvar::new())),
+            lsb_proxy: None,
+        },
+    );
+    // Mismatched session_id or pid == 0 are ignored.
+    update_host_child_pid_from_hello(&hosts, "ashita-1", 99, 5555);
+    assert_eq!(hosts.lock().unwrap()["ashita-1"].child_pid, None);
+    update_host_child_pid_from_hello(&hosts, "ashita-1", 42, 0);
+    assert_eq!(hosts.lock().unwrap()["ashita-1"].child_pid, None);
+    // Matching session_id updates ActiveHost.child_pid to real pol.exe PID.
+    update_host_child_pid_from_hello(&hosts, "ashita-1", 42, 8888);
+    assert_eq!(hosts.lock().unwrap()["ashita-1"].child_pid, Some(8888));
+}
+
+#[cfg(not(target_os = "windows"))]
+#[test]
+fn p0_1_has_remaining_prefix_sibling_guards_shared_linux_prefix_from_wrapper_kill() {
+    let mut hosts = HashMap::new();
+    let make_host = |pfx: PathBuf| {
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        ActiveHost {
+            session_id: 1,
+            cmd_tx,
+            detached: Arc::new(AtomicBool::new(false)),
+            connected: Arc::new(AtomicBool::new(true)),
+            supports_sibling_spawn: Arc::new(AtomicBool::new(true)),
+            token_hex: String::new(),
+            prefix_key: Some(pfx),
+            wrapper: GraphicsWrapper::DxvkD3d8,
+            used_ashita_cli: false,
+            child_pid: Some(12345),
+            exited: Arc::new((Mutex::new(false), Condvar::new())),
+            lsb_proxy: None,
+        }
+    };
+    let pfx_a = PathBuf::from("/tmp/prefix-a");
+    let pfx_b = PathBuf::from("/tmp/prefix-b");
+    hosts.insert("box-1".into(), make_host(pfx_a.clone()));
+    hosts.insert("box-2".into(), make_host(pfx_a.clone()));
+    hosts.insert("box-3".into(), make_host(pfx_b.clone()));
+
+    assert!(has_remaining_prefix_sibling(&hosts, Some(&pfx_a), Some("box-1")));
+    assert!(!has_remaining_prefix_sibling(&hosts, Some(&pfx_b), Some("box-3")));
+    hosts.remove("box-2");
+    assert!(!has_remaining_prefix_sibling(&hosts, Some(&pfx_a), Some("box-1")));
+    assert!(has_remaining_prefix_sibling(&hosts, Some(&pfx_a), None));
 }

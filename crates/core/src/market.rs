@@ -247,6 +247,20 @@ fn strip_tags(raw: &str) -> String {
         .replace("&quot;", "\"")
 }
 
+fn contains_anchored_world_id(html: &str, prefix: &str, expected_world: u8) -> bool {
+    let needle = format!("{prefix}{expected_world}");
+    let bytes = html.as_bytes();
+    let mut start = 0usize;
+    while let Some(rel) = html[start..].find(&needle) {
+        let end = start + rel + needle.len();
+        if !bytes.get(end).is_some_and(u8::is_ascii_digit) {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
 pub fn parse_item_quote(
     item_id: u32,
     item_name: &str,
@@ -256,10 +270,9 @@ pub fn parse_item_quote(
 ) -> MarketQuote {
     let world_matches = html.contains(&format!("Site.sid = \"{expected_world}\""))
         || html.contains(&format!("Site.sid = '{expected_world}'"))
-        || html.contains(&format!("Site.sid = {expected_world}"))
-        || html.contains(&format!("sid={expected_world}"))
-        || html.contains(&format!("\"sid\":{expected_world}"))
-        || html.contains(&format!("server_id = {expected_world}"));
+        || contains_anchored_world_id(html, "Site.sid = ", expected_world)
+        || contains_anchored_world_id(html, "\"sid\":", expected_world)
+        || contains_anchored_world_id(html, "server_id = ", expected_world);
 
     if !world_matches {
         return MarketQuote {
@@ -345,6 +358,22 @@ mod tests {
         let wrong_world = parse_item_quote(2488, "Alexandrite", 1, false, html);
         assert_eq!(wrong_world.price, None);
         assert_eq!(wrong_world.stock, None);
+
+        // Digit boundary anchoring: world ID `2` must never prefix-match `28` (Asura),
+        // and bare `sid=2` links/dropdowns on another world's page must not match either.
+        for snippet in [
+            r#"<script>Site.sid = 28;</script><a href="/?sid=2">Shiva</a><tr><td>Stock</td><td>5</td></tr><tr><td>Median</td><td>1,000</td></tr>"#,
+            r#"<script>var x = {"sid":28};</script><tr><td>Stock</td><td>5</td></tr><tr><td>Median</td><td>1,000</td></tr>"#,
+            r#"<script>server_id = 28;</script><tr><td>Stock</td><td>5</td></tr><tr><td>Median</td><td>1,000</td></tr>"#,
+        ] {
+            let prefix_wrong = parse_item_quote(2488, "Alexandrite", 2, false, snippet);
+            assert_eq!(prefix_wrong.price, None, "world 2 must not prefix-match 28 in {snippet}");
+            assert_eq!(prefix_wrong.stock, None);
+
+            let exact = parse_item_quote(2488, "Alexandrite", 28, false, snippet);
+            assert_eq!(exact.price, Some(1_000), "world 28 must match in {snippet}");
+            assert_eq!(exact.stock, Some(5));
+        }
     }
 
     #[test]

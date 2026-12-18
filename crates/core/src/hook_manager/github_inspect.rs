@@ -7,7 +7,9 @@ use super::{
     parse_lua_addon_meta, read_lua_addon_meta_file, skip_long_bracket, HookItemKind,
     HookManagerTool,
 };
-use crate::util::{is_real_dir, is_real_file, pe32_export_names, sha256_hex};
+use crate::util::{
+    is_real_dir, is_real_file, pe32_export_names, pe32_export_names_from_file, sha256_hex,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
@@ -17,7 +19,6 @@ use std::path::{Path, PathBuf};
 pub(super) const GITHUB_TREE_MAX_DEPTH: usize = 8;
 const MAX_LUA_SCAN_FILE_BYTES: u64 = 512 * 1024;
 const MAX_LUA_SCAN_TOTAL_BYTES: u64 = 4 * 1024 * 1024;
-const MAX_PE_INSPECT_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_HASH_TOTAL_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Parsed, validated GitHub repository reference from user input (`owner/repo` or `https://github.com/...`).
@@ -120,8 +121,8 @@ pub(super) fn is_valid_github_repo(s: &str) -> bool {
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-pub(super) fn is_valid_git_ref_name(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 96 && !s.starts_with(['.', '-', '/']) && !s.ends_with(['.', '/'])
+pub(super) fn is_valid_git_path(s: &str, max_len: usize) -> bool {
+    !s.is_empty() && s.len() <= max_len && !s.starts_with(['.', '-', '/']) && !s.ends_with(['.', '/'])
         && !s.contains("..") && !s.contains("//")
         && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/'))
 }
@@ -190,7 +191,7 @@ pub fn parse_github_repo_input(raw: &str) -> Result<GithubRepoRef, String> {
     }
     let branch = if segs.len() >= 4 && segs[2].eq_ignore_ascii_case("tree") {
         let joined = segs[3..].join("/");
-        if !is_valid_git_ref_name(&joined) {
+        if !is_valid_git_path(&joined, 256) {
             return Err("Invalid GitHub branch name.".into());
         }
         Some(joined)
@@ -242,7 +243,7 @@ pub fn parse_git_smart_http_refs(body: &[u8], requested_branch: Option<&str>) ->
             if let Some(caps) = caps_part.and_then(|c| std::str::from_utf8(c).ok()) {
                 for tok in caps.split_ascii_whitespace() {
                     if let Some(target) = tok.strip_prefix("symref=HEAD:refs/heads/")
-                        && is_valid_git_ref_name(target)
+                        && is_valid_git_path(target, 96)
                     {
                         head_symref = Some(target.to_string());
                     }
@@ -256,6 +257,18 @@ pub fn parse_git_smart_http_refs(body: &[u8], requested_branch: Option<&str>) ->
     if let Some(req) = requested_branch.filter(|b| !b.is_empty()) {
         if let Some(sha) = branches.get(req) {
             return Ok((req.to_string(), sha.clone()));
+        }
+        if let Some((br, sha)) = branches
+            .iter()
+            .filter(|(br, _)| {
+                req.len() > br.len()
+                    && req.starts_with(br.as_str())
+                    && req.as_bytes().get(br.len()) == Some(&b'/')
+                    && is_valid_git_path(br, 96)
+            })
+            .max_by_key(|(br, _)| br.len())
+        {
+            return Ok((br.clone(), sha.clone()));
         }
         return Err(format!("Branch '{req}' was not found in this repository."));
     }
@@ -288,12 +301,8 @@ pub enum PeDllClassification {
     Unknown,
 }
 
-/// Inspect a PE32 (`0x014C` / `0x010B`) export table directly from raw bytes without executing code.
-pub fn classify_pe32_bytes(data: &[u8]) -> PeDllClassification {
-    let Some(export_list) = pe32_export_names(data, 2048) else {
-        return PeDllClassification::Unknown;
-    };
-    let exports: BTreeSet<&str> = export_list.into_iter().collect();
+fn classify_pe32_export_set<'a>(exports: impl IntoIterator<Item = &'a str>) -> PeDllClassification {
+    let exports: BTreeSet<&str> = exports.into_iter().collect();
     let has = |k: &str| exports.contains(k);
     if has("expCreatePlugin") && has("expDestroyPlugin") && has("expGetInterfaceVersion") {
         PeDllClassification::AshitaV4Plugin
@@ -308,16 +317,19 @@ pub fn classify_pe32_bytes(data: &[u8]) -> PeDllClassification {
     }
 }
 
+/// Inspect a PE32 (`0x014C` / `0x010B`) export table directly from raw bytes without executing code.
+pub fn classify_pe32_bytes(data: &[u8]) -> PeDllClassification {
+    let Some(export_list) = pe32_export_names(data, 2048) else {
+        return PeDllClassification::Unknown;
+    };
+    classify_pe32_export_set(export_list)
+}
+
 pub fn classify_pe32_file(path: &Path) -> PeDllClassification {
-    if !is_real_file(path) {
+    let Some(export_list) = pe32_export_names_from_file(path, 2048) else {
         return PeDllClassification::Unknown;
-    }
-    let mut buf = Vec::new();
-    let Ok(f) = File::open(path) else { return PeDllClassification::Unknown };
-    if f.take(MAX_PE_INSPECT_BYTES).read_to_end(&mut buf).is_err() {
-        return PeDllClassification::Unknown;
-    }
-    classify_pe32_bytes(&buf)
+    };
+    classify_pe32_export_set(export_list.iter().map(String::as_str))
 }
 
 /// Strip Lua line/block comments (`--...`, `--[[...]]`) while keeping code, quoted strings,

@@ -281,10 +281,9 @@ where
     crate::crash::configure_minidumps(spec.crash_minidumps, spec.crash_dir.as_deref());
     gfx.set_desired_window_pos(spec.virtual_config.window_pos);
     gfx.set_desired_window_size(spec.virtual_config.window_size);
-    keep_signed_in.store(
-        spec.keep_signed_in && !spec.target.is_private(),
-        Ordering::Release,
-    );
+    let effective_keep_signed_in = spec.keep_signed_in && !spec.target.is_private();
+    keep_signed_in.store(effective_keep_signed_in, Ordering::Release);
+    crate::crash::set_keep_signed_in_hint(effective_keep_signed_in);
     *windower_attached |= spec.hook == HookLayer::Windower4;
 
     init_virtual_registry(region, &spec.virtual_config);

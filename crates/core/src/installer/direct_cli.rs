@@ -76,7 +76,12 @@ fn is_disallowed_os_target_dir(path: &Path) -> bool {
     is_os_root || !has_second
 }
 
-fn validate_clean_path(path: &Path, label: &str, require_abs: bool) -> Result<(), InstallerError> {
+fn validate_clean_path(
+    path: &Path,
+    label: &str,
+    require_abs: bool,
+    strict_ancestors: bool,
+) -> Result<(), InstallerError> {
     let raw = path.to_string_lossy();
     if raw.trim().is_empty() || raw.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n') {
         return Err(InstallerError::Setup(format!(
@@ -98,7 +103,12 @@ fn validate_clean_path(path: &Path, label: &str, require_abs: bool) -> Result<()
             path.display()
         )));
     }
-    crate::util::reject_ancestor_symlinks(path).map_err(|e| InstallerError::Setup(e.to_string()))
+    if strict_ancestors {
+        crate::util::reject_ancestor_symlinks(path)
+            .map_err(|e| InstallerError::Setup(e.to_string()))
+    } else {
+        crate::util::reject_if_symlink(path).map_err(|e| InstallerError::Setup(e.to_string()))
+    }
 }
 
 pub(super) fn is_allowed_elevated_job_file(path: &Path, expected_prefix: &str, expected_ext: &str) -> bool {
@@ -128,7 +138,7 @@ pub(super) fn is_allowed_elevated_job_file(path: &Path, expected_prefix: &str, e
         }
     }
     // Also permit Over-The-Shoulder UAC elevation where the caller's AppData belongs to a
-    // different user profile than the elevated admin account (`<Drive>:\Users\<user>\AppData\Roaming\CrystalLauncher\install-jobs`).
+    // different user profile than the elevated admin account (`<Drive>:\Users\<user>\AppData\Local\Crystal Launcher\install-jobs`).
     let norm = parent_raw.to_ascii_lowercase();
     let tail = norm.strip_prefix("\\\\?\\").unwrap_or(&norm);
     let after_drive = if tail.len() >= 3
@@ -147,8 +157,8 @@ pub(super) fn is_allowed_elevated_job_file(path: &Path, expected_prefix: &str, e
             "users",
             user,
             "appdata",
-            "roaming",
-            "crystallauncher",
+            "local",
+            "crystal launcher",
             "install-jobs"
         ] if !user.is_empty() && !user.contains("..")
     )
@@ -159,8 +169,8 @@ pub(super) fn validate_direct_install_spec(
     spec: &DirectInstallSpec,
     enforce_job_dir: bool,
 ) -> Result<(), InstallerError> {
-    validate_clean_path(&spec.pol_dir, "PlayOnline target", true)?;
-    validate_clean_path(&spec.ffxi_dir, "FFXI target", true)?;
+    validate_clean_path(&spec.pol_dir, "PlayOnline target", true, enforce_job_dir)?;
+    validate_clean_path(&spec.ffxi_dir, "FFXI target", true, enforce_job_dir)?;
     if is_disallowed_os_target_dir(&spec.pol_dir) || is_disallowed_os_target_dir(&spec.ffxi_dir) {
         return Err(InstallerError::Setup(
             "rejected protected OS or root target directory".into(),
@@ -175,28 +185,28 @@ pub(super) fn validate_direct_install_spec(
         ));
     }
     if !spec.installer_dir.as_os_str().is_empty() {
-        validate_clean_path(&spec.installer_dir, "installer source", false)?;
+        validate_clean_path(&spec.installer_dir, "installer source", false, enforce_job_dir)?;
     }
     if let Some(ref setup) = spec.setup_dir {
-        validate_clean_path(setup, "setup source", true)?;
+        validate_clean_path(setup, "setup source", true, enforce_job_dir)?;
     }
     if let Some(ref pfx) = spec.wine_prefix {
-        validate_clean_path(pfx, "Wine prefix", true)?;
+        validate_clean_path(pfx, "Wine prefix", true, enforce_job_dir)?;
     }
     if let Some(ref pf) = spec.progress_file {
-        validate_clean_path(pf, "progress file", true)?;
+        validate_clean_path(pf, "progress file", true, enforce_job_dir)?;
         if enforce_job_dir && !is_allowed_elevated_job_file(pf, "direct-prog-", ".json") {
             return Err(InstallerError::Setup(format!(
-                "rejected elevated progress file outside CrystalLauncher\\install-jobs: {}",
+                "rejected elevated progress file outside Crystal Launcher\\install-jobs: {}",
                 pf.display()
             )));
         }
     }
     if let Some(ref cf) = spec.cancel_file {
-        validate_clean_path(cf, "cancel file", true)?;
+        validate_clean_path(cf, "cancel file", true, enforce_job_dir)?;
         if enforce_job_dir && !is_allowed_elevated_job_file(cf, "direct-cancel-", ".flag") {
             return Err(InstallerError::Setup(format!(
-                "rejected elevated cancel file outside CrystalLauncher\\install-jobs: {}",
+                "rejected elevated cancel file outside Crystal Launcher\\install-jobs: {}",
                 cf.display()
             )));
         }
@@ -235,18 +245,27 @@ fn private_job_path(prefix: &str, suffix: &str) -> Result<PathBuf, InstallerErro
     Ok(dir.join(format!("{prefix}-{hex}{suffix}")))
 }
 
+pub(super) fn region_install_subdir(region: Region) -> &'static str {
+    match region {
+        Region::Us => "SquareEnix",
+        Region::Jp => "SQUARE",
+        Region::Eu => "SquareEnixEU",
+    }
+}
+
 /// Default PlayOnline + FFXI destination folders for a region.
 pub(crate) fn default_direct_install_dirs(
     region: Region,
     custom_prefix_dir: Option<&str>,
 ) -> Result<(PathBuf, PathBuf, Option<PathBuf>), InstallerError> {
+    let subdir = region_install_subdir(region);
     #[cfg(target_os = "windows")]
     {
-        let _ = (region, custom_prefix_dir);
+        let _ = custom_prefix_dir;
         let pf86 = std::env::var("ProgramFiles(x86)")
             .or_else(|_| std::env::var("ProgramFiles"))
             .unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-        let base = PathBuf::from(pf86).join("PlayOnline").join("SquareEnix");
+        let base = PathBuf::from(pf86).join("PlayOnline").join(subdir);
         Ok((
             base.join("PlayOnlineViewer"),
             base.join("FINAL FANTASY XI"),
@@ -257,11 +276,12 @@ pub(crate) fn default_direct_install_dirs(
     {
         let prefix = super::resolve_linux_prefix_dir(region, custom_prefix_dir)
             .ok_or_else(|| InstallerError::Setup("could not determine Linux prefix path".into()))?;
-        let base = prefix
-            .join("drive_c")
+        let drive_c =
+            crate::winreg::prefix_drive_c(&prefix).unwrap_or_else(|| prefix.join("drive_c"));
+        let base = drive_c
             .join("Program Files (x86)")
             .join("PlayOnline")
-            .join("SquareEnix");
+            .join(subdir);
         Ok((
             base.join("PlayOnlineViewer"),
             base.join("FINAL FANTASY XI"),
@@ -520,7 +540,7 @@ fn read_bounded_job_json(path: &Path, expected_prefix: &str) -> Result<String, S
     if cfg!(target_os = "windows") && !is_allowed_elevated_job_file(path, expected_prefix, ".json")
     {
         return Err(format!(
-            "rejected elevated job file outside CrystalLauncher\\install-jobs: {}",
+            "rejected elevated job file outside Crystal Launcher\\install-jobs: {}",
             path.display()
         ));
     }
@@ -601,8 +621,8 @@ pub fn run_apply_install_reg_cli_from_file(plan_path: &Path) -> Result<(), Strin
         .map_err(|e| format!("parse repair spec: {e}"))?;
     let pol_path = Path::new(&spec.pol_dir);
     let ffxi_path = Path::new(&spec.ffxi_dir);
-    validate_clean_path(pol_path, "PlayOnline target", true).map_err(|e| e.to_string())?;
-    validate_clean_path(ffxi_path, "FFXI target", true).map_err(|e| e.to_string())?;
+    validate_clean_path(pol_path, "PlayOnline target", true, true).map_err(|e| e.to_string())?;
+    validate_clean_path(ffxi_path, "FFXI target", true, true).map_err(|e| e.to_string())?;
     if is_disallowed_os_target_dir(pol_path) || is_disallowed_os_target_dir(ffxi_path) {
         return Err("rejected protected OS or root target directory".into());
     }
@@ -659,7 +679,11 @@ pub fn repair_installation_registration(install: &Installation) -> Result<(), In
     #[cfg(not(target_os = "windows"))]
     {
         if let Some(ref pfx) = install.wine_prefix {
-            super::direct_reg::apply_registration_plan_linux(&plan, Path::new(pfx))?;
+            super::direct_reg::apply_registration_plan_linux(
+                &plan,
+                Path::new(pfx),
+                install.proton_path.as_deref(),
+            )?;
         }
         Ok(())
     }
