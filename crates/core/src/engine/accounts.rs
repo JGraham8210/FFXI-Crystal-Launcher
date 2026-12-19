@@ -760,6 +760,7 @@ pub(super) fn starter_profile(
         mute_in_background: n > 1,
         virtual_config: VirtualGameConfig::default(),
         windower_profile: None,
+        windower_path: None,
         ashita_ini: None,
         portrait: None,
         asset_pool: None,

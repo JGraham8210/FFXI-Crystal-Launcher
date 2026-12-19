@@ -72,6 +72,8 @@ pub struct AccountProfile {
     #[serde(default)]
     pub windower_profile: Option<String>,
     #[serde(default)]
+    pub windower_path: Option<String>,
+    #[serde(default)]
     pub ashita_ini: Option<String>,
     #[serde(default)]
     pub portrait: Option<String>,
@@ -443,6 +445,8 @@ pub struct AppSettings {
     pub default_windower_profile: Option<String>,
     #[serde(default)]
     pub default_ashita_ini: Option<String>,
+    #[serde(default)]
+    pub windower_paths: Vec<String>,
     pub windower_path: Option<String>,
     pub ashita_path: Option<String>,
     #[serde(default)]
@@ -514,6 +518,7 @@ impl Default for AppSettings {
             ah_server: "Asura".into(),
             default_windower_profile: None,
             default_ashita_ini: None,
+            windower_paths: Vec::new(),
             windower_path: None,
             ashita_path: None,
             installer_dir: None,
@@ -639,6 +644,7 @@ mod tests {
             mute_in_background: true,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -751,6 +757,7 @@ ah_server = "Asura"
                 ..Default::default()
             },
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,
@@ -897,6 +904,7 @@ ah_server = "Asura"
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,

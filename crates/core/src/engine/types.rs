@@ -252,6 +252,7 @@ pub enum EngineAction {
     ToggleAccountMuteBg(usize),
     UpdateAccountHook { idx: usize, hook: HookLayer },
     SetAccountWindowerProfile { idx: usize, profile: Option<String> },
+    SetAccountWindowerPath { idx: usize, path_index: Option<usize> },
     SetAccountAshitaIni { idx: usize, ini: Option<String> },
     UpdateAccountIdentity {
         idx: usize,
@@ -400,6 +401,8 @@ pub enum EngineAction {
     SetReShadePreset(PathBuf),
     ToggleReShade,
     SetWindowerPath(Option<String>),
+    AddWindowerPath(String),
+    RemoveWindowerPath(usize),
     SetAshitaPath(Option<String>),
     RepairInstall(String),
     LookupMarketQuote {
@@ -483,6 +486,8 @@ pub struct AccountView {
     pub install_id: String,
     pub hook: HookLayer,
     pub windower_profile: Option<String>,
+    pub windower_path: Option<String>,
+    pub windower_path_index: Option<usize>,
     pub ashita_ini: Option<String>,
     pub portrait: Option<String>,
     pub eco: EcoMode,

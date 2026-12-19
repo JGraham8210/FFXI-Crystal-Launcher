@@ -28,6 +28,7 @@ fn seed_six_shared_otp_accounts(engine: &mut Engine, differing_se_ids: bool, sec
             mute_in_background: false,
             virtual_config: VirtualGameConfig::default(),
             windower_profile: None,
+            windower_path: None,
             ashita_ini: None,
             portrait: None,
             asset_pool: None,

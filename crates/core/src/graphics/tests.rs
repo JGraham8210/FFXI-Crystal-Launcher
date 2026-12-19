@@ -101,6 +101,11 @@ FastVideoMemoryAccess                = false\r\n";
         assert!(dgvoodoo_installed(&dir));
 
         fs::write(dir.join("D3DImm.dll"), b"stale-d3dimm").unwrap();
+        let missing_host = root.join("missing-host.exe");
+        let err = sync_wrapper_host(&dir, &missing_host).unwrap_err();
+        assert!(err.to_string().contains(&missing_host.display().to_string()));
+        assert!(err.to_string().contains("Crystal's host executable"));
+
         let synced = sync_wrapper_host(&dir, &host_v2).unwrap();
         assert_eq!(fs::read(&synced).unwrap(), b"host-v2-updated");
         assert!(!dir.join("D3DImm.dll").exists());

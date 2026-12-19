@@ -266,9 +266,9 @@ try {
         Assert-ReleasePeBinary -PePath $hostBin -Label "pol.exe" -RequireLaa $true -ForbidCfgCet $true
     }
 
-    $appBin = Join-Path $targetDir "release\crystal.exe"
+    $appBin = Join-Path $targetDir "release\Crystal-Launcher.exe"
     if (-not (Test-Path $appBin)) { throw "Missing $appBin" }
-    Assert-ReleasePeBinary -PePath $appBin -Label "crystal.exe" -RequireLaa $true -RequireCfg (-not $SkipBuild) -RequireDependentLoadFlag (-not $SkipBuild)
+    Assert-ReleasePeBinary -PePath $appBin -Label "Crystal-Launcher.exe" -RequireLaa $true -RequireCfg (-not $SkipBuild) -RequireDependentLoadFlag (-not $SkipBuild)
 
     Write-Host "[3/4] Staging self-contained 1.2.9-compatible bundle into $OutDir..." -ForegroundColor Cyan
     $stagePath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }

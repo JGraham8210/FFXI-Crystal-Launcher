@@ -236,6 +236,33 @@ pub(crate) fn render_launch_tools_card(
                     }),
                     cx.listener(|this, _, _, cx| this.dispatch(EngineAction::SetWindowerPath(None), cx)),
                 ))
+                .child(vstack(6.0)
+                    .child(bold_txt(11.5, theme.ink2, t("Saved Windower paths")))
+                    .when(!snap.settings.windower_paths.is_empty(), |list| {
+                        list.children(snap.settings.windower_paths.iter().enumerate().map(|(i, path)| {
+                            hbetween(8.0)
+                                .id(SharedString::from(format!("sys-windower-saved-path-{i}")))
+                                .child(mono_txt(11.0, theme.sub, path.clone()).flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
+                                .child(action_btn(
+                                    SharedString::from(format!("sys-windower-remove-path-{i}")),
+                                    t("Remove"),
+                                    false,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| this.dispatch(EngineAction::RemoveWindowerPath(i), cx)),
+                                ))
+                        }))
+                    })
+                    .child(action_btn(
+                        "sys-windower-add-path",
+                        t("Add another Windower path…"),
+                        false,
+                        theme,
+                        cx.listener(|_, _, _, cx| {
+                            spawn_path_picker(true, true, t("Select Windower 4 folder or Hook.dll"), cx, |app, p, cx| {
+                                app.dispatch(EngineAction::AddWindowerPath(p.to_string_lossy().into_owned()), cx);
+                            });
+                        }),
+                    )))
                 .child(render_tool_path_row(
                     "sys-ashita-path",
                     t("Ashita v4 path"),

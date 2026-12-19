@@ -48,7 +48,7 @@ if [[ "$SKIP_BUILD" -eq 0 ]]; then
     CARGO_ENCODED_RUSTFLAGS="$ENCODED_FLAGS" CRYSTAL_HOST_EXE="$HOST_BIN" cargo build --release -p crystal-app
 fi
 
-APP_BIN="$TARGET_DIR/release/crystal"
+APP_BIN="$TARGET_DIR/release/Crystal-Launcher"
 [[ -f "$APP_BIN" ]] || { echo "Missing $APP_BIN" >&2; exit 1; }
 [[ -f "$HOST_BIN" ]] || { echo "Missing $HOST_BIN" >&2; exit 1; }
 

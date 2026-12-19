@@ -20,6 +20,7 @@ pub enum SheetField {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SheetDropdown {
     WindowerProfile,
+    WindowerPath,
     AshitaIni,
     CharSlot,
     Installation,

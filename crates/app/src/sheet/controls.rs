@@ -57,6 +57,11 @@ pub(super) fn render_launch_and_status_sections(
         .filter(|s| !s.trim().is_empty())
         .map(|p| display_profile_name(p, privacy_on))
         .unwrap_or_else(|| t("Default (Windower's default profile)").into());
+    let cur_windower_path_label = acc
+        .windower_path
+        .as_deref()
+        .map(|path| redact_user_path(path, privacy_on))
+        .unwrap_or_else(|| t("Default (launcher setting)").into());
     let cur_ashita_label = acc
         .ashita_ini
         .as_deref()
@@ -106,6 +111,15 @@ pub(super) fn render_launch_and_status_sections(
                         .when(acc.hook == HookLayer::Windower4, |el| {
                             el.child(
                                 vstack(6.0)
+                                    .child(render_windower_path_dropdown(
+                                        &cur_windower_path_label,
+                                        &snap.settings.windower_paths,
+                                        acc.windower_path_index,
+                                        draft.open_dropdown == Some(SheetDropdown::WindowerPath),
+                                        privacy_on,
+                                        theme,
+                                        cx,
+                                    ))
                                     .child(optional_profile_dropdown(
                                         ProfileDropdownSpec {
                                             slug: "wprof",
@@ -527,6 +541,56 @@ pub(super) fn build_profile_dropdown_options(
         opts.push((Some(cur.to_string()), format_item(cur, privacy_on)));
     }
     opts
+}
+
+fn render_windower_path_dropdown(
+    current_label: &str,
+    paths: &[String],
+    current_index: Option<usize>,
+    open: bool,
+    privacy_on: bool,
+    theme: SkylineTheme,
+    cx: &mut Context<CrystalApp>,
+) -> Div {
+    vstack(5.0)
+        .child(field_label(t("Windower path"), theme))
+        .child(dropdown_trigger(
+            "sheet-wpath-trigger",
+            current_label.to_string(),
+            open,
+            38.0,
+            theme,
+            toggle_sheet_dd(SheetDropdown::WindowerPath, cx),
+        ))
+        .when(open, |box_el| {
+            box_el.child(inline_menu(theme)
+                .child(menu_check_item(
+                    "sheet-wpath-opt-default",
+                    t("Default (launcher setting)"),
+                    current_index.is_none(),
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.sheet_draft.open_dropdown = None;
+                        if let Some(live_idx) = resolve_sheet_idx(this) {
+                            this.dispatch(EngineAction::SetAccountWindowerPath { idx: live_idx, path_index: None }, cx);
+                        }
+                    }),
+                ))
+                .children(paths.iter().enumerate().map(|(index, path)| {
+                    menu_check_item(
+                        SharedString::from(format!("sheet-wpath-opt-{index}")),
+                        redact_user_path(path, privacy_on),
+                        current_index == Some(index),
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.sheet_draft.open_dropdown = None;
+                            if let Some(live_idx) = resolve_sheet_idx(this) {
+                                this.dispatch(EngineAction::SetAccountWindowerPath { idx: live_idx, path_index: Some(index) }, cx);
+                            }
+                        }),
+                    )
+                })))
+        })
 }
 
 fn optional_profile_dropdown(

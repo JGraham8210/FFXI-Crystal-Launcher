@@ -229,7 +229,7 @@ use crate::util::reject_symlinks_in_tree;
         fs::create_dir_all(install_dir.join("assets")).unwrap();
         fs::create_dir_all(pkg_dir.join("assets")).unwrap();
 
-        let bin_name = if cfg!(windows) { "crystal.exe" } else { "crystal" };
+        let bin_name = if cfg!(windows) { "Crystal-Launcher.exe" } else { "crystal" };
         let target_exe = install_dir.join(bin_name);
         fs::write(&target_exe, b"old-crystal-v2.0.0").unwrap();
         fs::write(install_dir.join("pol.exe"), b"old-pol").unwrap();

@@ -150,6 +150,7 @@ pub fn feedback_for_action(
         | EngineAction::ToggleAccountMuteBg(_)
         | EngineAction::UpdateAccountHook { .. }
         | EngineAction::SetAccountWindowerProfile { .. }
+        | EngineAction::SetAccountWindowerPath { .. }
         | EngineAction::SetAccountAshitaIni { .. }
         | EngineAction::SetAccountAutoLogin { .. }
         | EngineAction::SetAccountPreSignIn { .. }

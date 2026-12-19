@@ -576,7 +576,7 @@ struct RepairRegSpec {
     ffxi_dir: String,
 }
 
-/// CLI entrypoint helper invoked by `crystal.exe --direct-install <spec.json>`.
+/// CLI entrypoint helper invoked by `Crystal-Launcher.exe --direct-install <spec.json>`.
 pub fn run_direct_install_cli_from_file(spec_path: &Path) -> Result<(), String> {
     let raw = read_bounded_job_json(spec_path, "direct-spec-")?;
     let spec: DirectInstallSpec = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
@@ -684,7 +684,7 @@ pub(super) fn read_repair_error_sidecar(err_path: &Path) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
-/// CLI entrypoint helper invoked by `crystal.exe --apply-install-reg <repair-spec.json>` on Windows.
+/// CLI entrypoint helper invoked by `Crystal-Launcher.exe --apply-install-reg <repair-spec.json>` on Windows.
 /// Rebuilds the deterministic PlayOnline/FFXI repair plan in-process rather than trusting arbitrary
 /// serialized registry entries across the UAC boundary.
 #[cfg(target_os = "windows")]

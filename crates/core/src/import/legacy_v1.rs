@@ -415,6 +415,7 @@ pub(crate) fn import_crystal_v1_from_records(
             mute_in_background,
             virtual_config,
             windower_profile,
+            windower_path: None,
             ashita_ini,
             portrait: None,
             asset_pool: None,

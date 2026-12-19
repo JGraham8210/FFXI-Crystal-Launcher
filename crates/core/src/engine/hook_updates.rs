@@ -184,6 +184,21 @@ impl Engine {
         );
     }
 
+    pub(super) fn add_windower_path(&mut self, raw: String) {
+        let Some(path) = resolve_custom_tool_path(Some(raw), "Hook.dll", "windower.exe") else {
+            self.logs.warn(
+                "tools",
+                "Ignored saved Windower path because neither Hook.dll nor Windower.exe was found there",
+            );
+            return;
+        };
+        if !self.config.settings.windower_paths.contains(&path) {
+            self.config.settings.windower_paths.push(path.clone());
+            self.save_config();
+            self.logs.info("tools", format!("Saved Windower 4 path -> {path}"));
+        }
+    }
+
     pub(super) fn set_custom_hook_path(&mut self, hook: HookLayer, raw: Option<String>) {
         let (label, dll_name, exe_name, exe_display) = match hook {
             HookLayer::Windower4 => ("Windower 4", "Hook.dll", "windower.exe", "Windower.exe"),

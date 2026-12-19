@@ -51,7 +51,7 @@ BEGIN\n\
             VALUE \"CompanyName\", \"Crystal Launcher\\0\"\n\
             VALUE \"FileDescription\", \"Crystal Launcher\\0\"\n\
             VALUE \"FileVersion\", \"{ver_quad}\\0\"\n\
-            VALUE \"InternalName\", \"crystal.exe\\0\"\n\
+            VALUE \"InternalName\", \"Crystal-Launcher.exe\\0\"\n\
             VALUE \"OriginalFilename\", \"Crystal-Launcher.exe\\0\"\n\
             VALUE \"ProductName\", \"Crystal Launcher\\0\"\n\
             VALUE \"ProductVersion\", \"{ver_quad}\\0\"\n\
@@ -77,7 +77,7 @@ END\n"
         let compiled = run_windres(prefixed_windres, windres_target, &rc_file, &res_obj)
             || run_windres("windres", windres_target, &rc_file, &res_obj);
         if compiled && res_obj.exists() {
-            println!("cargo:rustc-link-arg-bin=crystal={}", res_obj.display());
+            println!("cargo:rustc-link-arg-bin=Crystal-Launcher={}", res_obj.display());
         }
     } else {
         let res_file = out_dir.join("crystal.res");
@@ -92,7 +92,7 @@ END\n"
                 .unwrap_or(false);
 
         if compiled && res_file.exists() {
-            println!("cargo:rustc-link-arg-bin=crystal={}", res_file.display());
+            println!("cargo:rustc-link-arg-bin=Crystal-Launcher={}", res_file.display());
         }
     }
 }
@@ -222,6 +222,12 @@ fn stage_embedded_host(manifest_dir: &Path, out_dir: &Path) {
     {
         fs::write(&dest, bytes).expect("write embedded_pol.exe");
         return;
+    }
+
+    if std::env::var("PROFILE").as_deref() == Ok("release")
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows")
+    {
+        panic!("Windows release builds require the 32-bit pol.exe host; run scripts/build-release.ps1 or set CRYSTAL_HOST_EXE to a built host");
     }
 
     // Empty placeholder when `pol.exe` is not pre-built (e.g. debug/check/test runs).

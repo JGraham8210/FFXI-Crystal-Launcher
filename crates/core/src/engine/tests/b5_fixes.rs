@@ -84,6 +84,46 @@ fn attach_mock_host(
 }
 
 #[test]
+fn account_windower_path_overrides_global_and_falls_back_after_removal() {
+    let dir = TestDir::new("account-windower-path");
+    let mut engine = new_seeded_for_test(&dir);
+    let global_dir = dir.join("Windower-global");
+    let account_dir = dir.join("Windower-account");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    std::fs::create_dir_all(&account_dir).unwrap();
+    let global_hook = global_dir.join("Hook.dll");
+    let account_hook = account_dir.join("Hook.dll");
+    std::fs::write(&global_hook, b"global").unwrap();
+    std::fs::write(&account_hook, b"account").unwrap();
+    engine.config.settings.windower_path = Some(global_hook.to_string_lossy().into_owned());
+
+    engine.dispatch(EngineAction::AddWindowerPath(
+        account_dir.to_string_lossy().into_owned(),
+    ));
+    assert_eq!(
+        engine.config.settings.windower_paths,
+        vec![account_hook.to_string_lossy().into_owned()]
+    );
+    engine.dispatch(EngineAction::SetAccountWindowerPath {
+        idx: 0,
+        path_index: Some(0),
+    });
+    let (_, _, selected_spec) = engine.build_launch_spec(0, true, true).unwrap();
+    assert_eq!(
+        selected_spec.hook_dll_path.as_deref(),
+        Some(account_hook.to_string_lossy().as_ref())
+    );
+
+    engine.dispatch(EngineAction::RemoveWindowerPath(0));
+    assert!(engine.config.accounts[0].windower_path.is_none());
+    let (_, _, fallback_spec) = engine.build_launch_spec(0, true, true).unwrap();
+    assert_eq!(
+        fallback_spec.hook_dll_path.as_deref(),
+        Some(global_hook.to_string_lossy().as_ref())
+    );
+}
+
+#[test]
 fn beta4_wrapper_startup_race_gates_auto_presign_clears_errors_and_resumes_on_ready() {
     let dir = TestDir::new("b5-wrapper-race");
     let fake_host = dir.join("pol.exe");

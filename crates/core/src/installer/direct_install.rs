@@ -191,7 +191,7 @@ pub(super) fn effective_dx_redist_dir(dx_dir: Option<PathBuf>) -> Option<String>
 }
 
 /// Run the entire direct install pipeline in-process (runs directly on Linux/Proton, or inside
-/// the single elevated `crystal.exe --direct-install <spec.json>` helper on Windows).
+/// the single elevated `Crystal-Launcher.exe --direct-install <spec.json>` helper on Windows).
 pub fn execute_direct_install_in_process<F>(
     spec: &DirectInstallSpec,
     cancel: &Arc<AtomicBool>,

@@ -50,7 +50,9 @@ impl Engine {
         let hook_dll_path = match acc.hook {
             HookLayer::Vanilla => None,
             HookLayer::Windower4 => resolve_hook_dll_path(
-                self.config.settings.windower_path.as_deref(),
+                acc.windower_path
+                    .as_deref()
+                    .or(self.config.settings.windower_path.as_deref()),
                 "Hook.dll",
             )
             .or_else(|| self.discovered.windower_hook_dll.clone())

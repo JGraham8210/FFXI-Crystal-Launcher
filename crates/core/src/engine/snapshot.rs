@@ -120,6 +120,10 @@ impl Engine {
                     install_id: acc.install_id.clone(),
                     hook: acc.hook,
                     windower_profile: acc.windower_profile.clone(),
+                    windower_path: acc.windower_path.as_deref().map(&scrub),
+                    windower_path_index: acc.windower_path.as_ref().and_then(|path| {
+                        self.config.settings.windower_paths.iter().position(|saved| saved == path)
+                    }),
                     ashita_ini: acc.ashita_ini.clone(),
                     portrait: if masked { None } else { acc.portrait.clone() },
                     eco: acc.eco,
@@ -221,6 +225,7 @@ impl Engine {
         let mut settings_view = self.config.settings.clone();
         if masked {
             settings_view.windower_path = settings_view.windower_path.as_deref().map(&scrub);
+            settings_view.windower_paths = settings_view.windower_paths.iter().map(|path| scrub(path)).collect();
             settings_view.ashita_path = settings_view.ashita_path.as_deref().map(&scrub);
             settings_view.installer_dir = settings_view.installer_dir.as_deref().map(&scrub);
             settings_view.install_prefix_dir =

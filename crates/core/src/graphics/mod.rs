@@ -628,7 +628,15 @@ pub fn sync_wrapper_host(dir: &Path, source_host: &Path) -> io::Result<PathBuf> 
 
     let dst = dir.join("pol.exe");
     sweep_stale_old_host_binaries(dir);
-    let expected = fs::read(source_host)?;
+    let expected = fs::read(source_host).map_err(|err| {
+        io::Error::new(
+            err.kind(),
+            format!(
+                "Cannot read Crystal's host executable '{}' for dgVoodoo2: {err}",
+                source_host.display()
+            ),
+        )
+    })?;
     if fs::read(&dst).ok().as_deref() != Some(expected.as_slice()) {
         write_host_exe_resilient(&dst, &expected)?;
     }

@@ -28,6 +28,14 @@ impl Engine {
                     self.save_config();
                 }
             }
+            EngineAction::SetAccountWindowerPath { idx, path_index } => {
+                let path = path_index
+                    .and_then(|path_idx| self.config.settings.windower_paths.get(path_idx).cloned());
+                if let Some(acc) = self.config.accounts.get_mut(idx) {
+                    acc.windower_path = path;
+                    self.save_config();
+                }
+            }
             EngineAction::SetAccountAshitaIni { idx, ini } => {
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
                     acc.ashita_ini = ini.filter(|s| !s.trim().is_empty());
@@ -483,6 +491,18 @@ impl Engine {
             EngineAction::ToggleReShade => self.toggle_reshade(),
             EngineAction::SetWindowerPath(raw) => {
                 self.set_custom_hook_path(HookLayer::Windower4, raw)
+            }
+            EngineAction::AddWindowerPath(raw) => self.add_windower_path(raw),
+            EngineAction::RemoveWindowerPath(index) => {
+                if index < self.config.settings.windower_paths.len() {
+                    let removed = self.config.settings.windower_paths.remove(index);
+                    for account in &mut self.config.accounts {
+                        if account.windower_path.as_deref() == Some(removed.as_str()) {
+                            account.windower_path = None;
+                        }
+                    }
+                    self.save_config();
+                }
             }
             EngineAction::SetAshitaPath(raw) => self.set_custom_hook_path(HookLayer::Ashita4, raw),
             EngineAction::RepairInstall(inst_id) => self.start_retail_job(inst_id, Vec::new(), true),

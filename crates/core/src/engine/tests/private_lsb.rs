@@ -52,6 +52,7 @@ fn add_lsb_test_account(
         },
         hook: HookLayer::Vanilla,
         windower_profile: None,
+        windower_path: None,
         ashita_ini: None,
         eco: EcoMode::Full,
         asset_pool: None,
