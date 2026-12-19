@@ -709,6 +709,26 @@ pub(super) fn read_text_ini(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8(raw).unwrap_or_else(|e| decode_windows_1252(e.as_bytes())))
 }
 
+/// Read `[DirectX] Resolution` from managed `dgVoodoo.conf` when explicitly forced
+/// (returns `None` when absent, unreadable, or set to `unforced`).
+pub fn read_dgvoodoo_forced_resolution(data_dir: &Path) -> Option<String> {
+    let conf_path = dgvoodoo_dir(data_dir).join("dgVoodoo.conf");
+    if !is_real_file(&conf_path) {
+        return None;
+    }
+    let text = read_text_ini(&conf_path).ok()?;
+    for (section, key, value) in entries(&text) {
+        if section.eq_ignore_ascii_case("DirectX") && key.eq_ignore_ascii_case("Resolution") {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("unforced") {
+                return Some(trimmed.to_string());
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// Replace or reset `dgVoodoo.conf` inside the managed wrapper folder.
 pub fn apply_dgvoodoo_config(data_dir: &Path, custom_conf: Option<&Path>) -> io::Result<()> {
     let dir = dgvoodoo_dir(data_dir);

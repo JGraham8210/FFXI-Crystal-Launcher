@@ -172,6 +172,8 @@ pub enum HostCommand {
     ReconnectController,
     /// Update background audio session muting live without restarting the game.
     SetMuteInBackground { enabled: bool },
+    /// Update unfocused controller input blocking live without restarting the game.
+    SetBlockUnfocusedPad { enabled: bool },
     /// Authoritative OS/compositor focus override for environments (e.g. Linux Wayland under
     /// Wine/XWayland) where Win32 `GetForegroundWindow()` cannot observe native desktop windows.
     /// `Some(bool)` overrides focus; `None` restores pure Win32 focus detection.
@@ -281,6 +283,10 @@ impl fmt::Debug for HostCommand {
             Self::ReconnectController => f.write_str("ReconnectController"),
             Self::SetMuteInBackground { enabled } => f
                 .debug_struct("SetMuteInBackground")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetBlockUnfocusedPad { enabled } => f
+                .debug_struct("SetBlockUnfocusedPad")
                 .field("enabled", enabled)
                 .finish(),
             Self::SetExternalFocus { focused } => f
@@ -558,6 +564,7 @@ mod tests {
             eco: EcoMode::Full,
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Stock,
+            low_va_compat: false,
             native_fps: NativeFpsMode::Off,
             anisotropic_filtering: AnisoMode::Off,
             ultrawide_aspect: false,
@@ -586,6 +593,7 @@ mod tests {
                 resolved_server_ip: [127, 0, 0, 1],
                 local_view_port: 51234,
                 hairpin: true,
+                view_proxy_token: Some("fedcba9876543210fedcba9876543210".into()),
             }),
         };
 
@@ -596,6 +604,7 @@ mod tests {
             let cmd_dbg = format!("{cmd:?}");
             assert!(cmd_dbg.contains("session_hash: \"<redacted>\""));
             assert!(!cmd_dbg.contains("187") && !cmd_dbg.contains("187, 187"));
+            assert!(!cmd_dbg.contains("fedcba9876543210"));
             assert!(!cmd_dbg.contains("PolSecretPassword"));
             cmd.zeroize_secrets();
             match &cmd {
@@ -604,6 +613,13 @@ mod tests {
                     assert_eq!(
                         spec.private_session.as_ref().unwrap().session_hash,
                         [0u8; 16]
+                    );
+                    assert!(
+                        spec.private_session
+                            .as_ref()
+                            .unwrap()
+                            .view_proxy_token
+                            .is_none()
                     );
                 }
                 _ => panic!("unexpected variant"),

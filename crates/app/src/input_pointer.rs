@@ -7,9 +7,47 @@ use crystal_core::gamepad::{
 };
 use crystal_core::{
     compute_multi_monitor_layout_rects, monitor_for_point, snap_resize_edge, snap_window_rect,
-    AppSnapshot, EngineAction,
+    AppSnapshot, EngineAction, LinuxCompositor, WindowControlMode,
 };
 use gpui_kit::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArrowKeyAction {
+    Nudge(i32, i32),
+    StepAccount(isize),
+}
+
+pub(crate) fn window_control_mode_supports_move(
+    linux_compositor: Option<LinuxCompositor>,
+) -> bool {
+    let mode = linux_compositor
+        .map(LinuxCompositor::window_control_mode)
+        .unwrap_or(WindowControlMode::DirectWin32);
+    mode != WindowControlMode::WaylandSizeOnly
+}
+
+pub(crate) fn resolve_arrow_key_action(
+    key: &str,
+    shift: bool,
+    on_windows_tab: bool,
+    linux_compositor: Option<LinuxCompositor>,
+) -> Option<ArrowKeyAction> {
+    if on_windows_tab && window_control_mode_supports_move(linux_compositor) {
+        let step = if shift { 10 } else { 1 };
+        return match key {
+            "left" => Some(ArrowKeyAction::Nudge(-step, 0)),
+            "right" => Some(ArrowKeyAction::Nudge(step, 0)),
+            "up" => Some(ArrowKeyAction::Nudge(0, -step)),
+            "down" => Some(ArrowKeyAction::Nudge(0, step)),
+            _ => None,
+        };
+    }
+    match key {
+        "up" => Some(ArrowKeyAction::StepAccount(-1)),
+        "down" => Some(ArrowKeyAction::StepAccount(1)),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PadNavEvent {
@@ -316,5 +354,43 @@ mod tests {
         assert_eq!(controller_nav_edge(0, PAD_A), Some(PadNavEvent::PrimaryAction));
         assert_eq!(Page::Home.step(1), Page::Friends);
         assert_eq!(Page::Home.step(-1), Page::Settings);
+    }
+
+    #[core::prelude::v1::test]
+    fn arrow_nudge_is_gated_on_window_move_support_and_falls_through_on_wayland_size_only() {
+        assert!(window_control_mode_supports_move(None));
+        assert!(window_control_mode_supports_move(Some(LinuxCompositor::Niri)));
+        assert!(window_control_mode_supports_move(Some(LinuxCompositor::Hyprland)));
+        assert!(window_control_mode_supports_move(Some(LinuxCompositor::Sway)));
+        assert!(window_control_mode_supports_move(Some(LinuxCompositor::I3)));
+        assert!(!window_control_mode_supports_move(Some(LinuxCompositor::KdePlasma)));
+        assert!(!window_control_mode_supports_move(Some(LinuxCompositor::Gnome)));
+        assert!(!window_control_mode_supports_move(Some(LinuxCompositor::Cosmic)));
+        assert!(!window_control_mode_supports_move(Some(LinuxCompositor::WaylandOther)));
+
+        assert_eq!(
+            resolve_arrow_key_action("up", false, true, Some(LinuxCompositor::Niri)),
+            Some(ArrowKeyAction::Nudge(0, -1))
+        );
+        assert_eq!(
+            resolve_arrow_key_action("right", true, true, None),
+            Some(ArrowKeyAction::Nudge(10, 0))
+        );
+        assert_eq!(
+            resolve_arrow_key_action("up", false, true, Some(LinuxCompositor::KdePlasma)),
+            Some(ArrowKeyAction::StepAccount(-1))
+        );
+        assert_eq!(
+            resolve_arrow_key_action("down", false, true, Some(LinuxCompositor::Gnome)),
+            Some(ArrowKeyAction::StepAccount(1))
+        );
+        assert_eq!(
+            resolve_arrow_key_action("left", false, true, Some(LinuxCompositor::KdePlasma)),
+            None
+        );
+        assert_eq!(
+            resolve_arrow_key_action("right", true, true, Some(LinuxCompositor::WaylandOther)),
+            None
+        );
     }
 }

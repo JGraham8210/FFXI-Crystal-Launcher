@@ -160,6 +160,36 @@ pub(super) struct DirectExtractOutput {
     pub(super) polp_files_applied: usize,
 }
 
+pub(super) fn plan_win_dirs_for_spec(spec: &DirectInstallSpec) -> (String, String) {
+    #[cfg(target_os = "windows")]
+    {
+        (
+            spec.pol_dir.to_string_lossy().replace('/', "\\"),
+            spec.ffxi_dir.to_string_lossy().replace('/', "\\"),
+        )
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let pfx = spec.wine_prefix.as_deref().map(|p| p.to_string_lossy());
+        (
+            crate::runner::linux_path_to_wine(&spec.pol_dir.to_string_lossy(), pfx.as_deref()),
+            crate::runner::linux_path_to_wine(&spec.ffxi_dir.to_string_lossy(), pfx.as_deref()),
+        )
+    }
+}
+
+pub(super) fn effective_dx_redist_dir(dx_dir: Option<PathBuf>) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        dx_dir.map(|p| p.to_string_lossy().into_owned())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = dx_dir;
+        None
+    }
+}
+
 /// Run the entire direct install pipeline in-process (runs directly on Linux/Proton, or inside
 /// the single elevated `crystal.exe --direct-install <spec.json>` helper on Windows).
 pub fn execute_direct_install_in_process<F>(
@@ -295,10 +325,9 @@ where
         0,
     );
 
+    let (pol_win_dir, ffxi_win_dir) = plan_win_dirs_for_spec(spec);
     #[cfg(target_os = "windows")]
-    let (pol_win_dir, ffxi_win_dir, grant_acl_dirs) = {
-        let p = spec.pol_dir.to_string_lossy().replace('/', "\\");
-        let f = spec.ffxi_dir.to_string_lossy().replace('/', "\\");
+    let grant_acl_dirs = {
         let mut acl = Vec::new();
         if let Some(parent) = spec.pol_dir.parent().and_then(|d| d.parent()) {
             let parent_str = parent.to_string_lossy().replace('/', "\\");
@@ -306,16 +335,12 @@ where
                 acl.push(parent_str);
             }
         }
-        (p, f, acl)
+        acl
     };
     #[cfg(not(target_os = "windows"))]
-    let (pol_win_dir, ffxi_win_dir, grant_acl_dirs) = {
-        let pfx = spec.wine_prefix.as_deref().map(|p| p.to_string_lossy());
-        let p = crate::runner::linux_path_to_wine(&spec.pol_dir.to_string_lossy(), pfx.as_deref());
-        let f =
-            crate::runner::linux_path_to_wine(&spec.ffxi_dir.to_string_lossy(), pfx.as_deref());
-        (p, f, Vec::new())
-    };
+    let grant_acl_dirs: Vec<String> = Vec::new();
+
+    let dx_redist_dir = effective_dx_redist_dir(extracted.dx_redist_dir);
 
     let reg_plan = build_registration_plan_from_msis(
         spec.region,
@@ -324,9 +349,7 @@ where
         &pol_win_dir,
         &ffxi_win_dir,
         grant_acl_dirs,
-        extracted
-            .dx_redist_dir
-            .map(|p| p.to_string_lossy().into_owned()),
+        dx_redist_dir,
     );
 
     let reg_res: Result<(), InstallerError> = {

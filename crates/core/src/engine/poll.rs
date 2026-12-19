@@ -29,6 +29,7 @@ impl Engine {
     /// telemetry ticks update internal session state without flagging a UI redraw.
     pub fn poll_events_with_visibility(&mut self, ui_visible: bool) -> bool {
         let mut changed = false;
+        self.drain_hotkey_errors();
         while let Ok(hk) = self.hotkey_rx.try_recv() {
             self.handle_hotkey(hk);
             changed = true;
@@ -207,6 +208,7 @@ impl Engine {
         changed |= self.poll_hook_manager_events();
         changed |= self.poll_host_events(ui_visible);
         changed |= self.poll_scheduled_timers();
+        self.sync_hotkey_tracked_games();
 
         // Keep Linux Wayland compositors' authoritative window focus synced into live Wine hosts
         // so Eco / Zero-GPU / Ghost activate immediately whenever focus moves to native apps.
@@ -771,17 +773,17 @@ pub(super) fn format_compact_duration(secs: u64) -> String {
 
 pub(super) fn ensure_and_open_dir(dir: &Path) {
     let _ = std::fs::create_dir_all(dir);
-    open_folder_in_shell(dir);
+    open_path_in_shell(dir);
 }
 
-fn open_folder_in_shell(dir: &Path) {
+pub(super) fn open_path_in_shell(path: &Path) {
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(dir).spawn();
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(mut child) = std::process::Command::new("xdg-open").arg(dir).spawn() {
+        if let Ok(mut child) = std::process::Command::new("xdg-open").arg(path).spawn() {
             let _ = std::thread::Builder::new()
                 .name("crystal-xdg-open-reap".into())
                 .spawn(move || {

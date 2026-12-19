@@ -119,17 +119,25 @@ impl Engine {
                                 mode: self.config.settings.native_fps,
                             },
                         );
-                        let mute_bg = self
+                        let (mute_bg, block_pad) = self
                             .config
                             .accounts
                             .iter()
                             .find(|a| a.id == account_id)
-                            .is_some_and(|a| {
-                                a.mute_in_background || self.config.settings.mute_bg_boxes
-                            });
+                            .map(|a| {
+                                (
+                                    a.mute_in_background || self.config.settings.mute_bg_boxes,
+                                    a.block_unfocused_pad,
+                                )
+                            })
+                            .unwrap_or((self.config.settings.mute_bg_boxes, true));
                         let _ = self.supervisor.send(
                             &account_id,
                             HostCommand::SetMuteInBackground { enabled: mute_bg },
+                        );
+                        let _ = self.supervisor.send(
+                            &account_id,
+                            HostCommand::SetBlockUnfocusedPad { enabled: block_pad },
                         );
                     }
                     if let Some(ref inst_id) = acc_install_id {
@@ -192,6 +200,7 @@ impl Engine {
                         }
                         RuntimeStage::SignedIn => {
                             live_sessions_dirty = true;
+                            discord_presence_dirty = true;
                             self.maintenance_detected_until = None;
                             self.clear_host_totp_state(
                                 &account_id,
@@ -199,43 +208,67 @@ impl Engine {
                                 &mut freed_prestage_buckets,
                                 &mut settled_totp_ids,
                             );
-                            let session = self.sessions.entry(account_id.clone()).or_default();
-                            session.needs_otp = false;
-                            if let Some(t0) = session.launch_started_at.take() {
-                                self.logs.info(
-                                    "timing",
-                                    format!(
-                                        "'{acc_label}' pre-sign-in ready in {:.2}s (instant play armed)",
-                                        t0.elapsed().as_secs_f64()
-                                    ),
-                                );
-                            }
-                            session.logged_d3d_milestone = false;
-                            // Record playtime when returning from an FFXI session (Keep Signed In).
-                            let elapsed = session
-                                .started_at
-                                .take()
-                                .map(|t| t.elapsed().as_secs())
-                                .unwrap_or(0);
-                            session.started_unix = None;
-                            session.started_clock = None;
-                            session.telemetry = Telemetry::default();
-                            session.parked = false;
-                            session.signed_in = true;
-                            session.pre_signing_in = false;
-                            session.reattached = false;
-                            session.external_live = false;
-                            session.shutdown_requested = false;
-                            session.consecutive_auth_failures = 0;
-                            session.lamp = AccountLamp::SignedIn;
-                            session.status_text = stage.label();
+                            let (elapsed, will_auto_start) = {
+                                let session = self.sessions.entry(account_id.clone()).or_default();
+                                session.needs_otp = false;
+                                if let Some(t0) = session.launch_started_at.take() {
+                                    self.logs.info(
+                                        "timing",
+                                        format!(
+                                            "'{acc_label}' pre-sign-in ready in {:.2}s (instant play armed)",
+                                            t0.elapsed().as_secs_f64()
+                                        ),
+                                    );
+                                }
+                                session.logged_d3d_milestone = false;
+                                // Record playtime when returning from an FFXI session (Keep Signed In).
+                                let elapsed = session
+                                    .started_at
+                                    .take()
+                                    .map(|t| t.elapsed().as_secs())
+                                    .unwrap_or(0);
+                                session.started_unix = None;
+                                session.started_clock = None;
+                                session.telemetry = Telemetry::default();
+                                session.parked = false;
+                                session.signed_in = true;
+                                session.pre_signing_in = false;
+                                session.reattached = false;
+                                session.external_live = false;
+                                session.shutdown_requested = false;
+                                session.consecutive_auth_failures = 0;
+                                session.lamp = AccountLamp::SignedIn;
+                                session.status_text = stage.label();
+                                let will_auto_start = session.pending_start_after_signin;
+                                if will_auto_start {
+                                    session.pending_start_after_signin = false;
+                                }
+                                (elapsed, will_auto_start)
+                            };
                             self.crashed.retain(|c| c.account_id != account_id);
 
-                            if session.pending_start_after_signin {
-                                session.pending_start_after_signin = false;
+                            if will_auto_start {
                                 auto_start_after_signin_ids.push(account_id.clone());
                             } else {
                                 auto_roster_ids.push(account_id.clone());
+                                // Reopen PlayOnline Friends messaging when returning from FFXI
+                                // (Keep Signed In) or finishing an idle PlayOnline pre-sign-in.
+                                if let PolSocialState::InGameSuspended {
+                                    account_id: ref sid,
+                                    ref pol_id,
+                                    ..
+                                } = self.social_state
+                                    && sid == &account_id
+                                {
+                                    self.social_state = PolSocialState::SignedIn {
+                                        account_id: sid.clone(),
+                                        pol_id: pol_id.clone(),
+                                        updated_at: chrono::Local::now()
+                                            .format("%H:%M:%S")
+                                            .to_string(),
+                                        endpoint_note: "Reopened after FFXI exit".into(),
+                                    };
+                                }
                             }
 
                             if elapsed > 0 {
@@ -821,6 +854,7 @@ impl Engine {
         }
         if live_sessions_dirty {
             self.sync_live_sessions_file();
+            self.sync_hotkey_tracked_games();
         }
         #[cfg(not(test))]
         if discord_presence_dirty && self.config.settings.discord_rpc {

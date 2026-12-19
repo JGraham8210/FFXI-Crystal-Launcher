@@ -706,6 +706,8 @@ mod tests {
             window_size: None,
             sound_enabled: true,
             virtual_dwords: std::collections::BTreeMap::new(),
+            effective_dwords: std::collections::BTreeMap::new(),
+            overrides: crystal_core::AccountOverrideDiagnostics::default(),
             pad_flags: [false; 6],
             padsin: [0; 32],
             playtime_secs: 0,

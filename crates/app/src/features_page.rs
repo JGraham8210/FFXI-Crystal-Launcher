@@ -1,5 +1,6 @@
 mod addons;
 mod addons_github;
+mod addons_order;
 mod addons_profiles;
 mod clients;
 mod windows;
@@ -120,8 +121,8 @@ pub fn render_features_page(
         EcoPolicy::peek_label(snap.settings.eco_policy.zero_gpu_peek_x10),
     );
     let hm = &snap.hook_manager;
-    let w_enabled = hm.windower_items.iter().filter(|i| i.enabled).count();
-    let a_enabled = hm.ashita_items.iter().filter(|i| i.enabled).count();
+    let w_enabled = addons_order::count_active_hook_items(&hm.windower_items);
+    let a_enabled = addons_order::count_active_hook_items(&hm.ashita_items);
     let addons_sub = fmt::hook_manager_nav_summary(
         w_enabled,
         a_enabled,
@@ -366,6 +367,8 @@ fn hotkey_capture_cell(
         .border_1()
         .border_color(if recording { theme.ice } else if conflict { theme.warn } else { theme.line })
         .bg(if recording { theme.fill2 } else { theme.field })
+        .hover(move |s| s.bg(theme.fill2).border_color(theme.ice))
+        .active(|s| s.opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
         .child(label_el.min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis())
@@ -430,8 +433,7 @@ fn render_hotkey_row(
                         cx.listener(move |this, _, _, cx| {
                             this.clear_transient_inputs();
                             this.features_tab = FeaturesTab::Hotkeys;
-                            this.hotkey_capture = Some(CaptureTarget::Keyboard(act_kb.clone()));
-                            cx.notify();
+                            this.set_hotkey_capture(Some(CaptureTarget::Keyboard(act_kb.clone())), cx);
                         }),
                     ))
                 })
@@ -445,8 +447,7 @@ fn render_hotkey_row(
                     cx.listener(move |this, _, _, cx| {
                         this.clear_transient_inputs();
                         this.features_tab = FeaturesTab::Hotkeys;
-                        this.hotkey_capture = Some(CaptureTarget::Controller(act_pad.clone()));
-                        cx.notify();
+                        this.set_hotkey_capture(Some(CaptureTarget::Controller(act_pad.clone())), cx);
                     }),
                 ))
                 .child(

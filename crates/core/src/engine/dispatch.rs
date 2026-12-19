@@ -95,11 +95,35 @@ impl Engine {
             EngineAction::SetEcoPolicy(policy) => {
                 self.config.settings.eco_policy = policy;
                 self.broadcast_eco_command(|_| HostCommand::SetEcoPolicy(policy));
+                self.sync_xiris_fps_limits_if_installed(policy.foreground_fps_cap, None);
                 self.save_config();
+            }
+            EngineAction::ApplyEcoToAll(mode) => self.apply_eco_to_all(mode),
+            EngineAction::SetLowVaCompat(enabled) => {
+                if self.config.settings.low_va_compat != enabled {
+                    self.config.settings.low_va_compat = enabled;
+                    self.logs.info(
+                        "engine",
+                        format!(
+                            "Low-VA compatibility mode {} (takes effect on next launch)",
+                            if enabled { "enabled" } else { "disabled" }
+                        ),
+                    );
+                    self.save_config();
+                }
+            }
+            EngineAction::SetHotkeyCaptureSuspended(suspended) => {
+                self.hotkeys.set_capture_suspended(suspended);
+                self.drain_hotkey_errors();
             }
             EngineAction::SetAssetPool(pool) => {
                 if self.config.settings.asset_pool != pool {
                     self.config.settings.asset_pool = pool;
+                    for acc in &mut self.config.accounts {
+                        if acc.asset_pool == Some(pool) {
+                            acc.asset_pool = None;
+                        }
+                    }
                     self.logs.info(
                         "pool",
                         format!(
@@ -148,6 +172,7 @@ impl Engine {
                     self.config.settings.global_hotkeys,
                     &self.config.settings.hotkeys,
                 );
+                self.drain_hotkey_errors();
                 self.logs.info(
                     "hotkeys",
                     format!(
@@ -198,6 +223,7 @@ impl Engine {
                     self.config.settings.global_hotkeys,
                     &self.config.settings.hotkeys,
                 );
+                self.drain_hotkey_errors();
                 self.logs.info(
                     "hotkeys",
                     format!("Controller window swap -> Next: {next_lbl}, Prev: {prev_lbl}"),
@@ -485,6 +511,10 @@ impl Engine {
                         let _ = self
                             .supervisor
                             .send(&acc_id, HostCommand::SetEcoMode(updated));
+                        self.sync_xiris_fps_limits_if_installed(
+                            self.config.settings.eco_policy.foreground_fps_cap,
+                            updated.target_fps(),
+                        );
                         self.save_config();
                     }
                 }
@@ -501,6 +531,10 @@ impl Engine {
                     let acc_id = acc.id.clone();
                     let acc_name = acc.name.clone();
                     let _ = self.supervisor.send(&acc_id, HostCommand::SetEcoMode(mode));
+                    self.sync_xiris_fps_limits_if_installed(
+                        self.config.settings.eco_policy.foreground_fps_cap,
+                        mode.target_fps(),
+                    );
                     self.logs.info(
                         format!("eco::{acc_name}"),
                         format!("Background mode -> {}", mode.label()),

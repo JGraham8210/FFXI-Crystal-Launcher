@@ -5,6 +5,7 @@
 //! [`crate::d3d8_present`].
 
 use crate::d3d8::gfx_state;
+use crate::d3d8_policy::should_skip_d3d8_iat_module;
 pub use crate::d3d8_present::arm_ffxi_runtime_probes;
 use crate::d3d8_present::{
     dispatch_set_texture_stage_state, dispatch_set_transform, dispatch_set_vertex_shader,
@@ -12,8 +13,7 @@ use crate::d3d8_present::{
     reset_present_state,
 };
 use crate::iat::{
-    is_readable_range, module_image_slice, patch_iat_all_modules, patch_iat_in_module,
-    patch_vtable_slot,
+    is_readable_range, loaded_modules, module_image_slice, patch_iat_in_module, patch_vtable_slot,
 };
 use crate::win32_util::win::{module_from_address, module_path_and_basename};
 use crate::window::{apply_desired_placement, x86_window};
@@ -236,13 +236,33 @@ unsafe fn install_d3d_create8_with(
 
 pub unsafe fn install_in_module(module: *mut c_void) {
     unsafe {
+        if module_path_and_basename(module)
+            .is_some_and(|(_, base)| should_skip_d3d8_iat_module(&base))
+        {
+            return;
+        }
         install_d3d_create8_with(|r| patch_iat_in_module(module, "d3d8.dll", "Direct3DCreate8", r));
     }
 }
 
+/// Patch `d3d8.dll!Direct3DCreate8` across loaded non-kernel modules while skipping `Ashita.dll`
+/// and `Hook.dll` so hook layers' own `DetourAttach` / proxy init always detours `d3d8.dll` cleanly.
 pub unsafe fn install_all() {
     unsafe {
-        install_d3d_create8_with(|r| patch_iat_all_modules("d3d8.dll", "Direct3DCreate8", r));
+        let self_mod = GetModuleHandleA(std::ptr::null());
+        for module in loaded_modules() {
+            if module == self_mod {
+                continue;
+            }
+            if module_path_and_basename(module)
+                .is_some_and(|(_, base)| should_skip_d3d8_iat_module(&base))
+            {
+                continue;
+            }
+            install_d3d_create8_with(|r| {
+                patch_iat_in_module(module, "d3d8.dll", "Direct3DCreate8", r)
+            });
+        }
     }
 }
 

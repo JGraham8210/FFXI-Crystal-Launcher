@@ -38,6 +38,7 @@ fn patches_real_ashita_v4_boot_ini_cleanly() {
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
+        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -151,6 +152,7 @@ fn ashita_registry_syncs_0000_0028_0044_and_preserves_client_resolution_over_out
         eco: EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
+        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -472,6 +474,7 @@ fn sibling_launch_plan_handles_pol_and_linux_ashita_without_trampoline_and_trans
         eco: crystal_ipc::EcoMode::Full,
         eco_policy: crystal_ipc::EcoPolicy::default(),
         asset_pool: crystal_ipc::AssetPoolSize::Stock,
+        low_va_compat: false,
         native_fps: crystal_ipc::NativeFpsMode::Off,
         anisotropic_filtering: crystal_ipc::AnisoMode::Off,
         ultrawide_aspect: false,
@@ -589,4 +592,177 @@ fn direct_proton_compat_env_falls_back_when_prefix_or_steam_missing() {
     );
     assert_eq!(compat2, PathBuf::from("/home/u/compat"));
     assert_eq!(client2, PathBuf::from("/home/u/.local/share/Steam"));
+}
+
+#[test]
+fn patch_ashita_boot_ini_strips_utf8_bom_and_patches_retail_language() {
+    let bom_ini = "\u{FEFF}[ashita.boot]\nfile = pol.exe\ncommand = /old\ngamemodule = ffximain.dll\n\n\
+                   [ashita.launcher]\nautoclose = 0\n\n\
+                   [ashita.language]\nplayonline = 2\nashita = 2\n";
+    let mut spec = LaunchSpec {
+        account_id: "jp-main".into(),
+        display_name: "JP Main".into(),
+        target: ServerTarget::Retail { region: Region::Jp },
+        hook: HookLayer::Ashita4,
+        hook_dll_path: None,
+        windower_profile: None,
+        ashita_ini: None,
+        wrapper: GraphicsWrapper::DxvkD3d8,
+        eco: EcoMode::Full,
+        eco_policy: crystal_ipc::EcoPolicy::default(),
+        asset_pool: crystal_ipc::AssetPoolSize::Stock,
+        low_va_compat: false,
+        native_fps: crystal_ipc::NativeFpsMode::Off,
+        anisotropic_filtering: crystal_ipc::AnisoMode::Off,
+        ultrawide_aspect: false,
+        zero_dsp_mute: true,
+        crash_minidumps: true,
+        crash_dir: None,
+        auto_login_slot: None,
+        prevent_idle_priority: true,
+        block_unfocused_pad: false,
+        mute_in_background: false,
+        virtual_config: VirtualGameConfig::default(),
+        retail_auth: None,
+        private_session: None,
+        start_game_immediately: true,
+        keep_signed_in: false,
+    };
+
+    let patched_jp = patch_ashita_boot_ini(bom_ini, r"C:\Crystal\pol.exe", &spec);
+    assert!(!patched_jp.starts_with('\u{FEFF}'));
+    assert_eq!(patched_jp.matches("[ashita.boot]").count(), 1);
+    assert!(patched_jp.contains("file = C:\\Crystal\\pol.exe\n"));
+    assert!(patched_jp.contains("command = \n"));
+    assert!(!patched_jp.contains("command = /old"));
+    assert!(patched_jp.contains("autoclose = 1\n"));
+    assert_eq!(patched_jp.matches("[ashita.language]").count(), 1);
+    assert!(patched_jp.contains("playonline = 1\n"));
+    assert!(patched_jp.contains("ashita = 1\n"));
+    assert!(!patched_jp.contains("playonline = 2\n"));
+
+    // EU retail appends `[ashita.language]` when absent from base INI.
+    spec.target = ServerTarget::Retail { region: Region::Eu };
+    let no_lang_ini = "\u{FEFF}[ashita.boot]\nfile = pol.exe\n";
+    let patched_eu = patch_ashita_boot_ini(no_lang_ini, r"C:\Crystal\pol.exe", &spec);
+    assert_eq!(patched_eu.matches("[ashita.boot]").count(), 1);
+    assert_eq!(patched_eu.matches("[ashita.language]").count(), 1);
+    assert!(patched_eu.contains("[ashita.language]\nplayonline = 3\nashita = 3\n"));
+
+    // Explicit custom `ashita_ini` preserves user's `[ashita.language]`.
+    spec.ashita_ini = Some("custom.ini".into());
+    let patched_custom = patch_ashita_boot_ini(bom_ini, r"C:\Crystal\pol.exe", &spec);
+    assert!(patched_custom.contains("playonline = 2\n"));
+    assert!(patched_custom.contains("ashita = 2\n"));
+}
+
+#[test]
+fn wine_path_helpers_infer_prefix_when_install_wine_prefix_is_none() {
+    let tmp = crate::util::TestDir::new("crystal-infer-pfx");
+    let pfx_a = tmp.join("pfx-a");
+    let pfx_b = tmp.join("pfx-b");
+    let host_exe = pfx_b.join("drive_c/Crystal/pol.exe");
+    let ashita_dir = pfx_b.join("drive_c/Ashita");
+    std::fs::create_dir_all(host_exe.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&ashita_dir).unwrap();
+    std::fs::write(&host_exe, b"MZ-POL").unwrap();
+    std::fs::write(ashita_dir.join("Ashita.dll"), b"MZ-ASH").unwrap();
+    std::fs::write(ashita_dir.join("Ashita-cli.exe"), b"MZ-CLI").unwrap();
+
+    let install = Installation {
+        id: "retail".into(),
+        name: "Retail".into(),
+        region: Region::Us,
+        ffxi_dir: pfx_a.join("drive_c/FFXI").to_string_lossy().into_owned(),
+        pol_dir: pfx_a.join("drive_c/POL").to_string_lossy().into_owned(),
+        patch_locked: false,
+        wrapper: GraphicsWrapper::DxvkD3d8,
+        wine_prefix: None,
+        proton_path: None,
+    };
+
+    let mut vc = VirtualGameConfig {
+        ffxi_dir: install.ffxi_dir.clone(),
+        pol_dir: install.pol_dir.clone(),
+        screenshot_dir: Some(pfx_b.join("drive_c/Shots").to_string_lossy().into_owned()),
+        ..VirtualGameConfig::default()
+    };
+    let mut spec = LaunchSpec {
+        account_id: "box-1".into(),
+        display_name: "Box 1".into(),
+        target: ServerTarget::Retail { region: Region::Us },
+        hook: HookLayer::Ashita4,
+        hook_dll_path: Some(ashita_dir.join("Ashita.dll").to_string_lossy().into_owned()),
+        windower_profile: None,
+        ashita_ini: None,
+        wrapper: GraphicsWrapper::DxvkD3d8,
+        eco: EcoMode::Full,
+        eco_policy: crystal_ipc::EcoPolicy::default(),
+        asset_pool: crystal_ipc::AssetPoolSize::Stock,
+        low_va_compat: false,
+        native_fps: crystal_ipc::NativeFpsMode::Off,
+        anisotropic_filtering: crystal_ipc::AnisoMode::Off,
+        ultrawide_aspect: false,
+        zero_dsp_mute: true,
+        crash_minidumps: true,
+        crash_dir: Some(pfx_b.join("drive_c/Crashes").to_string_lossy().into_owned()),
+        auto_login_slot: None,
+        prevent_idle_priority: true,
+        block_unfocused_pad: false,
+        mute_in_background: false,
+        start_game_immediately: true,
+        keep_signed_in: false,
+        virtual_config: std::mem::take(&mut vc),
+        retail_auth: None,
+        private_session: None,
+    };
+
+    if !cfg!(windows) {
+        let sib = plan_linux_sibling_launch(&host_exe, &spec, &install, "127.0.0.1:1", "aa")
+            .unwrap();
+        assert!(
+            sib.exe.starts_with("Z:\\"),
+            "Ashita in another prefix must map to Z:\\, got {}",
+            sib.exe
+        );
+        let parked = plan_linux_sibling_park(&host_exe, &install, "127.0.0.1:1", "aa").unwrap();
+        assert!(
+            parked.exe.starts_with("Z:\\"),
+            "host_exe in another prefix must map to Z:\\, got {}",
+            parked.exe
+        );
+
+        prepare_spec_for_wine(&mut spec, &install);
+        assert_eq!(spec.virtual_config.ffxi_dir, r"C:\FFXI");
+        assert_eq!(spec.virtual_config.pol_dir, r"C:\POL");
+        assert!(
+            spec.hook_dll_path.as_deref().is_some_and(|p| p.starts_with("Z:\\")),
+            "hook_dll in another prefix must map to Z:\\, got {:?}",
+            spec.hook_dll_path
+        );
+        assert!(
+            spec.virtual_config
+                .screenshot_dir
+                .as_deref()
+                .is_some_and(|p| p.starts_with("Z:\\")),
+            "screenshot_dir in another prefix must map to Z:\\, got {:?}",
+            spec.virtual_config.screenshot_dir
+        );
+        assert!(
+            spec.crash_dir.as_deref().is_some_and(|p| p.starts_with("Z:\\")),
+            "crash_dir in another prefix must map to Z:\\, got {:?}",
+            spec.crash_dir
+        );
+
+        let mut park = crystal_ipc::ParkSpec {
+            account_id: "box-1".into(),
+            display_name: "Box 1".into(),
+            region: Region::Us,
+            ffxi_dir: pfx_b.join("drive_c/OtherFFXI").to_string_lossy().into_owned(),
+            pol_dir: install.pol_dir.clone(),
+        };
+        prepare_park_for_wine(&mut park, &install);
+        assert!(park.ffxi_dir.starts_with("Z:\\"));
+        assert_eq!(park.pol_dir, r"C:\POL");
+    }
 }

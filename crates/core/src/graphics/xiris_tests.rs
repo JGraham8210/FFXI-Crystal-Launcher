@@ -422,3 +422,49 @@ use super::*;
             );
         }
     }
+
+    #[test]
+    fn sync_xiris_fps_limits_creates_updates_preserves_comments_and_never_clobbers_when_off() {
+        let dir = TestDir::new("xiris-fps-ini");
+        let ini = dir.join("xiris.ini");
+
+        // When both caps are None (Off / Full), never create or touch xiris.ini.
+        assert!(!sync_xiris_fps_limits(dir.path(), None, None).unwrap());
+        assert!(!ini.exists());
+
+        // Seed existing user xiris.ini with unrelated sections and comments.
+        let initial = "# User XIris settings\n[rendering]\nrt_bounces = 2\n";
+        fs::write(&ini, initial).unwrap();
+
+        // Still untouched when Crystal caps are None.
+        assert!(!sync_xiris_fps_limits(dir.path(), None, None).unwrap());
+        assert_eq!(fs::read_to_string(&ini).unwrap(), initial);
+
+        // Setting fg_cap creates [native] section with only fps_limit.
+        assert!(sync_xiris_fps_limits(dir.path(), Some(120), None).unwrap());
+        let after_fg = fs::read_to_string(&ini).unwrap();
+        assert!(after_fg.contains("# User XIris settings\n"));
+        assert!(after_fg.contains("rt_bounces = 2\n"));
+        assert!(after_fg.contains("[native]\nfps_limit = 120\n"));
+        assert!(!after_fg.contains("fps_background"));
+
+        // Re-running with identical values is a no-op (returns Ok(false)).
+        assert!(!sync_xiris_fps_limits(dir.path(), Some(120), None).unwrap());
+
+        // Adding bg_fps inserts fps_background under existing [native] without clobbering fps_limit.
+        assert!(sync_xiris_fps_limits(dir.path(), None, Some(15)).unwrap());
+        let after_bg = fs::read_to_string(&ini).unwrap();
+        assert!(after_bg.contains("fps_limit = 120\n"));
+        assert!(after_bg.contains("fps_background = 15\n"));
+
+        // Updating in place preserves inline comments and trailing sections.
+        let with_comments = "; Header\r\n[native]\r\n; keep comment\r\nfps_limit = 60 ; user note\r\nother_key = true\r\n\r\n[post]\r\nbloom = 1\r\n";
+        fs::write(&ini, with_comments).unwrap();
+        assert!(sync_xiris_fps_limits(dir.path(), Some(144), Some(12)).unwrap());
+        let updated = fs::read_to_string(&ini).unwrap();
+        assert!(updated.contains("; keep comment\r\n"));
+        assert!(updated.contains("fps_limit = 144 ; user note\r\n"));
+        assert!(updated.contains("other_key = true\r\n"));
+        assert!(updated.contains("fps_background = 12\r\n"));
+        assert!(updated.contains("[post]\r\nbloom = 1\r\n"));
+    }

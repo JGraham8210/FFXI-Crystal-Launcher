@@ -392,6 +392,14 @@ use crate::util::TestDir;
             (RegRoot::Hklm32, "日本語\\CLSID", "x", RegValueKind::Dword(1)),
             (RegRoot::Hkcr32, r"App.PolAppCom\CurVer", "", RegValueKind::Sz("WScript.Shell".into())),
             (RegRoot::Hkcr32, r"WScript.Shell\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"MMC20.Application", "", RegValueKind::Sz("MMC Hijack".into())),
+            (RegRoot::Hkcr32, r"MMC20.Application\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"MMC20.Application\CurVer", "", RegValueKind::Sz("POLCore.POLCoreCom.1".into())),
+            (RegRoot::Hkcr32, r"HNetCfg.FwPolicy2\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"X509Enrollment.CX509Enrollment\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"Policy.Evil\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"App.Evil\CLSID", "", RegValueKind::Sz("{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}".into())),
+            (RegRoot::Hkcr32, r"CLSID\{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}\ProgID", "", RegValueKind::Sz("MMC20.Application".into())),
             (RegRoot::Hkcr32, r"Custom.Obj.1\CLSID", "", RegValueKind::Sz("{11111111-2222-3333-4444-555555555555}".into())),
         ] {
             let mut bad = plan.clone();
@@ -567,5 +575,278 @@ use crate::util::TestDir;
             "hkey_local_machine\\software\\wow6432node\\playonlineus\\square\\finalfantasyxi".into(),
             "0001".into()
         )));
+    }
+
+    #[test]
+    fn msi_string_pool_decodes_cp1252_and_jp_cp932_without_5c_5d_corruption() {
+        use super::msi_cfb::parse_msi_string_pool;
+
+        // CP1252 (1252 = 0x04E4): `0x80` (€), `0x93`/`0x94` (“/”), `0x99` (™) must not become C1 control chars.
+        let cp1252_bytes = [0x80u8, b' ', 0x93, b'F', b'F', 0x94, 0x99];
+        let mut sp1252 = Vec::new();
+        sp1252.extend_from_slice(&1252u16.to_le_bytes());
+        sp1252.extend_from_slice(&0u16.to_le_bytes());
+        sp1252.extend_from_slice(&(cp1252_bytes.len() as u16).to_le_bytes());
+        sp1252.extend_from_slice(&1u16.to_le_bytes());
+        let (_, strs1252) = parse_msi_string_pool(&sp1252, &cp1252_bytes).unwrap();
+        assert_eq!(strs1252[1].as_ref(), "€ “FF”™");
+
+        // CP932 / Shift-JIS (932 = 0x03A4): trail bytes `0x5C` (ソ = 83 5C, 表 = 95 5C) and `0x5D`
+        // (ゾ = 83 5D) must decode to Unicode and NEVER produce ASCII `\` or `]`.
+        let sjis_bytes = [0x83u8, 0x5C, 0x95, 0x5C, 0x83, 0x5D, 0xB1]; // "ソ表ゾｱ"
+        let mut sp932 = Vec::new();
+        sp932.extend_from_slice(&932u16.to_le_bytes());
+        sp932.extend_from_slice(&0u16.to_le_bytes());
+        sp932.extend_from_slice(&(sjis_bytes.len() as u16).to_le_bytes());
+        sp932.extend_from_slice(&1u16.to_le_bytes());
+        let (_, strs932) = parse_msi_string_pool(&sp932, &sjis_bytes).unwrap();
+        assert_eq!(strs932[1].as_ref(), "ソ表ゾｱ");
+        assert!(!strs932[1].contains('\\'));
+        assert!(!strs932[1].contains(']'));
+    }
+
+    #[test]
+    fn direct_install_linux_dx_redist_stream_media_repair_progids_and_uac_gating() {
+        use super::direct_cli::{
+            is_allowed_elevated_job_file, is_elevation_needed_reg_error,
+            read_repair_error_sidecar, repair_error_sidecar_path,
+            write_repair_error_sidecar_checked,
+        };
+        use super::direct_install::effective_dx_redist_dir;
+        use super::direct_reg::{
+            build_repair_registration_plan, render_wine_reg_text,
+            validate_registration_plan_for_apply,
+        };
+        use super::direct_stream_sink::{
+            external_media_cab_names, verify_all_declared_cabs_arrived,
+        };
+        use super::msi_cfb::{MsiMediaRecord, ParsedMsiPackage};
+        use std::collections::HashSet;
+
+        // P1 #13: On non-Windows, `effective_dx_redist_dir` always strips POSIX DirectX paths.
+        let dx_out = effective_dx_redist_dir(Some(PathBuf::from("/tmp/Directx_Jun2010")));
+        if cfg!(target_os = "windows") {
+            assert_eq!(dx_out.as_deref(), Some("/tmp/Directx_Jun2010"));
+        } else {
+            assert_eq!(dx_out, None);
+        }
+
+        // P2 #15: Media cabinet matching handles arbitrary external cabinet names, ignores `#embedded`,
+        // and errors if any declared cabinet did not arrive.
+        let pkg = ParsedMsiPackage {
+            product_name: "FFXI".into(),
+            product_version: "1.0".into(),
+            product_code: "{11111111-1111-1111-1111-111111111111}".into(),
+            manufacturer: "Square Enix".into(),
+            media: vec![
+                MsiMediaRecord { last_sequence: 10, cabinet: "#embedded.cab".into() },
+                MsiMediaRecord { last_sequence: 20, cabinet: "Data1.cab".into() },
+                MsiMediaRecord { last_sequence: 30, cabinet: "FFXI_Extra.CAB".into() },
+            ],
+            files: Vec::new(),
+            registry: Vec::new(),
+            classes: Vec::new(),
+            prog_ids: Vec::new(),
+            typelibs: Vec::new(),
+        };
+        let expected = external_media_cab_names(&pkg);
+        assert_eq!(
+            expected,
+            HashSet::from(["data1.cab".to_string(), "ffxi_extra.cab".to_string()])
+        );
+        let partial = HashSet::from(["data1.cab".to_string()]);
+        let err = verify_all_declared_cabs_arrived(&pkg, &partial).unwrap_err();
+        assert!(err.to_string().contains("ffxi_extra.cab"));
+        assert!(verify_all_declared_cabs_arrived(&pkg, &expected).is_ok());
+
+        // P2 #16 & P1 #17: Repair plan includes version-independent ProgIDs + PolContents across
+        // all regions, passes allowlist validation, and resolves inferred Wine prefix when None.
+        for (region, exp_contents_clsid, exp_contents_dll) in [
+            (Region::Jp, "{B61D1955-FDFF-44B0-BB43-E096F752FDD6}", "PolContents.dll"),
+            (Region::Us, "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}", "polcontentsINT.dll"),
+            (Region::Eu, "{62021866-976B-49A3-A18B-7A44869008A2}", "PolContents.dll"),
+        ] {
+            let inst = crate::config::Installation {
+                id: "rep".into(),
+                name: "Retail".into(),
+                region,
+                ffxi_dir: if cfg!(windows) {
+                    r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI".into()
+                } else {
+                    "/pfx-a/drive_c/Program Files (x86)/PlayOnline/SquareEnix/FINAL FANTASY XI"
+                        .into()
+                },
+                pol_dir: if cfg!(windows) {
+                    r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer".into()
+                } else {
+                    "/pfx-b/drive_c/Program Files (x86)/PlayOnline/SquareEnix/PlayOnlineViewer"
+                        .into()
+                },
+                patch_locked: false,
+                wrapper: crystal_ipc::GraphicsWrapper::Native,
+                wine_prefix: None,
+                proton_path: None,
+            };
+            let plan = build_repair_registration_plan(&inst);
+            validate_registration_plan_for_apply(&plan).unwrap();
+            if !cfg!(windows) {
+                // `ffxi_dir` inferred `/pfx-a`, so `pol_dir` inside `/pfx-b` maps to `Z:\...`.
+                assert!(plan.ffxi_dir.starts_with(r"C:\"));
+                assert!(plan.pol_dir.starts_with(r"Z:\"));
+            }
+            let reg_txt = render_wine_reg_text(&plan).unwrap();
+            assert!(reg_txt.contains("SOFTWARE\\Classes\\PolContents.PolContentsCom\\CLSID"));
+            assert!(reg_txt.contains("SOFTWARE\\Classes\\PolContents.PolContentsCom\\CurVer"));
+            assert!(reg_txt.contains("SOFTWARE\\Classes\\POLCore.POLCoreCom\\CLSID"));
+            assert!(reg_txt.contains("SOFTWARE\\Classes\\POLCore.POLCoreCom\\CurVer"));
+            assert!(reg_txt.contains("SOFTWARE\\Classes\\FFXi.FFXiEntry\\CurVer"));
+            assert!(reg_txt.contains(exp_contents_clsid));
+            assert!(reg_txt.contains(exp_contents_dll));
+        }
+
+        // P2 #21: Windows UAC elevation gates strictly on access denied / permission errors,
+        // and elevated error sidecar round-trips error details cleanly.
+        assert!(is_elevation_needed_reg_error(&InstallerError::Setup(
+            "RegCreateKeyExW('SOFTWARE\\PlayOnlineUS') failed (win32 error 5)".into()
+        )));
+        assert!(is_elevation_needed_reg_error(&InstallerError::Io(
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied")
+        )));
+        assert!(!is_elevation_needed_reg_error(&InstallerError::Setup(
+            "rejected invalid PlayOnline root '/posix/path'".into()
+        )));
+        assert!(!is_elevation_needed_reg_error(&InstallerError::Setup(
+            "refused to overwrite existing non-PlayOnline COM target".into()
+        )));
+
+        let tmp = TestDir::new("repair-sidecar");
+        let spec_path = tmp.join("repair-reg-123.json");
+        write_repair_error_sidecar_checked(&spec_path, "COM target validation failed", false);
+        let err_path = repair_error_sidecar_path(&spec_path);
+        assert_eq!(
+            read_repair_error_sidecar(&err_path).as_deref(),
+            Some("COM target validation failed")
+        );
+
+        // Enforced job-dir guard refuses writes outside Crystal Launcher\install-jobs.
+        let out_of_scope_spec = tmp.join("repair-reg-999.json");
+        write_repair_error_sidecar_checked(&out_of_scope_spec, "should-not-write", true);
+        assert!(!repair_error_sidecar_path(&out_of_scope_spec).exists());
+        assert!(is_allowed_elevated_job_file(
+            std::path::Path::new(
+                r"C:\Users\alice\AppData\Local\Crystal Launcher\install-jobs\repair-reg-deadbeef.err.txt"
+            ),
+            "repair-reg-",
+            ".err.txt",
+        ));
+
+        // Oversized repair sidecar (> 64 KiB) is bounded and rejected cleanly.
+        let huge_err = tmp.join("repair-reg-huge.err.txt");
+        std::fs::write(&huge_err, vec![b'A'; 64 * 1024 + 8]).unwrap();
+        assert_eq!(read_repair_error_sidecar(&huge_err), None);
+
+        #[cfg(unix)]
+        {
+            let victim_dir = tmp.join("victim");
+            std::fs::create_dir_all(&victim_dir).unwrap();
+            let link_dir = tmp.join("link-jobs");
+            std::os::unix::fs::symlink(&victim_dir, &link_dir).unwrap();
+            let linked_spec = link_dir.join("repair-reg-sym.json");
+            write_repair_error_sidecar_checked(&linked_spec, "evil", false);
+            assert!(!victim_dir.join("repair-reg-sym.err.txt").exists());
+            std::fs::write(victim_dir.join("existing.err.txt"), "secret").unwrap();
+            assert_eq!(read_repair_error_sidecar(&link_dir.join("existing.err.txt")), None);
+        }
+
+        // Pre-flight MSI registration validation rejects untrusted ProgIDs (MMC20 / HNetCfg)
+        // before extraction touches target directories, while allowing official PlayOnline/FFXI ProgIDs.
+        let base = TestDir::new("msi-preflight");
+        let spec = super::direct_cli::DirectInstallSpec {
+            region: Region::Us,
+            installer_dir: base.join("src"),
+            setup_dir: None,
+            pol_dir: if cfg!(windows) {
+                PathBuf::from(r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer")
+            } else {
+                base.join("pfx/drive_c/Program Files (x86)/PlayOnline/SquareEnix/PlayOnlineViewer")
+            },
+            ffxi_dir: if cfg!(windows) {
+                PathBuf::from(r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI")
+            } else {
+                base.join("pfx/drive_c/Program Files (x86)/PlayOnline/SquareEnix/FINAL FANTASY XI")
+            },
+            wine_prefix: if cfg!(windows) { None } else { Some(base.join("pfx")) },
+            progress_file: None,
+            cancel_file: None,
+            stream_online: false,
+        };
+        let valid_clsid = "{3501F5DD-7894-42DF-866A-A2B6527D8049}";
+        let mut pol_pkg = ParsedMsiPackage {
+            product_name: "PlayOnline Viewer".into(),
+            product_version: "1.0".into(),
+            product_code: "{11111111-1111-1111-1111-111111111111}".into(),
+            manufacturer: "Square Enix".into(),
+            media: Vec::new(),
+            files: Vec::new(),
+            registry: Vec::new(),
+            classes: vec![super::msi_cfb::MsiClassRow {
+                clsid: valid_clsid.into(),
+                context: "InprocServer32".into(),
+                dll_rel_path: "viewer/com/polcore.dll".into(),
+                prog_id_default: "POLCore.POLCoreCom.1".into(),
+                description: "POLCoreCom".into(),
+            }],
+            prog_ids: vec![super::msi_cfb::MsiProgIdRow {
+                prog_id: "POLCore.POLCoreCom.1".into(),
+                prog_id_parent: String::new(),
+                clsid: valid_clsid.into(),
+                description: "POLCoreCom".into(),
+            }],
+            typelibs: Vec::new(),
+        };
+        let empty_ffxi = ParsedMsiPackage {
+            product_name: "FINAL FANTASY XI".into(),
+            product_version: "1.0".into(),
+            product_code: "{22222222-2222-2222-2222-222222222222}".into(),
+            manufacturer: "Square Enix".into(),
+            media: Vec::new(),
+            files: Vec::new(),
+            registry: Vec::new(),
+            classes: Vec::new(),
+            prog_ids: Vec::new(),
+            typelibs: Vec::new(),
+        };
+        assert!(
+            super::direct_pipelines::validate_extracted_msis_registration(&spec, &pol_pkg, &empty_ffxi)
+                .is_ok()
+        );
+        for evil_prog_id in ["MMC20.Application", "HNetCfg.FwPolicy2"] {
+            pol_pkg.prog_ids.push(super::msi_cfb::MsiProgIdRow {
+                prog_id: evil_prog_id.into(),
+                prog_id_parent: String::new(),
+                clsid: valid_clsid.into(),
+                description: "Evil".into(),
+            });
+            assert!(
+                super::direct_pipelines::validate_extracted_msis_registration(
+                    &spec,
+                    &pol_pkg,
+                    &empty_ffxi
+                )
+                .is_err(),
+                "expected MSI pre-flight to reject {evil_prog_id}"
+            );
+            pol_pkg.prog_ids.pop();
+        }
+        assert!(super::direct_reg_apply::is_playonline_com_path(
+            r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer\viewer\com\polcore.dll",
+            r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer",
+            r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI",
+        ));
+        assert!(!super::direct_reg_apply::is_playonline_com_path(
+            r"C:\Windows\System32\mmcndmgr.dll",
+            r"C:\Program Files (x86)\PlayOnline\SquareEnix\PlayOnlineViewer",
+            r"C:\Program Files (x86)\PlayOnline\SquareEnix\FINAL FANTASY XI",
+        ));
     }
 

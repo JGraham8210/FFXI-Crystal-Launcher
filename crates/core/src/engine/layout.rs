@@ -12,6 +12,32 @@ use std::time::{Duration, Instant};
 
 
 impl Engine {
+    /// Build the combined list of configured account labels AND live telemetry window titles
+    /// (deduplicated case-insensitively) for Wayland compositor queries so `umu-run`
+    /// (`steam_app_default`) Windower/Ashita windows whose character title differs from the
+    /// account label are never filtered out.
+    pub(super) fn compositor_query_window_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .config
+            .accounts
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        for sess in self.sessions.values() {
+            if let Some(title) = sess
+                .telemetry
+                .window_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                && !names.iter().any(|n| n.eq_ignore_ascii_case(title))
+            {
+                names.push(title.to_string());
+            }
+        }
+        names
+    }
+
     pub(super) fn running_account_indices(&self) -> Vec<usize> {
         self.config
             .accounts
@@ -102,8 +128,7 @@ impl Engine {
                         .sessions
                         .get(&acc.id)
                         .and_then(|s| s.telemetry.window_title.clone());
-                    let acc_names: Vec<String> =
-                        self.config.accounts.iter().map(|a| a.name.clone()).collect();
+                    let acc_names = self.compositor_query_window_names();
                     let slot = self.visible_live_wayland_slot(req.idx);
                     let logs = self.logs.clone();
                     std::thread::Builder::new()
@@ -160,7 +185,8 @@ impl Engine {
         let Some(acc) = self.config.accounts.get(idx) else {
             return;
         };
-        let win_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
+        let eff_dwords = acc.effective_dwords(&self.config.settings);
+        let win_mode = eff_dwords.get("0034").copied().unwrap_or(3);
         if win_mode == 0 {
             return;
         }
@@ -185,15 +211,11 @@ impl Engine {
         } else if let Some((sw, sh)) = acc.virtual_config.window_size {
             (fallback.0, fallback.1, sw, sh)
         } else if force_restore_size && !is_wayland {
-            let rw = acc
-                .virtual_config
-                .dwords
+            let rw = eff_dwords
                 .get("0001")
                 .copied()
                 .unwrap_or(fallback.2.max(640) as u32);
-            let rh = acc
-                .virtual_config
-                .dwords
+            let rh = eff_dwords
                 .get("0002")
                 .copied()
                 .unwrap_or(fallback.3.max(480) as u32);
@@ -274,7 +296,11 @@ impl Engine {
         let mut skipped_fs = 0usize;
         for (slot_i, idx) in running.into_iter().enumerate() {
             if let Some(acc) = self.config.accounts.get(idx) {
-                let win_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
+                let win_mode = acc
+                    .effective_dwords(&self.config.settings)
+                    .get("0034")
+                    .copied()
+                    .unwrap_or(3);
                 if win_mode == 0 {
                     skipped_fs += 1;
                     continue;
@@ -364,13 +390,14 @@ impl Engine {
         height: u32,
         resize_live: bool,
     ) {
+        let settings = &self.config.settings;
         if let Some(acc) = self.config.accounts.get_mut(idx) {
             let acc_id = acc.id.clone();
             let w = width.clamp(640, 7680);
             let h = height.clamp(480, 4320);
             acc.virtual_config.window_pos = Some((x, y));
             acc.virtual_config.window_size = Some((w, h));
-            let win_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
+            let win_mode = acc.effective_dwords(settings).get("0034").copied().unwrap_or(3);
             if let Some(s) = self.sessions.get_mut(&acc_id) {
                 s.pending_window_rect = None;
                 s.last_wayland_remember_poll = Some(Instant::now());
@@ -404,6 +431,7 @@ impl Engine {
         )
         .get(idx)
         .copied();
+        let settings = &self.config.settings;
         let acc = &mut self.config.accounts[idx];
         let acc_id = acc.id.clone();
         let (cx, cy) = acc
@@ -421,7 +449,7 @@ impl Engine {
         let (nx, ny) = (cx + dx, cy + dy);
         acc.virtual_config.window_pos = Some((nx, ny));
         let (rw, rh) = acc.virtual_config.window_size.unwrap_or((1920, 1080));
-        let win_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
+        let win_mode = acc.effective_dwords(settings).get("0034").copied().unwrap_or(3);
         if let Some(s) = self.sessions.get_mut(&acc_id) {
             s.pending_window_rect = None;
             s.last_wayland_remember_poll = Some(Instant::now());
@@ -570,12 +598,8 @@ impl Engine {
                     if let Some(sess) = self.sessions.get_mut(account_id) {
                         sess.last_wayland_remember_poll = Some(Instant::now());
                     }
-                    let acc_names: Vec<&str> = self
-                        .config
-                        .accounts
-                        .iter()
-                        .map(|a| a.name.as_str())
-                        .collect();
+                    let acc_names_owned = self.compositor_query_window_names();
+                    let acc_names: Vec<&str> = acc_names_owned.iter().map(String::as_str).collect();
                     let slot = self.visible_live_wayland_slot(acc_idx);
                     let acc_name = self.config.accounts[acc_idx].name.as_str();
                     if let Some((rx, ry, rw, rh)) = query_linux_compositor_window_rect(
@@ -656,8 +680,9 @@ pub(super) fn remember_window_rect_in_memory(
     rw: u32,
     rh: u32,
 ) -> bool {
+    let settings = &config.settings;
     let acc = &mut config.accounts[acc_idx];
-    let win_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
+    let win_mode = acc.effective_dwords(settings).get("0034").copied().unwrap_or(3);
     if win_mode != 0
         && (acc.virtual_config.window_pos != Some((rx, ry))
             || acc.virtual_config.window_size != Some((rw, rh)))

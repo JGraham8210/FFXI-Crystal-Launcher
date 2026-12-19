@@ -120,8 +120,37 @@ pub(crate) fn copy_file_atomic_retry(src: &Path, dst: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Rename `from` to `to`, retrying transient Windows Defender / AV sharing violations (`5` / `32`).
+fn clear_readonly_non_symlink(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows read-only files must be made writable before atomic overwrite or rename"
+    )]
+    {
+        perms.set_readonly(false);
+    }
+    let _ = fs::set_permissions(path, perms);
+}
+
+/// Rename `from` to `to`, clearing any read-only attribute on an existing non-symlink `to` and
+/// retrying transient Windows Defender / AV sharing violations (`5` / `32`).
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    clear_readonly_non_symlink(to);
     #[cfg(not(windows))]
     {
         fs::rename(from, to)
@@ -136,6 +165,7 @@ pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
                     let transient = err.kind() == io::ErrorKind::PermissionDenied
                         || matches!(err.raw_os_error(), Some(5 | 32));
                     if transient && attempt < 5 {
+                        clear_readonly_non_symlink(to);
                         attempt += 1;
                         std::thread::sleep(std::time::Duration::from_millis(
                             30 * u64::from(attempt),

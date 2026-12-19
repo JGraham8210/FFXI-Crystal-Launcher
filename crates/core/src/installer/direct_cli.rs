@@ -536,6 +536,7 @@ pub(super) fn try_run_direct_official_setup(
 const MAX_JOB_JSON_BYTES: u64 = 64 * 1024;
 
 fn read_bounded_job_json(path: &Path, expected_prefix: &str) -> Result<String, String> {
+    use std::io::Read;
     crate::util::reject_ancestor_symlinks(path).map_err(|e| format!("unsafe job path: {e}"))?;
     if cfg!(target_os = "windows") && !is_allowed_elevated_job_file(path, expected_prefix, ".json")
     {
@@ -554,7 +555,17 @@ fn read_bounded_job_json(path: &Path, expected_prefix: &str) -> Result<String, S
             meta.len()
         ));
     }
-    fs::read_to_string(path).map_err(|e| format!("read job file: {e}"))
+    let mut raw = Vec::new();
+    fs::File::open(path)
+        .and_then(|f| f.take(MAX_JOB_JSON_BYTES + 1).read_to_end(&mut raw))
+        .map_err(|e| format!("read job file: {e}"))?;
+    if raw.len() as u64 > MAX_JOB_JSON_BYTES {
+        return Err(format!(
+            "rejected oversized job file ({} bytes > {MAX_JOB_JSON_BYTES})",
+            raw.len()
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| format!("job file is not valid UTF-8: {e}"))
 }
 
 #[cfg(target_os = "windows")]
@@ -611,34 +622,103 @@ pub fn run_direct_install_cli_from_file(spec_path: &Path) -> Result<(), String> 
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn is_elevation_needed_reg_error(err: &InstallerError) -> bool {
+    match err {
+        InstallerError::Io(io_err) => {
+            io_err.kind() == std::io::ErrorKind::PermissionDenied
+                || io_err.raw_os_error() == Some(5)
+        }
+        InstallerError::Setup(msg) => {
+            msg.contains("(win32 error 5)") || msg.contains("ERROR_ACCESS_DENIED")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn repair_error_sidecar_path(spec_path: &Path) -> PathBuf {
+    spec_path.with_extension("err.txt")
+}
+
+#[cfg(target_os = "windows")]
+pub(super) fn write_repair_error_sidecar(spec_path: &Path, msg: &str) {
+    write_repair_error_sidecar_checked(spec_path, msg, true);
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn write_repair_error_sidecar_checked(
+    spec_path: &Path,
+    msg: &str,
+    enforce_job_dir: bool,
+) {
+    let err_path = repair_error_sidecar_path(spec_path);
+    if crate::util::reject_ancestor_symlinks(&err_path).is_err() {
+        return;
+    }
+    if enforce_job_dir && !is_allowed_elevated_job_file(&err_path, "repair-reg-", ".err.txt") {
+        return;
+    }
+    let _ = write_atomic(&err_path, msg.as_bytes());
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn read_repair_error_sidecar(err_path: &Path) -> Option<String> {
+    use std::io::Read;
+    crate::util::reject_ancestor_symlinks(err_path).ok()?;
+    let meta = fs::symlink_metadata(err_path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_JOB_JSON_BYTES {
+        return None;
+    }
+    let mut raw = Vec::new();
+    fs::File::open(err_path)
+        .ok()?
+        .take(MAX_JOB_JSON_BYTES + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_JOB_JSON_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(raw).ok()?;
+    let trimmed = text.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
 /// CLI entrypoint helper invoked by `crystal.exe --apply-install-reg <repair-spec.json>` on Windows.
 /// Rebuilds the deterministic PlayOnline/FFXI repair plan in-process rather than trusting arbitrary
 /// serialized registry entries across the UAC boundary.
 #[cfg(target_os = "windows")]
 pub fn run_apply_install_reg_cli_from_file(plan_path: &Path) -> Result<(), String> {
     let raw = read_bounded_job_json(plan_path, "repair-reg-")?;
-    let spec: RepairRegSpec = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
-        .map_err(|e| format!("parse repair spec: {e}"))?;
-    let pol_path = Path::new(&spec.pol_dir);
-    let ffxi_path = Path::new(&spec.ffxi_dir);
-    validate_clean_path(pol_path, "PlayOnline target", true, true).map_err(|e| e.to_string())?;
-    validate_clean_path(ffxi_path, "FFXI target", true, true).map_err(|e| e.to_string())?;
-    if is_disallowed_os_target_dir(pol_path) || is_disallowed_os_target_dir(ffxi_path) {
-        return Err("rejected protected OS or root target directory".into());
+    let res = (|| -> Result<(), String> {
+        let spec: RepairRegSpec = serde_json::from_str(raw.trim_start_matches('\u{FEFF}'))
+            .map_err(|e| format!("parse repair spec: {e}"))?;
+        let pol_path = Path::new(&spec.pol_dir);
+        let ffxi_path = Path::new(&spec.ffxi_dir);
+        validate_clean_path(pol_path, "PlayOnline target", true, true)
+            .map_err(|e| e.to_string())?;
+        validate_clean_path(ffxi_path, "FFXI target", true, true).map_err(|e| e.to_string())?;
+        if is_disallowed_os_target_dir(pol_path) || is_disallowed_os_target_dir(ffxi_path) {
+            return Err("rejected protected OS or root target directory".into());
+        }
+        let install = Installation {
+            id: "repair".into(),
+            name: format!("Retail {}", spec.region.label()),
+            region: spec.region,
+            pol_dir: spec.pol_dir,
+            ffxi_dir: spec.ffxi_dir,
+            patch_locked: false,
+            wrapper: crystal_ipc::GraphicsWrapper::Native,
+            wine_prefix: None,
+            proton_path: None,
+        };
+        let plan = build_repair_registration_plan(&install);
+        super::direct_reg::apply_registration_plan_windows(&plan).map_err(|e| e.to_string())
+    })();
+    if let Err(ref msg) = res {
+        write_repair_error_sidecar(plan_path, msg);
     }
-    let install = Installation {
-        id: "repair".into(),
-        name: format!("Retail {}", spec.region.label()),
-        region: spec.region,
-        pol_dir: spec.pol_dir,
-        ffxi_dir: spec.ffxi_dir,
-        patch_locked: false,
-        wrapper: crystal_ipc::GraphicsWrapper::Native,
-        wine_prefix: None,
-        proton_path: None,
-    };
-    let plan = build_repair_registration_plan(&install);
-    super::direct_reg::apply_registration_plan_windows(&plan).map_err(|e| e.to_string())
+    res
 }
 
 /// Repair PlayOnline & FFXI system registration (32-bit HKLM, COM CLSIDs, ProgIDs, TypeLibs,
@@ -647,10 +727,14 @@ pub fn repair_installation_registration(install: &Installation) -> Result<(), In
     let plan = build_repair_registration_plan(install);
     #[cfg(target_os = "windows")]
     {
-        if super::direct_reg::apply_registration_plan_windows(&plan).is_ok() {
-            return Ok(());
+        match super::direct_reg::apply_registration_plan_windows(&plan) {
+            Ok(()) => return Ok(()),
+            Err(err) if !is_elevation_needed_reg_error(&err) => return Err(err),
+            Err(_) => {}
         }
         let spec_file = private_job_path("repair-reg", ".json")?;
+        let err_file = repair_error_sidecar_path(&spec_file);
+        let _ = fs::remove_file(&err_file);
         let spec = RepairRegSpec {
             region: install.region,
             pol_dir: install.pol_dir.clone(),
@@ -665,26 +749,39 @@ pub fn repair_installation_registration(install: &Installation) -> Result<(), In
             quote_win32_arg(&spec_file.to_string_lossy())
         );
         let rc = crate::util::run_elevated_windows(&exe, Some(&args), None, false, true);
+        let sidecar_err = read_repair_error_sidecar(&err_file);
         let _ = fs::remove_file(&spec_file);
+        let _ = fs::remove_file(&err_file);
         match rc {
             Ok(0) => Ok(()),
-            Ok(code) => Err(InstallerError::Setup(format!(
-                "System registration repair exited with code {code}"
-            ))),
-            Err(err) => Err(InstallerError::Setup(format!(
-                "System registration repair elevation failed (win32 error {err})"
-            ))),
+            Ok(code) => Err(InstallerError::Setup(sidecar_err.unwrap_or_else(|| {
+                format!("System registration repair exited with code {code}")
+            }))),
+            Err(err) => {
+                use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+                if err == ERROR_CANCELLED {
+                    Err(InstallerError::Setup(
+                        "System registration repair cancelled at Windows UAC prompt.".into(),
+                    ))
+                } else {
+                    Err(InstallerError::Setup(format!(
+                        "System registration repair elevation failed (win32 error {err})"
+                    )))
+                }
+            }
         }
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Some(ref pfx) = install.wine_prefix {
-            super::direct_reg::apply_registration_plan_linux(
-                &plan,
-                Path::new(pfx),
-                install.proton_path.as_deref(),
-            )?;
-        }
-        Ok(())
+        let prefix = crate::runner::resolve_install_wine_prefix(install).ok_or_else(|| {
+            InstallerError::Setup(
+                "could not resolve a Wine/Proton prefix for this installation".into(),
+            )
+        })?;
+        super::direct_reg::apply_registration_plan_linux(
+            &plan,
+            &prefix,
+            install.proton_path.as_deref(),
+        )
     }
 }

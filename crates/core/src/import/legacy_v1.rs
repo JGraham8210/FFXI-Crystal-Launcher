@@ -408,7 +408,7 @@ pub(crate) fn import_crystal_v1_from_records(
             auto_login_slot,
             pre_sign_in,
             prevent_idle_priority: true,
-            block_unfocused_pad: false,
+            block_unfocused_pad: true,
             playtime_secs,
             sessions_count,
             last_played,
@@ -447,7 +447,7 @@ pub(crate) fn import_crystal_v1_from_records(
     }
 
     // Translate saved selection groups from v1 SHA-1 keys to V2 account IDs.
-    let mut groups = Vec::new();
+    let mut groups: Vec<AccountGroup> = Vec::new();
     for (g_idx, grp) in settings.account_groups.iter().enumerate() {
         let name = grp.name.trim();
         if name.is_empty() {
@@ -459,8 +459,15 @@ pub(crate) fn import_crystal_v1_from_records(
             .filter_map(|k| v1_key_to_v2_id.get(k).cloned())
             .collect();
         if !account_ids.is_empty() {
+            let base_id = format!("cv1-grp-{}", slugify(name, g_idx));
+            let mut id = base_id.clone();
+            let mut suffix = 2usize;
+            while groups.iter().any(|g| g.id == id) {
+                id = format!("{base_id}-{suffix}");
+                suffix += 1;
+            }
             groups.push(AccountGroup {
-                id: format!("cv1-grp-{}", slugify(name, g_idx)),
+                id,
                 name: name.to_string(),
                 account_ids,
             });
@@ -677,6 +684,49 @@ mod b2_tests {
         assert_eq!(bundle.accounts[0].profile.install_id, "crystal-v1-hero");
         assert_eq!(bundle.accounts[1].profile.install_id, "crystal-v1-hero-2");
         assert_eq!(bundle.accounts[2].profile.install_id, "crystal-v1-hero-3");
+    }
+
+    #[test]
+    fn v1_group_import_disambiguates_24_char_slug_collisions() {
+        let dir = TestDir::new("v1-group-slug-collision");
+        let k1 = crystal_v1_account_key(true, "us", "ABCD1234");
+        let settings_json = serde_json::json!({
+            "account_groups": [
+                { "name": "Dynamis Divergence Wave Alpha 1", "keys": [k1] },
+                { "name": "Dynamis Divergence Wave Alpha 2", "keys": [k1] },
+                { "name": "Dynamis Divergence Wave Alpha 3", "keys": [k1] }
+            ]
+        });
+        std::fs::write(
+            dir.join("settings.json"),
+            serde_json::to_vec_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+        let records = vec![XiacRecord {
+            mode: 1,
+            region_code: 0,
+            name: "Main".into(),
+            server: String::new(),
+            pol_id: "ABCD1234".into(),
+            pol_password: "pw".into(),
+            se_id: "se_main".into(),
+            se_password: "sepw".into(),
+            launcher_code: 0,
+            ashita_ini: String::new(),
+            windower_profile: String::new(),
+            totp_secret: String::new(),
+        }];
+        let bundle = import_crystal_v1_from_records(dir.path(), records).unwrap();
+        assert_eq!(bundle.groups.len(), 3);
+        let ids: Vec<&str> = bundle.groups.iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec![
+                "cv1-grp-dynamisdivergencewavealp",
+                "cv1-grp-dynamisdivergencewavealp-2",
+                "cv1-grp-dynamisdivergencewavealp-3",
+            ]
+        );
     }
 }
 

@@ -49,10 +49,12 @@ impl Engine {
                     telemetry.window_title = Some(format!("Account {}", index + 1));
                 }
 
-                let width = acc.virtual_config.dwords.get("0001").copied().unwrap_or(1920);
-                let height = acc.virtual_config.dwords.get("0002").copied().unwrap_or(1080);
-                let window_mode = acc.virtual_config.dwords.get("0034").copied().unwrap_or(3);
-                let sound_enabled = acc.virtual_config.dwords.get("0007").copied().unwrap_or(1) != 0;
+                let effective_dwords = acc.effective_dwords(&self.config.settings);
+                let width = effective_dwords.get("0001").copied().unwrap_or(1920);
+                let height = effective_dwords.get("0002").copied().unwrap_or(1080);
+                let window_mode = effective_dwords.get("0034").copied().unwrap_or(3);
+                let sound_enabled = effective_dwords.get("0007").copied().unwrap_or(1) != 0;
+                let overrides = self.compute_account_override_diagnostics(acc, &effective_dwords);
                 let pad_flags = parse_pad_flags(acc.virtual_config.pad_mode.as_deref());
                 let padsin = crate::gamepad::parse_padsin(acc.virtual_config.pad_sin.as_deref());
 
@@ -136,6 +138,8 @@ impl Engine {
                     window_size: acc.virtual_config.window_size,
                     sound_enabled,
                     virtual_dwords: acc.virtual_config.dwords.clone(),
+                    effective_dwords,
+                    overrides,
                     pad_flags,
                     padsin,
                     playtime_secs: acc.playtime_secs,
@@ -145,7 +149,11 @@ impl Engine {
                     session_started_clock,
                     has_saved_credentials: self.vault.has_credentials(&acc.id),
                     has_totp,
-                    lsb_cert_fingerprint: self.lsb_state.fingerprint_for_target(&acc.target),
+                    lsb_cert_fingerprint: if masked {
+                        None
+                    } else {
+                        self.lsb_state.fingerprint_for_target(&acc.target)
+                    },
                     lamp,
                     status_text,
                     shutting_down,
@@ -263,6 +271,9 @@ impl Engine {
         };
 
         AppSnapshot {
+            default_ffxi_dwords: self.config.settings.effective_global_dwords(),
+            low_va_compat: self.config.settings.low_va_compat,
+            windower_prefer_init_txt: self.config.settings.windower_prefer_init_txt,
             settings: settings_view,
             clock: VanaClock::now(),
             accounts,
@@ -512,6 +523,11 @@ impl Engine {
         self.cached_windower_linux_deps_ready = prefix_has_dotnet48(pfx.as_deref());
         self.cached_dgvoodoo_installed =
             graphics::dgvoodoo_installed(&graphics::dgvoodoo_dir(&self.data_dir));
+        self.cached_dgvoodoo_forced_resolution = if self.cached_dgvoodoo_installed {
+            graphics::read_dgvoodoo_forced_resolution(&self.data_dir)
+        } else {
+            None
+        };
         self.cached_xiris_installed =
             graphics::xiris_installed(&graphics::xiris_dir(&self.data_dir));
         self.cached_xiris_version = graphics::xiris_installed_version(&self.data_dir);
@@ -539,6 +555,7 @@ impl Engine {
         };
         let windower_dir = self.resolved_hook_dir(HookLayer::Windower4);
         let ashita_dir = self.resolved_hook_dir(HookLayer::Ashita4);
+        self.refresh_windower_profile_displays();
         self.cached_xiris_addons =
             graphics::xiris_addon_status(windower_dir.as_deref(), ashita_dir.as_deref());
         self.cached_reshade_preset_staged = graphics::reshade_preset_staged(&self.data_dir);
@@ -556,6 +573,16 @@ impl Engine {
         }
         self.reconcile_reshade_state();
         self.refresh_hook_manager_cache();
+    }
+
+    pub(super) fn refresh_windower_profile_displays(&mut self) {
+        let windower_dir = self.resolved_hook_dir(HookLayer::Windower4);
+        self.cached_windower_profile_displays = self
+            .resolved_windower_update_dir()
+            .as_deref()
+            .or(windower_dir.as_deref())
+            .map(crate::hook_manager::parse_windower_profile_displays)
+            .unwrap_or_default();
     }
 
     pub(super) fn selected_install_id(&self) -> Option<&str> {
@@ -588,13 +615,65 @@ impl Engine {
                 tokens.push(t.to_string());
             }
         };
+        let is_generic_account_id = |id: &str| -> bool {
+            let low = id.trim().to_ascii_lowercase();
+            if low.len() < 3 || matches!(low.as_str(), "main" | "alt" | "default") {
+                return true;
+            }
+            ["acc-", "acct-", "alt-", "lsb-"].iter().any(|pfx| {
+                low.strip_prefix(pfx)
+                    .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        };
+        let is_stock_hook_name = |raw: &str| -> bool {
+            let t = raw.trim();
+            t.is_empty()
+                || t.eq_ignore_ascii_case("Default")
+                || t.eq_ignore_ascii_case("default.ini")
+                || t.eq_ignore_ascii_case("default.txt")
+                || t.eq_ignore_ascii_case("example-retail.ini")
+                || t.eq_ignore_ascii_case("example-private.ini")
+                || t.eq_ignore_ascii_case("example-privateserver.ini")
+        };
         for acc in &self.config.accounts {
             push_tok(&acc.name);
             push_tok(&acc.pol_id);
+            if !is_generic_account_id(&acc.id) {
+                push_tok(&acc.id);
+            }
+            if let Some(ref prof) = acc.windower_profile
+                && !is_stock_hook_name(prof)
+            {
+                push_tok(prof);
+            }
+            if let Some(ref ini) = acc.ashita_ini
+                && !is_stock_hook_name(ini)
+            {
+                push_tok(ini);
+            }
             match &acc.target {
-                ServerTarget::LandSandBoat { host, .. } => {
+                ServerTarget::LandSandBoat {
+                    name,
+                    host,
+                    fingerprint_sha256,
+                    ..
+                } => {
+                    if !name.eq_ignore_ascii_case("Private Server") {
+                        push_tok(name);
+                    }
                     if !host.eq_ignore_ascii_case("localhost") && host != "127.0.0.1" {
                         push_tok(host);
+                    }
+                    if let Some(fp) = fingerprint_sha256 {
+                        let fp_trim = fp.trim();
+                        push_tok(fp_trim);
+                        if fp_trim.len() >= 12 {
+                            push_tok(&format!(
+                                "{}…{}",
+                                &fp_trim[..6],
+                                &fp_trim[fp_trim.len() - 6..]
+                            ));
+                        }
                     }
                 }
                 ServerTarget::ExternalBootloader {
@@ -628,6 +707,64 @@ impl Engine {
             {
                 push_tok(rtok);
             }
+        }
+        for group in &self.config.groups {
+            push_tok(&group.name);
+            let gid = group.id.trim();
+            let is_generic_gid = gid
+                .strip_prefix("grp-")
+                .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));
+            if gid.len() >= 3 && !is_generic_gid {
+                push_tok(gid);
+            }
+        }
+        for (host_port, fp) in &self.lsb_state.known_servers.fingerprints {
+            let fp_trim = fp.trim();
+            push_tok(fp_trim);
+            if fp_trim.len() >= 12 {
+                push_tok(&format!(
+                    "{}…{}",
+                    &fp_trim[..6],
+                    &fp_trim[fp_trim.len() - 6..]
+                ));
+            }
+            if let Some((host, _)) = host_port.rsplit_once(':')
+                && !host.eq_ignore_ascii_case("localhost")
+                && host != "127.0.0.1"
+            {
+                push_tok(host);
+            }
+        }
+        for prof in &self.windower_profiles {
+            if !is_stock_hook_name(prof) {
+                push_tok(prof);
+            }
+        }
+        for prof in &self.cached_windower_profile_displays {
+            if !is_stock_hook_name(&prof.name) {
+                push_tok(&prof.name);
+            }
+        }
+        for prof in &self.hook_mgr.cached.windower_profiles {
+            if !is_stock_hook_name(&prof.name) {
+                push_tok(&prof.name);
+            }
+        }
+        for ini in &self.ashita_inis {
+            if !is_stock_hook_name(ini) {
+                push_tok(ini);
+            }
+        }
+        for ini in &self.hook_mgr.cached.ashita_boot_inis {
+            if !is_stock_hook_name(ini) {
+                push_tok(ini);
+            }
+        }
+        if !is_stock_hook_name(&self.hook_mgr.cached.ashita_selected_ini) {
+            push_tok(&self.hook_mgr.cached.ashita_selected_ini);
+        }
+        if !is_stock_hook_name(&self.hook_mgr.cached.ashita_script_name) {
+            push_tok(&self.hook_mgr.cached.ashita_script_name);
         }
         for f in &self.social_store.friends {
             push_tok(&f.handle);

@@ -221,3 +221,78 @@ use crate::util::{parse_pe32_header, pe32_imports_dll_symbol};
             ]
         );
     }
+
+    #[test]
+    fn linux_steam_discovery_dedups_symlinks_matches_region_appid_and_falls_back_to_primary() {
+        let dir = TestDir::new("steam-disc");
+        let primary_steam = dir.join("local-share-steam");
+        let secondary_lib = dir.join("nvme-steamlib");
+        std::fs::create_dir_all(primary_steam.join("steamapps/compatdata/230330/pfx/drive_c"))
+            .unwrap();
+        std::fs::create_dir_all(primary_steam.join("steamapps/compatdata/230350/pfx/drive_c"))
+            .unwrap();
+        let eu_ffxi = secondary_lib.join("steamapps/common/FFXIEU/SquareEnix/FINAL FANTASY XI");
+        let eu_pol = secondary_lib.join("steamapps/common/FFXIEU/SquareEnix/PlayOnlineViewer");
+        std::fs::create_dir_all(&eu_ffxi).unwrap();
+        std::fs::create_dir_all(&eu_pol).unwrap();
+        std::fs::write(eu_ffxi.join("FFXi.dll"), b"MZ").unwrap();
+
+        let us_ffxi = primary_steam.join("steamapps/common/FFXINA/SquareEnix/FINAL FANTASY XI");
+        let us_pol = primary_steam.join("steamapps/common/FFXINA/SquareEnix/PlayOnlineViewer");
+        std::fs::create_dir_all(&us_ffxi).unwrap();
+        std::fs::create_dir_all(&us_pol).unwrap();
+        std::fs::write(us_ffxi.join("FFXi.dll"), b"MZ").unwrap();
+
+        // libraryfolders.vdf lists BOTH the primary root (which used to cause duplicates) and secondary.
+        let vdf = format!(
+            "\"libraryfolders\"\n{{\n  \"0\"\n  {{\n    \"path\" \"{}\"\n  }}\n  \"1\"\n  {{\n    \"path\" \"{}\"\n  }}\n}}\n",
+            primary_steam.to_string_lossy().replace('\\', "\\\\"),
+            secondary_lib.to_string_lossy().replace('\\', "\\\\"),
+        );
+        std::fs::write(primary_steam.join("steamapps/libraryfolders.vdf"), vdf).unwrap();
+
+        #[cfg(unix)]
+        let base_candidates = {
+            let steam_symlink = dir.join("dot-steam-symlink");
+            std::os::unix::fs::symlink(&primary_steam, &steam_symlink).unwrap();
+            vec![primary_steam.clone(), steam_symlink]
+        };
+        #[cfg(not(unix))]
+        let base_candidates = vec![primary_steam.clone()];
+
+        let (steam_roots, primary_roots) = collect_canonical_steam_roots(&base_candidates);
+        assert_eq!(steam_roots.len(), 2, "symlink & vdf self-entry must dedup to 2 roots");
+        assert_eq!(primary_roots.len(), 1);
+
+        let mut env = DiscoveredEnvironment::default();
+        let mut prefixes = Vec::new();
+        discover_steam_installs_from_roots(&mut env, &steam_roots, &primary_roots, &mut prefixes);
+        assert_eq!(env.installations.len(), 2, "must not produce duplicate installs");
+
+        let eu_inst = env
+            .installations
+            .iter()
+            .find(|i| i.region == Region::Eu)
+            .expect("EU install discovered");
+        let us_inst = env
+            .installations
+            .iter()
+            .find(|i| i.region == Region::Us)
+            .expect("US install discovered");
+        assert!(
+            eu_inst
+                .wine_prefix
+                .as_deref()
+                .is_some_and(|p| p.contains("230350")),
+            "EU install in secondary library must fall back to primary 230350 compatdata, got {:?}",
+            eu_inst.wine_prefix
+        );
+        assert!(
+            us_inst
+                .wine_prefix
+                .as_deref()
+                .is_some_and(|p| p.contains("230330")),
+            "US install must pick 230330 compatdata, got {:?}",
+            us_inst.wine_prefix
+        );
+    }

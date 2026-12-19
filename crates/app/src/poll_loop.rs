@@ -1,18 +1,98 @@
 use crate::features_page::{CaptureTarget, FeaturesTab};
-use crate::input_pointer::controller_nav_edge;
+use crate::feedback::{is_toast_expired, FeedbackTone};
+use crate::input_pointer::{controller_nav_edge, PadNavEvent};
 use crate::rail::{resolve_active_otp_account, sync_otp_draft};
 use crate::runtime::{
     choose_poll_interval_ms, current_clock_key, current_unix_secs, PollCadenceInputs,
 };
 use crate::settings_page::{ControllerFamily, SettingsTab};
 use crate::{CrystalApp, Page};
+use crystal_core::gamepad::{
+    PAD_A, PAD_DPAD_DOWN, PAD_DPAD_UP, PAD_LB, PAD_RB, PAD_X,
+};
 use crystal_core::{
     ffxi_slot_label, format_ffxi_code_for_family, format_pad_mask_for_family,
     pad_mask_to_ffxi_code, poll_all_gamepads, poll_any_gamepad_mask, poll_primary_gamepad,
-    windows_desktop, EngineAction, PadBinding,
+    pulse_gamepad_vibration, t, windows_desktop, EngineAction, GamepadSnapshot, PadBinding,
 };
 use gpui_kit::*;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControllerNavGate {
+    pub(crate) hotkey_capturing: bool,
+    pub(crate) window_active: bool,
+    pub(crate) hidden_or_min: bool,
+    pub(crate) launcher_foreground: bool,
+    pub(crate) sheet_open: bool,
+    pub(crate) modal_open: bool,
+    pub(crate) look_focused: bool,
+    pub(crate) companion_arg_editing: bool,
+    pub(crate) group_input_active: bool,
+    pub(crate) group_renaming: bool,
+    pub(crate) friends_input_active: bool,
+    pub(crate) addons_input_active: bool,
+    pub(crate) on_controller_bench: bool,
+}
+
+pub(crate) const fn should_clear_hotkey_capture(
+    ui_visible: bool,
+    on_hotkeys_tab: bool,
+    sheet_open: bool,
+    modal_open: bool,
+) -> bool {
+    !ui_visible || !on_hotkeys_tab || sheet_open || modal_open
+}
+
+pub(crate) const fn controller_nav_allowed(gate: ControllerNavGate) -> bool {
+    !gate.hotkey_capturing
+        && gate.window_active
+        && !gate.hidden_or_min
+        && gate.launcher_foreground
+        && !gate.sheet_open
+        && !gate.modal_open
+        && !gate.look_focused
+        && !gate.companion_arg_editing
+        && !gate.group_input_active
+        && !gate.group_renaming
+        && !gate.friends_input_active
+        && !gate.addons_input_active
+        && !gate.on_controller_bench
+}
+
+/// Combines pressed buttons across all connected gamepads and identifies the exact slot
+/// that produced the rising-edge navigation input so haptic feedback targets that controller.
+pub(crate) fn poll_nav_mask_and_slot(
+    prev_mask: u32,
+    pads: &[GamepadSnapshot],
+) -> (u32, Option<(PadNavEvent, u32)>) {
+    let mut combined = 0u32;
+    for pad in pads {
+        if pad.connected {
+            combined |= pad.buttons_mask;
+        }
+    }
+    let Some(nav) = controller_nav_edge(prev_mask, combined) else {
+        return (combined, None);
+    };
+    let rising = combined & !prev_mask;
+    let trigger_bit = match nav {
+        PadNavEvent::PrevPage => PAD_LB,
+        PadNavEvent::NextPage => PAD_RB,
+        PadNavEvent::PrevAccount => PAD_DPAD_UP,
+        PadNavEvent::NextAccount => PAD_DPAD_DOWN,
+        PadNavEvent::TogglePick => PAD_X,
+        PadNavEvent::PrimaryAction => PAD_A,
+    };
+    let active_slot = pads
+        .iter()
+        .find(|p| p.connected && (p.buttons_mask & rising & trigger_bit) != 0)
+        .or_else(|| pads.iter().find(|p| p.connected && (p.buttons_mask & rising) != 0))
+        .or_else(|| pads.iter().find(|p| p.connected))
+        .map(|p| p.slot)
+        .unwrap_or(0);
+    (combined, Some((nav, active_slot)))
+}
 
 /// Drains 32-bit host events & global hotkeys with adaptive cadence so the background
 /// launcher never hammers disk, allocator, or GPUI SwapChain presents while FFXI runs.
@@ -51,6 +131,13 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
 
                         let running_count = app.engine.running_count();
                         let any_working = app.engine.any_working();
+
+                        if let Some((_, _, shown_at)) = app.feedback_toast
+                            && is_toast_expired(shown_at, Instant::now())
+                        {
+                            app.feedback_toast = None;
+                            dirty = true;
+                        }
 
                         // Only redraw for Vana'diel / Earth clock when the displayed minute
                         // actually changes and the Home clock is visible (or idle).
@@ -100,11 +187,14 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
 
                         let on_hotkeys_tab = app.page == Page::Features
                             && app.features_tab == FeaturesTab::Hotkeys;
-                        if (!on_hotkeys_tab || app.sheet_open || app.any_modal_open())
-                            && app.hotkey_capture.is_some()
+                        if should_clear_hotkey_capture(
+                            ui_visible,
+                            on_hotkeys_tab,
+                            app.sheet_open,
+                            app.any_modal_open(),
+                        ) && app.clear_hotkey_capture_silent()
                         {
-                            app.hotkey_capture = None;
-                            app.pad_capture_peak = 0;
+                            dirty = true;
                         }
                         if ui_visible
                             && on_hotkeys_tab
@@ -122,12 +212,13 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                             } else if app.pad_capture_peak != 0 {
                                 let action = action.clone();
                                 let committed = app.pad_capture_peak;
-                                app.pad_capture_peak = 0;
-                                app.hotkey_capture = None;
+                                app.clear_hotkey_capture_silent();
                                 app.engine.dispatch(EngineAction::SetPadBinding {
                                     action,
                                     binding: Some(PadBinding::new(committed)),
                                 });
+                                app.feedback_toast =
+                                    Some((t("Saved").into(), FeedbackTone::Saved, Instant::now()));
                                 dirty = true;
                             }
                         }
@@ -216,6 +307,11 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                                                     code,
                                                 },
                                             );
+                                            app.feedback_toast = Some((
+                                                t("Saved").into(),
+                                                FeedbackTone::Saved,
+                                                Instant::now(),
+                                            ));
                                         } else {
                                             app.pad_bench.last_event =
                                                 "Guide / PS button cannot be bound in FFXI — press another button"
@@ -241,26 +337,35 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
 
                         // Gate controller navigation strictly on true foreground focus so in-game
                         // FFXI gamepad inputs never trigger launcher actions.
-                        if app.hotkey_capture.is_none()
-                            && app.window_active
-                            && !hidden_or_min
-                            && windows_desktop::is_launcher_foreground()
-                            && !app.sheet_open
-                            && !app.any_modal_open()
-                            && !app.look_focused
-                            && app.companion_arg_edit.is_none()
-                            && !app.group_input_active
-                            && app.group_rename_edit.is_none()
-                            && app.friends_ui.active_input.is_none()
-                            && !on_controller_bench
-                        {
+                        let nav_gate = ControllerNavGate {
+                            hotkey_capturing: app.hotkey_capture.is_some(),
+                            window_active: app.window_active,
+                            hidden_or_min,
+                            launcher_foreground: windows_desktop::is_launcher_foreground(),
+                            sheet_open: app.sheet_open,
+                            modal_open: app.any_modal_open(),
+                            look_focused: app.look_focused,
+                            companion_arg_editing: app.companion_arg_edit.is_some(),
+                            group_input_active: app.group_input_active,
+                            group_renaming: app.group_rename_edit.is_some(),
+                            friends_input_active: app.friends_ui.active_input.is_some(),
+                            addons_input_active: app.addons_ui.active_input.is_some(),
+                            on_controller_bench,
+                        };
+                        if controller_nav_allowed(nav_gate) {
                             if app.engine.controller_navigation_enabled() {
-                                let mask = poll_any_gamepad_mask();
-                                let edge = controller_nav_edge(app.prev_pad_nav_mask, mask);
+                                let pads = poll_all_gamepads();
+                                let (mask, edge) =
+                                    poll_nav_mask_and_slot(app.prev_pad_nav_mask, &pads);
                                 app.prev_pad_nav_mask = mask;
-                                if let Some(nav) = edge {
+                                if let Some((nav, active_slot)) = edge {
                                     let snap = app.engine.snapshot();
                                     app.apply_controller_nav(nav, &snap);
+                                    if matches!(nav, PadNavEvent::PrimaryAction)
+                                        && snap.accounts.get(snap.selected_account).is_some()
+                                    {
+                                        pulse_gamepad_vibration(active_slot);
+                                    }
                                     dirty = true;
                                 }
                             } else {
@@ -303,4 +408,86 @@ pub(crate) fn spawn_poll_task(cx: &mut Context<CrystalApp>) -> Task<()> {
                 poll_ms = next_poll_ms;
             }
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crystal_core::gamepad::PAD_B;
+
+    fn mk_pad(slot: u32, connected: bool, buttons_mask: u32) -> GamepadSnapshot {
+        GamepadSnapshot {
+            connected,
+            slot,
+            buttons_mask,
+            ..Default::default()
+        }
+    }
+
+    #[core::prelude::v1::test]
+    fn hotkey_capture_clears_when_ui_hidden_unfocused_or_obscured() {
+        assert!(!should_clear_hotkey_capture(true, true, false, false));
+        assert!(should_clear_hotkey_capture(false, true, false, false));
+        assert!(should_clear_hotkey_capture(true, false, false, false));
+        assert!(should_clear_hotkey_capture(true, true, true, false));
+        assert!(should_clear_hotkey_capture(true, true, false, true));
+    }
+
+    #[core::prelude::v1::test]
+    fn controller_nav_gate_blocks_when_addons_input_is_active() {
+        let base = ControllerNavGate {
+            hotkey_capturing: false,
+            window_active: true,
+            hidden_or_min: false,
+            launcher_foreground: true,
+            sheet_open: false,
+            modal_open: false,
+            look_focused: false,
+            companion_arg_editing: false,
+            group_input_active: false,
+            group_renaming: false,
+            friends_input_active: false,
+            addons_input_active: false,
+            on_controller_bench: false,
+        };
+        assert!(controller_nav_allowed(base));
+        assert!(!controller_nav_allowed(ControllerNavGate {
+            addons_input_active: true,
+            ..base
+        }));
+        assert!(!controller_nav_allowed(ControllerNavGate {
+            friends_input_active: true,
+            ..base
+        }));
+        assert!(!controller_nav_allowed(ControllerNavGate {
+            window_active: false,
+            ..base
+        }));
+    }
+
+    #[core::prelude::v1::test]
+    fn poll_nav_identifies_exact_active_gamepad_slot_for_vibration() {
+        // Slot 0 connected & idle, slot 2 presses A -> active slot must be 2 (not hardcoded 0).
+        let pads = [mk_pad(0, true, 0), mk_pad(2, true, PAD_A)];
+        assert_eq!(
+            poll_nav_mask_and_slot(0, &pads),
+            (PAD_A, Some((PadNavEvent::PrimaryAction, 2)))
+        );
+        // Holding A produces no new rising edge.
+        assert_eq!(poll_nav_mask_and_slot(PAD_A, &pads), (PAD_A, None));
+
+        // Slot 0 holds unrelated B while slot 3 presses A -> active slot must be 3.
+        let held_b = [mk_pad(0, true, PAD_B), mk_pad(3, true, PAD_A)];
+        assert_eq!(
+            poll_nav_mask_and_slot(PAD_B, &held_b),
+            (PAD_B | PAD_A, Some((PadNavEvent::PrimaryAction, 3)))
+        );
+
+        // Disconnected pad masks are ignored.
+        let disc = [mk_pad(0, false, PAD_A), mk_pad(1, true, PAD_RB)];
+        assert_eq!(
+            poll_nav_mask_and_slot(0, &disc),
+            (PAD_RB, Some((PadNavEvent::NextPage, 1)))
+        );
+    }
 }

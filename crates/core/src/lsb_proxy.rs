@@ -4,7 +4,8 @@
 use crate::lsb::{LsbError, is_valid_sha256_hex};
 use crate::lsb_json::md5;
 use crate::lsb_tls::{LsbStream, TcpShutdownHandle};
-use crate::util::{ct_eq, zeroize_bytes};
+use crate::util::{ct_eq, hex_lower, zeroize_bytes};
+use rand::RngCore;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -14,7 +15,10 @@ use std::time::Duration;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DATA_POLL_TIMEOUT: Duration = Duration::from_millis(200);
+const VIEW_AUTH_TIMEOUT: Duration = Duration::from_secs(2);
 const VIEW_MUX_TIMEOUT: Duration = Duration::from_millis(2);
+const VIEW_PREFACE_MAGIC: &[u8; 4] = b"CRVP";
+const VIEW_PREFACE_BYTES: usize = 20;
 const ULIST_REPLY_BYTES: usize = 0x148;
 
 pub struct LsbProxyConfig {
@@ -51,6 +55,7 @@ struct ProxyShared {
     shutdown: AtomicBool,
     key_counter: AtomicU32,
     session_hash: Mutex<[u8; 16]>,
+    local_auth_token: Mutex<[u8; 16]>,
     active_view: Mutex<Option<ActiveViewHandles>>,
 }
 
@@ -63,8 +68,15 @@ impl ProxyShared {
         self.session_hash.lock().map(|g| *g).unwrap_or([0u8; 16])
     }
 
+    fn read_local_auth_token(&self) -> [u8; 16] {
+        self.local_auth_token.lock().map(|g| *g).unwrap_or([0u8; 16])
+    }
+
     fn scrub_secrets(&self) {
         if let Ok(mut guard) = self.session_hash.lock() {
+            zeroize_bytes(&mut *guard);
+        }
+        if let Ok(mut guard) = self.local_auth_token.lock() {
             zeroize_bytes(&mut *guard);
         }
     }
@@ -97,6 +109,9 @@ impl LsbLobbyProxy {
         let view_listener = TcpListener::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))?;
         let local_view_port = view_listener.local_addr()?.port();
 
+        let mut local_auth_token = [0u8; 16];
+        rand::rng().fill_bytes(&mut local_auth_token);
+
         let shared = Arc::new(ProxyShared {
             host: cfg.host.clone(),
             resolved_ipv4: cfg.resolved_ipv4,
@@ -108,8 +123,10 @@ impl LsbLobbyProxy {
             shutdown: AtomicBool::new(false),
             key_counter: AtomicU32::new(0),
             session_hash: Mutex::new(cfg.session_hash),
+            local_auth_token: Mutex::new(local_auth_token),
             active_view: Mutex::new(None),
         });
+        zeroize_bytes(&mut local_auth_token);
 
         let mut data_stream = connect_remote_port(&shared, cfg.data_port)?;
         // Bind `data_session` (`54230`) immediately with 28-byte `0xFE` before `pol.exe` spawns.
@@ -143,6 +160,15 @@ impl LsbLobbyProxy {
     pub const fn local_view_port(&self) -> u16 {
         self.local_view_port
     }
+
+    /// Per-instance lowercase 32-char hex authentication token required in the 20-byte
+    /// `b"CRVP" || token[0..16]` loopback preface before the proxy dials `remote_view`.
+    pub fn view_proxy_token(&self) -> String {
+        let mut tok = self.shared.read_local_auth_token();
+        let hex = hex_lower(&tok);
+        zeroize_bytes(&mut tok);
+        hex
+    }
 }
 
 impl Drop for LsbLobbyProxy {
@@ -173,18 +199,34 @@ impl Drop for LsbLobbyProxy {
 }
 
 fn connect_remote_port(shared: &ProxyShared, port: u16) -> Result<LsbStream, LsbError> {
+    let pinned_sha256 = if shared.tls {
+        let raw = shared.expected_cert_sha256.as_deref().ok_or_else(|| {
+            LsbError::Tls(
+                "TLS lobby proxy requires a pinned SHA-256 certificate fingerprint".into(),
+            )
+        })?;
+        let norm = raw.trim().to_ascii_lowercase();
+        if !is_valid_sha256_hex(&norm) {
+            return Err(LsbError::Tls(
+                "TLS lobby proxy received an invalid pinned SHA-256 fingerprint".into(),
+            ));
+        }
+        Some(norm)
+    } else {
+        None
+    };
     let addr = SocketAddr::V4(SocketAddrV4::new(shared.resolved_ipv4, port));
     LsbStream::connect(addr, &shared.host, shared.tls, CONNECT_TIMEOUT, |actual_hex| {
-        if let Some(ref exp) = shared.expected_cert_sha256 {
-            let norm = exp.trim().to_ascii_lowercase();
-            if !is_valid_sha256_hex(&norm) || !ct_eq(norm.as_bytes(), actual_hex.as_bytes()) {
-                return Err(LsbError::FingerprintMismatch {
-                    expected: norm,
-                    actual: actual_hex.to_string(),
-                });
-            }
-        } else if !is_valid_sha256_hex(actual_hex) {
-            return Err(LsbError::Tls("invalid peer SHA-256 fingerprint".into()));
+        let Some(ref norm) = pinned_sha256 else {
+            return Err(LsbError::Tls(
+                "TLS lobby proxy requires a pinned SHA-256 certificate fingerprint".into(),
+            ));
+        };
+        if !is_valid_sha256_hex(actual_hex) || !ct_eq(norm.as_bytes(), actual_hex.as_bytes()) {
+            return Err(LsbError::FingerprintMismatch {
+                expected: norm.clone(),
+                actual: actual_hex.to_string(),
+            });
         }
         Ok(())
     })
@@ -271,9 +313,22 @@ fn run_data_loop(mut stream: LsbStream, shared: &ProxyShared) {
     zeroize_bytes(&mut ulist_drain);
 }
 
+fn authenticate_local_view_client(local: &mut TcpStream, shared: &ProxyShared) -> bool {
+    let _ = local.set_read_timeout(Some(VIEW_AUTH_TIMEOUT));
+    let mut preface = [0u8; VIEW_PREFACE_BYTES];
+    let read_ok = local.read_exact(&mut preface).is_ok();
+    let mut expected = shared.read_local_auth_token();
+    let valid = read_ok
+        && &preface[..4] == VIEW_PREFACE_MAGIC
+        && ct_eq(&preface[4..20], &expected);
+    zeroize_bytes(&mut preface);
+    zeroize_bytes(&mut expected);
+    valid
+}
+
 fn run_view_accept_loop(listener: TcpListener, shared: &ProxyShared) {
     while !shared.is_shutdown() {
-        let Ok((local_tcp, _)) = listener.accept() else {
+        let Ok((mut local_tcp, _)) = listener.accept() else {
             if shared.is_shutdown() {
                 break;
             }
@@ -283,7 +338,12 @@ fn run_view_accept_loop(listener: TcpListener, shared: &ProxyShared) {
         if shared.is_shutdown() {
             break;
         }
+        if !authenticate_local_view_client(&mut local_tcp, shared) || shared.is_shutdown() {
+            let _ = local_tcp.shutdown(Shutdown::Both);
+            continue;
+        }
         let Ok(remote_view) = connect_remote_port(shared, shared.view_port) else {
+            let _ = local_tcp.shutdown(Shutdown::Both);
             continue;
         };
         if let Ok(local_clone) = local_tcp.try_clone()
@@ -580,8 +640,19 @@ mod tests {
         })
         .unwrap();
 
+        let write_view_preface = |stream: &mut TcpStream, token_hex: &str| {
+            let tok = crate::util::decode_hex_array::<16>(token_hex).unwrap();
+            let mut preface = [0u8; VIEW_PREFACE_BYTES];
+            preface[..4].copy_from_slice(VIEW_PREFACE_MAGIC);
+            preface[4..20].copy_from_slice(&tok);
+            stream.write_all(&preface).unwrap();
+        };
+
         let mut ffxi = TcpStream::connect(("127.0.0.1", proxy.local_view_port())).unwrap();
         ffxi.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let view_token = proxy.view_proxy_token();
+        assert_eq!(view_token.len(), 32);
+        write_view_preface(&mut ffxi, &view_token);
         // Fragment outbound `0x1F` across two TCP writes to verify stream deframing
         let c_1f = make_ixff(0x1F, &[0u8; 16]);
         ffxi.write_all(&c_1f[..10]).unwrap();
@@ -607,6 +678,7 @@ mod tests {
         // Reconnect simulating `/logout` back to Character Select
         let mut ffxi2 = TcpStream::connect(("127.0.0.1", proxy.local_view_port())).unwrap();
         ffxi2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write_view_preface(&mut ffxi2, &view_token);
         ffxi2.write_all(&c_1f).unwrap();
         let mut r_03 = [0u8; 32];
         ffxi2.read_exact(&mut r_03).unwrap();
@@ -615,5 +687,115 @@ mod tests {
 
         drop(proxy);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn unauthenticated_loopback_view_clients_are_rejected_without_dialing_remote() {
+        use std::sync::atomic::AtomicUsize;
+
+        let data_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let view_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let data_port = data_listener.local_addr().unwrap().port();
+        let view_port = view_listener.local_addr().unwrap().port();
+        let remote_accepts = Arc::new(AtomicUsize::new(0));
+        let remote_accepts_srv = Arc::clone(&remote_accepts);
+
+        let srv = thread::spawn(move || {
+            let (mut data_s, _) = data_listener.accept().unwrap();
+            let mut fe = [0u8; 28];
+            data_s.read_exact(&mut fe).unwrap();
+            let (mut view_s, _) = view_listener.accept().unwrap();
+            remote_accepts_srv.fetch_add(1, Ordering::AcqRel);
+            let mut pkt = [0u8; 44];
+            view_s.read_exact(&mut pkt).unwrap();
+            assert_eq!(&pkt[12..28], &[0x33u8; 16]);
+            view_s.write_all(&make_ixff(0x03, &[0u8; 4])).unwrap();
+        });
+
+        let proxy = LsbLobbyProxy::start(LsbProxyConfig {
+            host: "127.0.0.1".into(),
+            resolved_ipv4: Ipv4Addr::LOCALHOST,
+            data_port,
+            view_port,
+            tls: false,
+            hairpin: false,
+            account_id: 77,
+            session_hash: [0x33u8; 16],
+            expected_cert_sha256: None,
+        })
+        .unwrap();
+
+        // 1. Raw IXFF without CRVP preface is immediately rejected without dialing remote_view.
+        let mut bad_raw = TcpStream::connect(("127.0.0.1", proxy.local_view_port())).unwrap();
+        bad_raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        bad_raw.write_all(&make_ixff(0x1F, &[0u8; 16])).unwrap();
+        let mut sink = [0u8; 16];
+        let n_raw = bad_raw.read(&mut sink).unwrap_or(0);
+        assert_eq!(n_raw, 0, "unauthenticated raw IXFF connection must be closed");
+        assert_eq!(remote_accepts.load(Ordering::Acquire), 0);
+
+        // 2. Wrong CRVP token is rejected without dialing remote_view.
+        let mut bad_tok = TcpStream::connect(("127.0.0.1", proxy.local_view_port())).unwrap();
+        bad_tok.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut wrong_preface = [0u8; VIEW_PREFACE_BYTES];
+        wrong_preface[..4].copy_from_slice(VIEW_PREFACE_MAGIC);
+        wrong_preface[4..20].fill(0xAA);
+        bad_tok.write_all(&wrong_preface).unwrap();
+        let n_tok = bad_tok.read(&mut sink).unwrap_or(0);
+        assert_eq!(n_tok, 0, "wrong CRVP token connection must be closed");
+        assert_eq!(remote_accepts.load(Ordering::Acquire), 0);
+
+        // 3. Valid CRVP preface authenticates and forwards to remote_view.
+        let mut good = TcpStream::connect(("127.0.0.1", proxy.local_view_port())).unwrap();
+        good.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let tok = crate::util::decode_hex_array::<16>(&proxy.view_proxy_token()).unwrap();
+        let mut preface = [0u8; VIEW_PREFACE_BYTES];
+        preface[..4].copy_from_slice(VIEW_PREFACE_MAGIC);
+        preface[4..20].copy_from_slice(&tok);
+        good.write_all(&preface).unwrap();
+        good.write_all(&make_ixff(0x1F, &[0u8; 16])).unwrap();
+        let mut r_03 = [0u8; 32];
+        good.read_exact(&mut r_03).unwrap();
+        assert!(verify_ixff_md5(&r_03));
+        assert_eq!(remote_accepts.load(Ordering::Acquire), 1);
+
+        drop(good);
+        drop(proxy);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn tls_proxy_fails_closed_without_valid_pinned_cert_sha256() {
+        let missing = LsbLobbyProxy::start(LsbProxyConfig {
+            host: "127.0.0.1".into(),
+            resolved_ipv4: Ipv4Addr::LOCALHOST,
+            data_port: 54230,
+            view_port: 54001,
+            tls: true,
+            hairpin: false,
+            account_id: 1,
+            session_hash: [0x11u8; 16],
+            expected_cert_sha256: None,
+        });
+        assert!(
+            matches!(missing, Err(LsbError::Tls(_))),
+            "TLS proxy without expected_cert_sha256 must fail closed, got {missing:?}"
+        );
+
+        let malformed = LsbLobbyProxy::start(LsbProxyConfig {
+            host: "127.0.0.1".into(),
+            resolved_ipv4: Ipv4Addr::LOCALHOST,
+            data_port: 54230,
+            view_port: 54001,
+            tls: true,
+            hairpin: false,
+            account_id: 1,
+            session_hash: [0x11u8; 16],
+            expected_cert_sha256: Some("not-a-sha256".into()),
+        });
+        assert!(
+            matches!(malformed, Err(LsbError::Tls(_))),
+            "TLS proxy with malformed expected_cert_sha256 must fail closed, got {malformed:?}"
+        );
     }
 }

@@ -2,13 +2,12 @@
 
 use crate::com::{
     extract_leading_exe_token, hook_context, is_ffxi_hook_target_basename, is_xinputdll_basename,
-    poll_xinput_with_failover, resolve_wine_xiris_helper_redirect_with_base, CLSID_FFXI_MAIN,
+    resolve_wine_xiris_helper_redirect_with_base, CLSID_FFXI_MAIN,
 };
 use crate::com_util::win::{com_create_from_dll, ComDllError};
 use crate::com_util::ComGuid;
-use crate::iat::{
-    patch_iat_all_modules, patch_iat_by_target_in_module, patch_iat_in_module, store_orig_once,
-};
+use crate::iat::{patch_iat_all_modules, patch_iat_in_module, store_orig_once};
+pub use crate::os_xinput::{ACTIVE_XINPUT_SLOT, XINPUT_RUMBLING};
 use crate::win32_util::win::{is_running_under_wine, module_path_and_basename, path_to_wide_nul};
 use crate::win32_util::x86::{resolve_originals, wide_ptr_to_string};
 use crystal_ipc::{AssetPoolSize, LogLevel};
@@ -16,9 +15,9 @@ use std::ffi::{c_void, CStr};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Mutex;
-use windows_sys::Win32::Foundation::{BOOL, HANDLE};
+use windows_sys::Win32::Foundation::{GetLastError, SetLastError, BOOL, HANDLE};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetModuleHandleA, GetModuleHandleExW, GetProcAddress, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GetModuleHandleA, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
 };
 use windows_sys::Win32::System::Threading::{IDLE_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS};
@@ -30,30 +29,9 @@ type FnCreateProcessW = unsafe extern "system" fn(
     *const u16, *mut u16, *const c_void, *const c_void, BOOL, u32, *const c_void, *const u16,
     *const c_void, *mut c_void,
 ) -> BOOL;
-type FnXInputGetState = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
 type FnCoCreateInstance = unsafe extern "system" fn(
     *const ComGuid, *mut c_void, u32, *const ComGuid, *mut *mut c_void,
 ) -> i32;
-
-const XINPUT_ERROR_SUCCESS: u32 = 0;
-const XINPUT_ERROR_DEVICE_NOT_CONNECTED: u32 = 1167;
-
-#[repr(C)]
-struct XInputGamepad {
-    w_buttons: u16,
-    b_left_trigger: u8,
-    b_right_trigger: u8,
-    s_thumb_lx: i16,
-    s_thumb_ly: i16,
-    s_thumb_rx: i16,
-    s_thumb_ry: i16,
-}
-
-#[repr(C)]
-struct XInputState {
-    dw_packet_number: u32,
-    gamepad: XInputGamepad,
-}
 
 static ORIG_SET_PRIORITY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_MUTEX_A: AtomicUsize = AtomicUsize::new(0);
@@ -63,29 +41,28 @@ static ORIG_LOAD_LIBRARY_EX_A: AtomicUsize = AtomicUsize::new(0);
 static ORIG_LOAD_LIBRARY_EX_W: AtomicUsize = AtomicUsize::new(0);
 static ORIG_FREE_LIBRARY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CREATE_PROCESS_W: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_3: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_1_4: AtomicUsize = AtomicUsize::new(0);
-static ORIG_XINPUT_9_1_0: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CO_CREATE_INSTANCE: AtomicUsize = AtomicUsize::new(0);
 
 pub static PRELOADED_FFXI_MAIN: AtomicUsize = AtomicUsize::new(0);
 pub static SESSION_POOL_TARGET: AtomicU8 = AtomicU8::new(0);
+pub static SESSION_LOW_VA_COMPAT: AtomicBool = AtomicBool::new(false);
 pub static SESSION_POOL_PREPARED: AtomicBool = AtomicBool::new(false);
-pub static ACTIVE_XINPUT_SLOT: AtomicU8 = AtomicU8::new(u8::MAX);
 static HOOKED_MODULES: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 
 pub fn encode_pool_size(pool: AssetPoolSize) -> u8 {
     match pool {
         AssetPoolSize::Stock => 0,
-        AssetPoolSize::Mb512 => 1,
-        AssetPoolSize::Gb1 => 2,
+        AssetPoolSize::Mb384 => 1,
+        AssetPoolSize::Mb512 => 2,
+        AssetPoolSize::Gb1 => 3,
     }
 }
 
 fn decode_pool_size(raw: u8) -> AssetPoolSize {
     match raw {
-        1 => AssetPoolSize::Mb512,
-        2 => AssetPoolSize::Gb1,
+        1 => AssetPoolSize::Mb384,
+        2 => AssetPoolSize::Mb512,
+        3 => AssetPoolSize::Gb1,
         _ => AssetPoolSize::Stock,
     }
 }
@@ -95,8 +72,10 @@ pub struct SessionAssetPoolGuard;
 impl Drop for SessionAssetPoolGuard {
     fn drop(&mut self) {
         crate::asset_pool::win32_pool::disarm_probe();
+        crate::asset_pool_split::win32::cleanup_session();
         SESSION_POOL_PREPARED.store(false, Ordering::Release);
         SESSION_POOL_TARGET.store(0, Ordering::Release);
+        SESSION_LOW_VA_COMPAT.store(false, Ordering::Release);
     }
 }
 
@@ -148,6 +127,7 @@ unsafe fn ensure_loader_originals() {
                 (c"FreeLibrary", &ORIG_FREE_LIBRARY),
             ],
         );
+        crate::os_xinput::ensure_get_proc_address_original();
     }
 }
 
@@ -184,36 +164,6 @@ pub unsafe fn install_loader_hooks_in_module(module: *mut c_void) {
     }
 }
 
-/// Patch `XInputGetState` across `XINPUT1_3.dll`, `XINPUT1_4.dll`, and `XINPUT9_1_0.dll` by
-/// both resolved target address (catching `xinputdll.dll`'s ordinal `#2` import!) and name.
-unsafe fn install_xinput_hooks_in_module(module: *mut c_void) {
-    let targets: &[(&str, &CStr, *const c_void, &AtomicUsize)] = &[
-        ("XINPUT1_3.dll", c"XINPUT1_3.dll", hook_xinput_get_state_13 as *const c_void, &ORIG_XINPUT_1_3),
-        ("XINPUT1_4.dll", c"XINPUT1_4.dll", hook_xinput_get_state_14 as *const c_void, &ORIG_XINPUT_1_4),
-        ("XINPUT9_1_0.dll", c"XINPUT9_1_0.dll", hook_xinput_get_state_910 as *const c_void, &ORIG_XINPUT_9_1_0),
-    ];
-
-    unsafe {
-        for &(dll_name, c_dll, hook_fn, slot) in targets {
-            let xmod = GetModuleHandleA(c_dll.as_ptr().cast());
-            if !xmod.is_null() {
-                let proc = GetProcAddress(xmod, c"XInputGetState".as_ptr().cast()).or_else(|| {
-                    (!dll_name.eq_ignore_ascii_case("XINPUT9_1_0.dll"))
-                        .then(|| GetProcAddress(xmod, 2usize as *const u8))
-                        .flatten()
-                });
-                if let Some(p) = proc {
-                    store_orig_once(slot, p as *const c_void);
-                    let _ = patch_iat_by_target_in_module(module, dll_name, p as *const c_void, hook_fn);
-                }
-            }
-            if let Some(orig) = patch_iat_in_module(module, dll_name, "XInputGetState", hook_fn) {
-                store_orig_once(slot, orig);
-            }
-        }
-    }
-}
-
 pub unsafe fn install_module_hooks(module: *mut c_void) {
     unsafe {
         crate::regvirt::win32_hooks::install_in_module(module);
@@ -221,7 +171,8 @@ pub unsafe fn install_module_hooks(module: *mut c_void) {
         crate::runtime::win32_input::install_in_module(module);
         crate::dsound_proxy::win32::install_in_module(module);
         install_loader_hooks_in_module(module);
-        install_xinput_hooks_in_module(module);
+        crate::os_xinput::install_xinput_hooks_in_module(module);
+        crate::os_xinput::install_ffximain_get_proc_address_hook(module);
         for &(dll, name, hook_fn, slot) in &[
             ("KERNEL32.dll", "SetPriorityClass", hook_set_priority_class as *const c_void, &ORIG_SET_PRIORITY),
             ("KERNEL32.dll", "CreateMutexA", hook_create_mutex_a as *const c_void, &ORIG_CREATE_MUTEX_A),
@@ -356,9 +307,11 @@ fn maybe_prepare_pool_on_co_create(h_main: usize) {
     if h_main == 0 || SESSION_POOL_PREPARED.swap(true, Ordering::AcqRel) {
         return;
     }
-    let target = decode_pool_size(SESSION_POOL_TARGET.load(Ordering::Acquire));
+    let requested = decode_pool_size(SESSION_POOL_TARGET.load(Ordering::Acquire));
+    let low_va = SESSION_LOW_VA_COMPAT.load(Ordering::Acquire);
+    let (target, _) = crate::asset_pool_split::effective_pool_for_low_va_compat(requested, low_va);
     if (target.is_extended() || crate::asset_pool::win32_pool::was_module_patched(h_main))
-        && let Ok(prepared) = crate::asset_pool::win32_pool::prepare(h_main, target)
+        && let Ok(prepared) = crate::asset_pool::win32_pool::prepare(h_main, target, low_va)
         && target.is_extended()
     {
         crate::asset_pool::win32_pool::arm_probe(prepared);
@@ -542,6 +495,7 @@ unsafe extern "system" fn hook_free_library(module: *mut c_void) -> BOOL {
         let f: FnFreeLibrary = std::mem::transmute(orig);
         let ok = f(module);
         if ok != 0 && !module.is_null() && (module as usize & 3) == 0 {
+            let saved_err = GetLastError();
             let mut check: *mut c_void = std::ptr::null_mut();
             let still_mapped = GetModuleHandleExW(
                 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS
@@ -553,59 +507,10 @@ unsafe extern "system" fn hook_free_library(module: *mut c_void) -> BOOL {
             if !still_mapped {
                 evict_unloaded_module(module);
                 crate::crash::clear_child_unhandled_filter_if_unmapped();
+                crate::os_xinput::on_module_unloaded();
             }
+            SetLastError(saved_err);
         }
         ok
     }
 }
-
-unsafe fn filter_xinput_call(orig: usize, user_index: u32, state: *mut XInputState) -> u32 {
-    if orig == 0 {
-        return XINPUT_ERROR_DEVICE_NOT_CONNECTED;
-    }
-    unsafe {
-        let f: FnXInputGetState = std::mem::transmute(orig);
-        if state.is_null() {
-            return f(user_index, state);
-        }
-        let raw_cached = ACTIVE_XINPUT_SLOT.load(Ordering::Relaxed);
-        let cached_slot = (raw_cached < 4).then_some(raw_cached as u32);
-        let (res, active_slot, next_cached) =
-            poll_xinput_with_failover(user_index, cached_slot, |slot| f(slot, state));
-        ACTIVE_XINPUT_SLOT.store(
-            next_cached.map_or(u8::MAX, |s| s as u8),
-            Ordering::Relaxed,
-        );
-        if res == XINPUT_ERROR_SUCCESS
-            && let Some(ctx) = hook_context()
-        {
-            let unfocused = !ctx.gfx.eco.is_focused();
-            let block_all = unfocused && ctx.block_unfocused_pad.load(Ordering::Relaxed);
-            let raw = (*state).gamepad.w_buttons;
-            (*state).gamepad.w_buttons =
-                ctx.pad_filter
-                    .filter_read(active_slot as usize, raw, block_all);
-            if block_all {
-                (*state).gamepad.b_left_trigger = 0;
-                (*state).gamepad.b_right_trigger = 0;
-                (*state).gamepad.s_thumb_lx = 0;
-                (*state).gamepad.s_thumb_ly = 0;
-                (*state).gamepad.s_thumb_rx = 0;
-                (*state).gamepad.s_thumb_ry = 0;
-            }
-        }
-        res
-    }
-}
-
-macro_rules! xinput_hook {
-    ($fn_name:ident, $orig:ident) => {
-        unsafe extern "system" fn $fn_name(user_index: u32, state: *mut XInputState) -> u32 {
-            unsafe { filter_xinput_call($orig.load(Ordering::Relaxed), user_index, state) }
-        }
-    };
-}
-
-xinput_hook!(hook_xinput_get_state_13, ORIG_XINPUT_1_3);
-xinput_hook!(hook_xinput_get_state_14, ORIG_XINPUT_1_4);
-xinput_hook!(hook_xinput_get_state_910, ORIG_XINPUT_9_1_0);

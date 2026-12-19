@@ -268,7 +268,7 @@ pub(super) fn apply_bundle_to_state(
         if !config
             .groups
             .iter()
-            .any(|g| g.name.eq_ignore_ascii_case(&grp.name))
+            .any(|g| g.name.eq_ignore_ascii_case(&grp.name) || g.id == grp.id)
         {
             config.groups.push(grp);
             summary.groups_added += 1;
@@ -554,7 +554,6 @@ pub(super) fn heal_windows_legacy_dxvk_config(
     for acc in &mut config.accounts {
         if acc.id.starts_with("cv1-") && acc.eco == EcoMode::default_zero_gpu() {
             acc.eco = EcoMode::Full;
-            acc.block_unfocused_pad = false;
             restored_eco += 1;
         }
     }
@@ -569,4 +568,72 @@ pub(super) fn heal_windows_legacy_dxvk_config(
 
     let should_auto_install = target_wrapper == GraphicsWrapper::DgVoodoo2 && !dg_ready;
     (true, should_auto_install)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AccountGroup;
+    use crate::engine::accounts::starter_profile;
+    use crate::import::{ImportBundle, ImportedAccount, ImportedSettings};
+    use crate::vault::AccountCredentials;
+    use crystal_ipc::{EcoMode, HookLayer, Region, ServerTarget};
+
+    #[test]
+    fn merge_import_bundle_deduplicates_groups_by_id_as_well_as_name() {
+        let mut config = LauncherConfig::default();
+        let mut vault = CredentialVault::default();
+        config.groups.push(AccountGroup {
+            id: "cv1-grp-raid".into(),
+            name: "Renamed Raid".into(),
+            account_ids: vec!["acc-existing".into()],
+        });
+
+        let mut acc_profile = starter_profile(
+            "v1-main".into(),
+            "Main".into(),
+            "inst-1".into(),
+            ServerTarget::Retail { region: Region::Us },
+            HookLayer::Windower4,
+            EcoMode::Full,
+            1,
+        );
+        acc_profile.pol_id = "ABCD1234".into();
+        let bundle = ImportBundle {
+            source_name: "Test",
+            accounts: vec![ImportedAccount {
+                profile: acc_profile,
+                credentials: AccountCredentials::default(),
+            }],
+            installations: Vec::new(),
+            groups: vec![
+                // Same ID as existing (different name) -> must be skipped.
+                AccountGroup {
+                    id: "cv1-grp-raid".into(),
+                    name: "Old Raid Name".into(),
+                    account_ids: vec!["v1-main".into()],
+                },
+                // Same name (case-insensitive) as existing -> must be skipped.
+                AccountGroup {
+                    id: "cv1-grp-other".into(),
+                    name: "renamed raid".into(),
+                    account_ids: vec!["v1-main".into()],
+                },
+                // Distinct name and ID -> must be added.
+                AccountGroup {
+                    id: "cv1-grp-fresh".into(),
+                    name: "Fresh Group".into(),
+                    account_ids: vec!["v1-main".into()],
+                },
+            ],
+            windower_path: None,
+            ashita_path: None,
+            settings: ImportedSettings::default(),
+        };
+
+        let summary = apply_bundle_to_state(&mut config, &mut vault, bundle);
+        assert_eq!(summary.groups_added, 1);
+        assert_eq!(config.groups.len(), 2);
+        assert_eq!(config.groups[1].id, "cv1-grp-fresh");
+    }
 }

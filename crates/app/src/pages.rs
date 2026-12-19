@@ -27,6 +27,8 @@ pub struct SubpageState<'a> {
     pub features_tab: FeaturesTab,
     pub settings_tab: SettingsTab,
     pub settings_dropdown: Option<SettingsDropdown>,
+    pub settings_scope_global: bool,
+    pub settings_copy_menu_open: bool,
     pub prereq_confirm: Option<PrereqComponent>,
     pub confirm_remove_wrapper: Option<GraphicsWrapper>,
     pub companion_arg_edit: Option<&'a (std::path::PathBuf, String)>,
@@ -95,6 +97,8 @@ pub fn render_subpage(
             SettingsUiState {
                 active_tab: ui.settings_tab,
                 open_dropdown: ui.settings_dropdown,
+                scope_global: ui.settings_scope_global,
+                copy_menu_open: ui.settings_copy_menu_open,
                 prereq_confirm: ui.prereq_confirm,
                 confirm_remove_wrapper: ui.confirm_remove_wrapper,
                 companion_arg_edit: ui.companion_arg_edit,

@@ -19,7 +19,7 @@ pub use linux::{build_linux_compat_command, build_linux_compat_command_with_data
 pub(crate) use linux::{configure_umu_session_env, is_linux_wineserver_running_for_prefix};
 pub use linux::linux_path_to_wine;
 #[cfg(any(not(target_os = "windows"), test))]
-pub(crate) use linux::resolve_linux_prefix_dirs;
+pub(crate) use linux::{resolve_install_wine_prefix, resolve_linux_prefix_dirs};
 #[cfg(test)]
 pub(crate) use linux::{linux_perf_env, linux_wrapper_env};
 #[cfg(any(not(target_os = "windows"), test))]
@@ -239,7 +239,9 @@ pub fn plan_linux_sibling_launch(
     if !host_exe.exists() {
         return Err(RunnerError::HostBinaryMissing(host_exe.to_path_buf()));
     }
-    let pfx = install.wine_prefix.as_deref();
+    let resolved_pfx = resolve_install_wine_prefix(install)
+        .map(|p| p.to_string_lossy().into_owned());
+    let pfx = resolved_pfx.as_deref();
     if spec.hook == HookLayer::Ashita4
         && let Some(prepared) = ashita::prepare_ashita_cli_boot_ini(host_exe, spec, install)?
     {
@@ -269,7 +271,9 @@ pub fn plan_linux_sibling_park(
     if !host_exe.exists() {
         return Err(RunnerError::HostBinaryMissing(host_exe.to_path_buf()));
     }
-    let pfx = install.wine_prefix.as_deref();
+    let resolved_pfx = resolve_install_wine_prefix(install)
+        .map(|p| p.to_string_lossy().into_owned());
+    let pfx = resolved_pfx.as_deref();
     let cwd_src = host_exe
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

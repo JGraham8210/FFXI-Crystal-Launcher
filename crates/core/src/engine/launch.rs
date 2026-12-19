@@ -236,11 +236,14 @@ impl Engine {
             return;
         };
 
+        let desired_low_va_compat = self.config.settings.low_va_compat;
         let reuse_parked = self.supervisor.has_host(&acc.id)
-            && self
-                .sessions
-                .get(&acc.id)
-                .is_some_and(|s| !s.reattached && s.parked && s.host_wrapper == inst.wrapper)
+            && self.sessions.get(&acc.id).is_some_and(|s| {
+                !s.reattached
+                    && s.parked
+                    && s.host_wrapper == inst.wrapper
+                    && s.host_low_va_compat == desired_low_va_compat
+            })
             && acc.hook != HookLayer::Ashita4;
 
         let res = if reuse_parked {
@@ -268,6 +271,7 @@ impl Engine {
                 session.bootstrapped_with_ashita = used_ashita_cli;
                 session.attached_hook = None;
                 session.host_wrapper = inst.wrapper;
+                session.host_low_va_compat = desired_low_va_compat;
                 session.pre_signing_in = true;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
                 session.totp_auth_in_flight = spec_had_initial_otp;
@@ -460,7 +464,17 @@ impl Engine {
             .unwrap_or_default();
         let prev_wrapper = self.sessions.get(&acc_probe.id).map(|s| s.host_wrapper);
         let wrapper_mismatch = has_host && prev_wrapper != Some(desired_wrapper);
-        let host_mismatch = ashita_hook_mismatch || attached_hook_mismatch || wrapper_mismatch;
+        let desired_low_va_compat = self.config.settings.low_va_compat;
+        let prev_low_va_compat = self
+            .sessions
+            .get(&acc_probe.id)
+            .map(|s| s.host_low_va_compat);
+        let low_va_compat_mismatch =
+            has_host && prev_low_va_compat != Some(desired_low_va_compat);
+        let host_mismatch = ashita_hook_mismatch
+            || attached_hook_mismatch
+            || wrapper_mismatch
+            || low_va_compat_mismatch;
         let is_pre_signing = has_host
             && !host_mismatch
             && self
@@ -502,6 +516,19 @@ impl Engine {
                     format!(
                         "Graphics wrapper changed to {} — restarting '{}' host cleanly",
                         desired_wrapper.label(),
+                        acc_probe.name
+                    ),
+                );
+            } else if low_va_compat_mismatch {
+                self.logs.info(
+                    "engine",
+                    format!(
+                        "Low-VA compatibility mode changed ({}) — restarting '{}' host cleanly",
+                        if desired_low_va_compat {
+                            "enabled"
+                        } else {
+                            "disabled"
+                        },
                         acc_probe.name
                     ),
                 );
@@ -659,6 +686,7 @@ impl Engine {
                 session.bootstrapped_with_ashita = used_ashita_cli;
                 session.attached_hook = Some((acc.hook, desired_windower_profile));
                 session.host_wrapper = inst.wrapper;
+                session.host_low_va_compat = desired_low_va_compat;
                 session.deferred_sqex_otp_bucket_key = prestaged_bucket_key;
                 session.totp_auth_in_flight = spec_had_initial_otp;
                 session.launch_started_at = Some(Instant::now());

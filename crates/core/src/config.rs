@@ -4,6 +4,7 @@ use crystal_ipc::{
     NativeFpsMode, Region, RetailAuthSpec, ServerTarget, VirtualGameConfig,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
@@ -107,42 +108,140 @@ pub const MANAGED_FFXI_DWORD_DEFAULTS: &[(&str, u32)] = &[
     ("0044", 1),    // Keep aspect ratio: On
 ];
 
+/// Graphics & Display FFXI virtual registry DWORD keys managed by Crystal Launcher.
+pub const GRAPHICS_FFXI_DWORD_KEYS: &[&str] = &[
+    "0000", "0001", "0002", "0003", "0004", "0011", "0017", "0018", "0019", "0028", "0034",
+    "0037", "0038", "0040", "0044",
+];
+
+/// Sound & Interface FFXI virtual registry DWORD keys managed by Crystal Launcher.
+pub const SOUND_FFXI_DWORD_KEYS: &[&str] = &[
+    "0007", "0021", "0022", "0023", "0029", "0035", "0036", "0043",
+];
+
 /// Returns `true` if `key` is one of Crystal's 23 managed FFXI DWORD registry keys.
 pub fn is_managed_ffxi_dword(key: &str) -> bool {
     MANAGED_FFXI_DWORD_DEFAULTS.iter().any(|&(k, _)| k == key)
 }
 
+/// Returns Crystal's stock managed default DWORD for `key`, if managed.
+pub fn stock_managed_ffxi_dword(key: &str) -> Option<u32> {
+    MANAGED_FFXI_DWORD_DEFAULTS
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .map(|&(_, v)| v)
+}
+
+/// Normalize legacy integer gamma steps (`1..=10`) in DWORD `"0028"` to IEEE-754 `f32::to_bits()`.
+pub(crate) fn normalize_ffxi_dword(key: &str, raw: u32) -> u32 {
+    if key == "0028" && (1..=10).contains(&raw) {
+        if raw == 5 {
+            0
+        } else {
+            ((raw as f32 - 5.0) * 0.2).to_bits()
+        }
+    } else {
+        raw
+    }
+}
+
 impl AccountProfile {
+    /// Set a per-account virtual registry DWORD override, pruning the entry whenever `value`
+    /// matches `Self::global_dword_default(key, settings)` so accounts continue inheriting future
+    /// Global Default changes instead of holding hidden pinned copies.
+    pub fn set_dword_override(&mut self, key: &str, value: u32, settings: &AppSettings) {
+        let norm = normalize_ffxi_dword(key, value);
+        if Self::global_dword_default(key, settings) == Some(norm) {
+            self.virtual_config.dwords.remove(key);
+        } else {
+            self.virtual_config.dwords.insert(key.to_string(), norm);
+        }
+    }
+
     /// Reset per-account Display & Image Quality virtual registry settings back to Crystal's
-    /// recommended defaults without altering Sound & Interface settings.
-    pub fn reset_graphics_defaults(&mut self) {
-        const GRAPHICS_KEYS: &[&str] = &[
-            "0000", "0001", "0002", "0003", "0004", "0011", "0017", "0018", "0019", "0028",
-            "0034", "0040", "0044",
-        ];
+    /// recommended stock defaults without altering Sound & Interface settings, pruning entries
+    /// that match `settings` so accounts never retain hidden pinned overrides.
+    pub fn reset_graphics_defaults_for(&mut self, settings: &AppSettings) {
         for &(key, val) in MANAGED_FFXI_DWORD_DEFAULTS {
-            if GRAPHICS_KEYS.contains(&key) {
-                self.virtual_config.dwords.insert(key.into(), val);
+            if GRAPHICS_FFXI_DWORD_KEYS.contains(&key) {
+                self.set_dword_override(key, val, settings);
             }
         }
-        // Clear custom menu res & legacy mis-mapped keys written by earlier builds.
-        for key in ["0037", "0038", "0020", "0030", "0031"] {
+        for key in ["0020", "0030", "0031"] {
             self.virtual_config.dwords.remove(key);
         }
     }
 
+    /// Reset per-account Display & Image Quality virtual registry settings against stock global
+    /// defaults (clearing all managed graphics overrides and legacy mis-mapped keys).
+    pub fn reset_graphics_defaults(&mut self) {
+        self.reset_graphics_defaults_for(&AppSettings::default());
+    }
+
     /// Reset per-account Sound & Interface virtual registry settings back to Crystal's
-    /// recommended defaults without altering Display / Image Quality graphics settings.
-    pub fn reset_sound_and_interface_defaults(&mut self) {
-        const SOUND_KEYS: &[&str] = &[
-            "0007", "0021", "0022", "0023", "0029", "0035", "0036", "0043",
-        ];
-        self.mute_in_background = false;
+    /// recommended stock defaults without altering graphics settings or `mute_in_background`,
+    /// pruning entries that match `settings`.
+    pub fn reset_sound_and_interface_defaults_for(&mut self, settings: &AppSettings) {
         for &(key, val) in MANAGED_FFXI_DWORD_DEFAULTS {
-            if SOUND_KEYS.contains(&key) {
-                self.virtual_config.dwords.insert(key.into(), val);
+            if SOUND_FFXI_DWORD_KEYS.contains(&key) {
+                self.set_dword_override(key, val, settings);
             }
         }
+    }
+
+    /// Reset per-account Sound & Interface virtual registry settings against stock global
+    /// defaults without altering Display / Image Quality graphics settings or `mute_in_background`.
+    pub fn reset_sound_and_interface_defaults(&mut self) {
+        self.reset_sound_and_interface_defaults_for(&AppSettings::default());
+    }
+
+    /// Effective global DWORD default for `key`, layering `MANAGED_FFXI_DWORD_DEFAULTS` ->
+    /// `settings.default_ffxi_dwords` (pairing `"0004"` with `"0003"` and normalizing gamma `"0028"`).
+    pub fn global_dword_default(key: &str, settings: &AppSettings) -> Option<u32> {
+        if let Some(&val) = settings.default_ffxi_dwords.get(key) {
+            return Some(normalize_ffxi_dword(key, val));
+        }
+        if key == "0004"
+            && let Some(&bg_w) = settings.default_ffxi_dwords.get("0003")
+        {
+            return Some(bg_w);
+        }
+        stock_managed_ffxi_dword(key)
+    }
+
+    /// Complete effective FFXI DWORD map for this account:
+    /// `MANAGED_FFXI_DWORD_DEFAULTS` -> `settings.default_ffxi_dwords` -> `self.virtual_config.dwords`.
+    pub fn effective_dwords(&self, settings: &AppSettings) -> BTreeMap<String, u32> {
+        let mut dwords = settings.effective_global_dwords();
+        for (k, &v) in &self.virtual_config.dwords {
+            dwords.insert(k.clone(), normalize_ffxi_dword(k, v));
+        }
+        if let Some(&bg_w) = self.virtual_config.dwords.get("0003")
+            && !self.virtual_config.dwords.contains_key("0004")
+        {
+            dwords.insert("0004".into(), bg_w);
+        }
+        dwords
+    }
+
+    /// Returns `true` if this account explicitly overrides `key` to a value different from
+    /// the effective global default.
+    pub fn is_dword_overridden(&self, key: &str, settings: &AppSettings) -> bool {
+        let Some(&raw) = self.virtual_config.dwords.get(key) else {
+            return false;
+        };
+        let norm = normalize_ffxi_dword(key, raw);
+        Self::global_dword_default(key, settings) != Some(norm)
+    }
+
+    /// Sorted list of all FFXI DWORD keys where this account diverges from the global default.
+    pub fn overridden_dword_keys(&self, settings: &AppSettings) -> Vec<String> {
+        self.virtual_config
+            .dwords
+            .keys()
+            .filter(|k| self.is_dword_overridden(k, settings))
+            .cloned()
+            .collect()
     }
 
     /// Returns whether this account should automatically pre-sign in to PlayOnline on startup.
@@ -155,14 +254,13 @@ impl AccountProfile {
         self.asset_pool.unwrap_or(global_default)
     }
 
-    pub fn to_launch_spec(
+    /// Build the effective `VirtualGameConfig` for launch by layering
+    /// `MANAGED_FFXI_DWORD_DEFAULTS` -> `settings.default_ffxi_dwords` -> `self.virtual_config.dwords`.
+    pub fn effective_virtual_config(
         &self,
         install: &Installation,
-        hook_dll_path: Option<String>,
-        retail_auth: Option<RetailAuthSpec>,
         settings: &AppSettings,
-        crash_dir: Option<String>,
-    ) -> LaunchSpec {
+    ) -> VirtualGameConfig {
         let mut virtual_config = self.virtual_config.clone();
         if virtual_config.ffxi_dir.is_empty() {
             virtual_config.ffxi_dir = install.ffxi_dir.clone();
@@ -170,30 +268,10 @@ impl AccountProfile {
         if virtual_config.pol_dir.is_empty() {
             virtual_config.pol_dir = install.pol_dir.clone();
         }
-        // Always pair `0004` (background 3D height) with `0003` (width) when only `0003` is set.
-        if let Some(&bg_w) = virtual_config.dwords.get("0003") {
-            virtual_config.dwords.entry("0004".into()).or_insert(bg_w);
-        }
-        // Migrate any legacy 1..=10 integer gamma step in `0028` to IEEE-754 `f32::to_bits()`.
-        if let Some(raw_gamma) = virtual_config.dwords.get_mut("0028")
-            && (1..=10).contains(&*raw_gamma)
-        {
-            let step = *raw_gamma;
-            *raw_gamma = if step == 5 {
-                0
-            } else {
-                ((step as f32 - 5.0) * 0.2).to_bits()
-            };
-        }
-        for &(key, default_val) in MANAGED_FFXI_DWORD_DEFAULTS {
-            virtual_config
-                .dwords
-                .entry(key.to_string())
-                .or_insert(default_val);
-        }
-        // `0007` = Sound enabled. Upgrade any legacy DirectInput `padsin000` preset written by
-        // earlier V2 builds, and populate the verified 32-slot XInput default when `pad_mode`
-        // enables the gamepad (leading flag `'1'`, e.g. `"1,1,0,0,1,0"`) without a custom `pad_sin`.
+        virtual_config.dwords = self.effective_dwords(settings);
+        // Upgrade any legacy DirectInput `padsin000` preset written by earlier V2 builds,
+        // and populate the verified 32-slot XInput default when `pad_mode` enables the gamepad
+        // (leading flag `'1'`) without a custom `pad_sin`.
         if virtual_config
             .pad_sin
             .as_deref()
@@ -210,6 +288,18 @@ impl AccountProfile {
             virtual_config.pad_sin =
                 Some(crate::gamepad::FFXI_XINPUT_DEFAULT_PADSIN_STR.to_string());
         }
+        virtual_config
+    }
+
+    pub fn to_launch_spec(
+        &self,
+        install: &Installation,
+        hook_dll_path: Option<String>,
+        retail_auth: Option<RetailAuthSpec>,
+        settings: &AppSettings,
+        crash_dir: Option<String>,
+    ) -> LaunchSpec {
+        let virtual_config = self.effective_virtual_config(install, settings);
         let mute_bg = self.mute_in_background || settings.mute_bg_boxes;
         LaunchSpec {
             account_id: self.id.clone(),
@@ -223,6 +313,7 @@ impl AccountProfile {
             eco: self.eco,
             eco_policy: settings.eco_policy,
             asset_pool: self.effective_asset_pool(settings.asset_pool),
+            low_va_compat: settings.low_va_compat,
             native_fps: settings.native_fps,
             anisotropic_filtering: settings.anisotropic_filtering,
             ultrawide_aspect: settings.ultrawide_aspect,
@@ -304,9 +395,16 @@ pub struct AppSettings {
     /// Shared frame-pacing, 0-GPU redraw, cutscene/zone smart caps, hover-peek, and memory policy.
     #[serde(default)]
     pub eco_policy: EcoPolicy,
-    /// Default FFXI internal Class-0 asset memory pool (`Stock` = 192 MiB, `Mb512` = 512 MiB, `Gb1` = 1 GiB).
+    /// Default FFXI internal Class-0 asset memory pool (`Stock` = 192 MiB, `Mb384`, `Mb512`, `Gb1`).
     #[serde(default)]
     pub asset_pool: AssetPoolSize,
+    /// Reserve virtual address space `>= 0x7FFF_0000` (zero RAM cost) for signed-32-bit tools
+    /// (LesserEvil, Alexandria, etc.) that fail on pointers with bit 31 set.
+    #[serde(default)]
+    pub low_va_compat: bool,
+    /// Global default FFXI virtual registry DWORDs layered between stock defaults and per-account overrides.
+    #[serde(default)]
+    pub default_ffxi_dwords: BTreeMap<String, u32>,
     /// Native 60 FPS frame-rate divisor and zero-spin pacing mode (`Off` leaves stock / addon FPS untouched).
     #[serde(default)]
     pub native_fps: NativeFpsMode,
@@ -363,6 +461,9 @@ pub struct AppSettings {
     /// Opt-in automatic updates for GitHub-installed addons when no game is running (pauses if new capabilities appear).
     #[serde(default)]
     pub auto_update_github_addons: bool,
+    /// Prefer managing Windower 4 plugin/addon loading in `scripts/init.txt` instead of writing `<autoload>` on install.
+    #[serde(default)]
+    pub windower_prefer_init_txt: bool,
     /// Enable staged ReShade overlay inside the managed dgVoodoo2 wrapper folder.
     #[serde(default)]
     pub reshade_enabled: bool,
@@ -394,6 +495,8 @@ impl Default for AppSettings {
             mute_bg_boxes: false,
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Stock,
+            low_va_compat: false,
+            default_ffxi_dwords: BTreeMap::new(),
             native_fps: NativeFpsMode::Off,
             anisotropic_filtering: AnisoMode::Off,
             ultrawide_aspect: false,
@@ -419,9 +522,30 @@ impl Default for AppSettings {
             auto_install_updates: false,
             auto_update_hooks: true,
             auto_update_github_addons: false,
+            windower_prefer_init_txt: false,
             reshade_enabled: false,
             reshade_preset_name: None,
         }
+    }
+}
+
+impl AppSettings {
+    /// Complete effective global FFXI DWORD defaults (`MANAGED_FFXI_DWORD_DEFAULTS` layered with
+    /// `self.default_ffxi_dwords`, pairing `"0004"` with `"0003"` and normalizing gamma `"0028"`).
+    pub fn effective_global_dwords(&self) -> BTreeMap<String, u32> {
+        let mut dwords: BTreeMap<String, u32> = MANAGED_FFXI_DWORD_DEFAULTS
+            .iter()
+            .map(|&(k, v)| (k.to_string(), v))
+            .collect();
+        for (k, &v) in &self.default_ffxi_dwords {
+            dwords.insert(k.clone(), normalize_ffxi_dword(k, v));
+        }
+        if let Some(&bg_w) = self.default_ffxi_dwords.get("0003")
+            && !self.default_ffxi_dwords.contains_key("0004")
+        {
+            dwords.insert("0004".into(), bg_w);
+        }
+        dwords
     }
 }
 
@@ -651,15 +775,19 @@ ah_server = "Asura"
         let preserved = acc.to_launch_spec(&inst, None, None, &AppSettings::default(), None);
         assert_eq!(preserved.virtual_config.pad_sin.as_deref(), Some(custom_sin));
 
-        // Reset sound & interface defaults preserves custom graphics resolution
+        // Reset sound & interface defaults preserves custom graphics resolution AND mute_in_background,
+        // restoring stock effective sound defaults while pruning redundant matching overrides.
         acc.virtual_config.dwords.insert("0001".into(), 2560);
         acc.virtual_config.dwords.insert("0007".into(), 0);
         acc.virtual_config.dwords.insert("0029".into(), 12);
         acc.mute_in_background = true;
         acc.reset_sound_and_interface_defaults();
-        assert!(!acc.mute_in_background);
-        assert_eq!(acc.virtual_config.dwords.get("0007"), Some(&1));
-        assert_eq!(acc.virtual_config.dwords.get("0029"), Some(&20));
+        assert!(acc.mute_in_background);
+        let eff = acc.effective_dwords(&AppSettings::default());
+        assert_eq!(eff.get("0007"), Some(&1));
+        assert_eq!(eff.get("0029"), Some(&20));
+        assert_eq!(acc.virtual_config.dwords.get("0007"), None);
+        assert_eq!(acc.virtual_config.dwords.get("0029"), None);
         assert_eq!(acc.virtual_config.dwords.get("0001"), Some(&2560));
     }
 
@@ -725,5 +853,81 @@ ah_server = "Asura"
         assert!(reloaded.settings.ultrawide_aspect);
         assert!(!reloaded.settings.zero_dsp_mute);
         assert!(!reloaded.settings.crash_minidumps);
+    }
+
+    #[test]
+    fn global_ffxi_dwords_layer_under_account_overrides_and_wire_low_va_compat() {
+        let inst = Installation {
+            id: "retail-us".into(),
+            name: "Retail US".into(),
+            region: Region::Us,
+            ffxi_dir: r"C:\FFXI".into(),
+            pol_dir: r"C:\POL".into(),
+            patch_locked: false,
+            wrapper: GraphicsWrapper::DgVoodoo2,
+            wine_prefix: None,
+            proton_path: None,
+        };
+        let mut settings = AppSettings {
+            low_va_compat: true,
+            windower_prefer_init_txt: true,
+            ..AppSettings::default()
+        };
+        settings.default_ffxi_dwords.insert("0001".into(), 2560);
+        settings.default_ffxi_dwords.insert("0002".into(), 1440);
+        settings.default_ffxi_dwords.insert("0003".into(), 4096);
+        settings.default_ffxi_dwords.insert("0029".into(), 16);
+
+        let mut acc = AccountProfile {
+            id: "acct-1".into(),
+            name: "Main".into(),
+            pol_id: "ABCD1234".into(),
+            install_id: "retail-us".into(),
+            target: ServerTarget::Retail { region: Region::Us },
+            hook: HookLayer::Vanilla,
+            eco: EcoMode::Full,
+            checked: true,
+            auto_login_slot: Some(1),
+            pre_sign_in: None,
+            prevent_idle_priority: true,
+            block_unfocused_pad: true,
+            playtime_secs: 0,
+            sessions_count: 0,
+            last_played: None,
+            mute_in_background: false,
+            virtual_config: VirtualGameConfig::default(),
+            windower_profile: None,
+            ashita_ini: None,
+            portrait: None,
+            asset_pool: None,
+        };
+        // Account with empty virtual_config.dwords inherits all global defaults cleanly.
+        assert_eq!(AccountProfile::global_dword_default("0001", &settings), Some(2560));
+        assert_eq!(AccountProfile::global_dword_default("0004", &settings), Some(4096));
+        assert_eq!(AccountProfile::global_dword_default("0000", &settings), Some(6));
+        assert!(acc.overridden_dword_keys(&settings).is_empty());
+
+        // Per-account override beats global default, while equal value is not flagged overridden.
+        acc.virtual_config.dwords.insert("0001".into(), 3440);
+        acc.virtual_config.dwords.insert("0002".into(), 1440);
+        assert!(acc.is_dword_overridden("0001", &settings));
+        assert!(!acc.is_dword_overridden("0002", &settings));
+        assert_eq!(acc.overridden_dword_keys(&settings), vec!["0001".to_string()]);
+
+        let spec = acc.to_launch_spec(&inst, None, None, &settings, None);
+        assert!(spec.low_va_compat);
+        assert_eq!(spec.virtual_config.dwords.get("0001"), Some(&3440));
+        assert_eq!(spec.virtual_config.dwords.get("0002"), Some(&1440));
+        assert_eq!(spec.virtual_config.dwords.get("0003"), Some(&4096));
+        assert_eq!(spec.virtual_config.dwords.get("0004"), Some(&4096));
+        assert_eq!(spec.virtual_config.dwords.get("0029"), Some(&16));
+        assert_eq!(spec.virtual_config.dwords.get("0000"), Some(&6));
+
+        // Backward compatibility: missing new keys in legacy TOML deserialize to clean defaults.
+        let minimal = "light_theme = false\nprivacy_mode = false\ndiscord_rpc = false\nah_server = \"Asura\"\n";
+        let legacy: AppSettings = toml::from_str(minimal).unwrap();
+        assert!(!legacy.low_va_compat);
+        assert!(legacy.default_ffxi_dwords.is_empty());
+        assert!(!legacy.windower_prefer_init_txt);
     }
 }

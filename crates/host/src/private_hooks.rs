@@ -6,8 +6,9 @@ use crate::iat::{
 };
 use crate::polcore_hooks::{apply_tcp_nodelay, connect_ws2_hook_ptr};
 use crate::private::{
-    classify_pol_hostname, IxffStreamScanner, PolHostDisposition, PrivateRuntimeState,
-    CHAR_SLOT_RECORD_BYTES,
+    classify_pol_hostname, drive_view_proxy_preface_send, is_valid_sockaddr_in_len,
+    IxffStreamScanner, PolHostDisposition, PrefaceSendStep, PrivateRuntimeState,
+    CHAR_SLOT_RECORD_BYTES, SOCKADDR_IN_BYTES, VIEW_PROXY_PREFACE_BYTES,
 };
 use crate::win32_util::win::load_system_dll;
 use crate::win32_util::x86::ansi_ptr_to_string_bounded;
@@ -16,6 +17,7 @@ use std::cell::UnsafeCell;
 use std::ffi::{c_void, CStr};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
 use windows_sys::Win32::System::Memory::{
     VirtualProtect, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE_READ,
@@ -26,7 +28,13 @@ const AF_INET: u16 = 2;
 const INVALID_SOCKET: usize = usize::MAX;
 const SOCKET_ERROR: i32 = -1;
 const MSG_PEEK: i32 = 0x0002;
+const WSAEWOULDBLOCK: i32 = 10035;
+const WSAEINPROGRESS: i32 = 10036;
+const WSAECONNABORTED: i32 = 10053;
+const WSAENOTCONN: i32 = 10057;
+const WSAETIMEDOUT: i32 = 10060;
 const WSAHOST_NOT_FOUND: i32 = 11001;
+const VIEW_PROXY_PREFACE_TIMEOUT: Duration = Duration::from_secs(2);
 const LOBBY_VIEW_DEFAULT_PORT: u16 = 54001;
 const LOOPBACK_IPV4: [u8; 4] = [127, 0, 0, 1];
 const UNSPECIFIED_IPV4: [u8; 4] = [0, 0, 0, 0];
@@ -55,6 +63,31 @@ struct SockAddrIn {
     sin_port: [u8; 2],
     sin_addr: [u8; 4],
     _sin_zero: [u8; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<SockAddrIn>() == SOCKADDR_IN_BYTES);
+
+#[repr(C)]
+struct FdSet {
+    fd_count: u32,
+    fd_array: [usize; 64],
+}
+
+impl FdSet {
+    fn single(socket: usize) -> Self {
+        let mut fd_array = [0usize; 64];
+        fd_array[0] = socket;
+        Self {
+            fd_count: 1,
+            fd_array,
+        }
+    }
+}
+
+#[repr(C)]
+struct TimeVal {
+    tv_sec: i32,
+    tv_usec: i32,
 }
 
 #[repr(C)]
@@ -98,9 +131,13 @@ thread_local! {
         const { UnsafeCell::new(LoopbackHostentBlock::zeroed()) };
 }
 
+type FnWsaGetLastError = unsafe extern "system" fn() -> i32;
 type FnWsaSetLastError = unsafe extern "system" fn(i32);
+type FnSelect =
+    unsafe extern "system" fn(i32, *mut FdSet, *mut FdSet, *mut FdSet, *const TimeVal) -> i32;
 type FnGetHostByName = unsafe extern "system" fn(*const u8) -> *mut RawHostent;
 type FnConnect = unsafe extern "system" fn(usize, *const c_void, i32) -> i32;
+type FnSend = unsafe extern "system" fn(usize, *const u8, i32, i32) -> i32;
 type FnRecv = unsafe extern "system" fn(usize, *mut u8, i32, i32) -> i32;
 type FnSendTo = unsafe extern "system" fn(usize, *const u8, i32, i32, *const c_void, i32) -> i32;
 type FnRecvFrom =
@@ -111,8 +148,8 @@ macro_rules! atomic_usize_slots {
     ($($name:ident),* $(,)?) => { $(static $name: AtomicUsize = AtomicUsize::new(0);)* };
 }
 atomic_usize_slots!(
-    ORIG_WSA_SET_LAST_ERROR, ORIG_GETHOSTBYNAME, ORIG_CONNECT,
-    ORIG_RECV, ORIG_SENDTO, ORIG_RECVFROM, ORIG_CLOSESOCKET,
+    ORIG_WSA_GET_LAST_ERROR, ORIG_WSA_SET_LAST_ERROR, ORIG_SELECT, ORIG_GETHOSTBYNAME,
+    ORIG_CONNECT, ORIG_SEND, ORIG_RECV, ORIG_SENDTO, ORIG_RECVFROM, ORIG_CLOSESOCKET,
 );
 
 static PRIVATE_ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -122,8 +159,66 @@ static RESOLVED_SERVER_IP_NET: AtomicU32 = AtomicU32::new(0);
 static LAST_ADVERTISED_ZONE_IP_NET: AtomicU32 = AtomicU32::new(0);
 static ACTIVE_LOBBY_SOCKET: AtomicUsize = AtomicUsize::new(INVALID_SOCKET);
 
+struct PendingLobbyPreface {
+    socket: usize,
+    bytes: [u8; VIEW_PROXY_PREFACE_BYTES],
+    sent: usize,
+}
+
+impl PendingLobbyPreface {
+    fn zeroize_in_place(&mut self) {
+        zeroize_byte_slice(&mut self.bytes);
+        self.sent = VIEW_PROXY_PREFACE_BYTES;
+    }
+}
+
+impl Drop for PendingLobbyPreface {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
+    }
+}
+
 static PRIVATE_STATE: Mutex<Option<Arc<PrivateRuntimeState>>> = Mutex::new(None);
 static LOBBY_SCANNER: Mutex<IxffStreamScanner> = Mutex::new(IxffStreamScanner::new());
+static PENDING_LOBBY_PREFACE: Mutex<Option<PendingLobbyPreface>> = Mutex::new(None);
+
+fn scrub_private_secrets_for_crash() {
+    if let Ok(mut pending) = PENDING_LOBBY_PREFACE.try_lock()
+        && let Some(ref mut p) = *pending
+    {
+        p.zeroize_in_place();
+    }
+    if let Ok(state_guard) = PRIVATE_STATE.try_lock()
+        && let Some(ref state) = *state_guard
+    {
+        state.scrub_view_proxy_token_nonblocking();
+    }
+}
+
+fn clear_pending_lobby_preface() {
+    *PENDING_LOBBY_PREFACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+fn clear_pending_lobby_preface_for(socket: usize) {
+    let mut guard = PENDING_LOBBY_PREFACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|p| p.socket == socket) {
+        *guard = None;
+    }
+}
+
+fn store_pending_lobby_preface(socket: usize, bytes: [u8; VIEW_PROXY_PREFACE_BYTES]) {
+    *PENDING_LOBBY_PREFACE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some(PendingLobbyPreface {
+        socket,
+        bytes,
+        sent: 0,
+    });
+}
 
 /// RAII guard scrubbing and deactivating [`PrivateRuntimeState`] when the host session ends.
 pub(crate) struct PrivateSessionGuard {
@@ -147,8 +242,10 @@ pub(crate) fn activate_private_session(spec: &PrivateSessionSpec) -> PrivateSess
     HAIRPIN_ENABLED.store(state.hairpin, Ordering::Release);
     LAST_ADVERTISED_ZONE_IP_NET.store(0, Ordering::Release);
     ACTIVE_LOBBY_SOCKET.store(INVALID_SOCKET, Ordering::Release);
+    clear_pending_lobby_preface();
     reset_lobby_scanner();
     *PRIVATE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+    crate::crash::register_pre_dump_scrubber(scrub_private_secrets_for_crash);
     PRIVATE_ACTIVE.store(true, Ordering::Release);
     PrivateSessionGuard { _active: () }
 }
@@ -160,6 +257,7 @@ fn deactivate_private_session() {
     RESOLVED_SERVER_IP_NET.store(0, Ordering::Release);
     LAST_ADVERTISED_ZONE_IP_NET.store(0, Ordering::Release);
     ACTIVE_LOBBY_SOCKET.store(INVALID_SOCKET, Ordering::Release);
+    clear_pending_lobby_preface();
     reset_lobby_scanner();
     *PRIVATE_STATE.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
@@ -315,6 +413,18 @@ where
 // `WS2_32.dll` Winsock IAT hooks (`extern "system"` / `stdcall`)
 
 #[inline]
+unsafe fn wsa_get_last_error() -> i32 {
+    let proc = ORIG_WSA_GET_LAST_ERROR.load(Ordering::Relaxed);
+    if proc != 0 {
+        unsafe {
+            let f: FnWsaGetLastError = std::mem::transmute(proc);
+            return f();
+        }
+    }
+    0
+}
+
+#[inline]
 unsafe fn wsa_set_last_error(code: i32) {
     let proc = ORIG_WSA_SET_LAST_ERROR.load(Ordering::Relaxed);
     if proc != 0 {
@@ -323,6 +433,105 @@ unsafe fn wsa_set_last_error(code: i32) {
             f(code);
         }
     }
+}
+
+unsafe fn resolve_real_send() -> Option<FnSend> {
+    let cached = ORIG_SEND.load(Ordering::Acquire);
+    if cached != 0 {
+        return Some(unsafe { std::mem::transmute::<usize, FnSend>(cached) });
+    }
+    unsafe {
+        let ws2 = load_system_dll(c"ws2_32.dll");
+        if ws2.is_null() {
+            return None;
+        }
+        let proc = GetProcAddress(ws2, c"send".as_ptr().cast())?;
+        store_orig_once(&ORIG_SEND, proc as *const c_void);
+        Some(std::mem::transmute::<usize, FnSend>(proc as usize))
+    }
+}
+
+/// Transmit the 20-byte `CRVP` loopback authentication preface on `s`, retrying
+/// `WSAEWOULDBLOCK`/`WSAEINPROGRESS`/`WSAENOTCONN` with `select()`/sleep up to 2 seconds.
+unsafe fn send_preface_all_blocking(
+    s: usize,
+    preface: &[u8; VIEW_PROXY_PREFACE_BYTES],
+    start_offset: usize,
+) -> Result<(), i32> {
+    let Some(real_send) = (unsafe { resolve_real_send() }) else {
+        return Err(WSAECONNABORTED);
+    };
+    let select_fn = {
+        let p = ORIG_SELECT.load(Ordering::Acquire);
+        (p != 0).then(|| unsafe { std::mem::transmute::<usize, FnSelect>(p) })
+    };
+    let deadline = Instant::now() + VIEW_PROXY_PREFACE_TIMEOUT;
+    let mut offset = start_offset;
+    drive_view_proxy_preface_send(
+        preface,
+        &mut offset,
+        400,
+        |rem| {
+            let n = unsafe { real_send(s, rem.as_ptr(), rem.len() as i32, 0) };
+            if n >= 0 {
+                PrefaceSendStep::Sent(n as usize)
+            } else {
+                let err = unsafe { wsa_get_last_error() };
+                if matches!(err, WSAEWOULDBLOCK | WSAEINPROGRESS | WSAENOTCONN) {
+                    PrefaceSendStep::WouldBlock
+                } else {
+                    PrefaceSendStep::Fatal(if err != 0 { err } else { WSAECONNABORTED })
+                }
+            }
+        },
+        || {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WSAETIMEDOUT);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            if let Some(sel) = select_fn {
+                let slice = remaining.min(Duration::from_millis(25));
+                let tv = TimeVal {
+                    tv_sec: 0,
+                    tv_usec: (slice.as_micros() as i32).max(1_000),
+                };
+                let mut wfds = FdSet::single(s);
+                let mut efds = FdSet::single(s);
+                let rc = unsafe { sel(0, std::ptr::null_mut(), &mut wfds, &mut efds, &tv) };
+                if rc < 0 {
+                    let err = unsafe { wsa_get_last_error() };
+                    return Err(if err != 0 { err } else { WSAECONNABORTED });
+                }
+                if rc > 0 && efds.fd_count > 0 {
+                    return Err(WSAECONNABORTED);
+                }
+                Ok(rc > 0 && wfds.fd_count > 0)
+            } else {
+                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                Ok(true)
+            }
+        },
+    )
+}
+
+/// If an async non-blocking `connect()` deferred sending the 20-byte `CRVP` preface on `s`,
+/// flush all remaining preface bytes before the first application payload hits the wire.
+unsafe fn flush_pending_lobby_preface(s: usize) -> Result<(), i32> {
+    let pending = {
+        let mut guard = PENDING_LOBBY_PREFACE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.as_ref().is_some_and(|p| p.socket == s) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    let Some(pending) = pending else {
+        return Ok(());
+    };
+    unsafe { send_preface_all_blocking(s, &pending.bytes, pending.sent) }
 }
 
 unsafe extern "system" fn hook_gethostbyname(name: *const u8) -> *mut RawHostent {
@@ -375,7 +584,8 @@ unsafe extern "system" fn hook_connect(s: usize, name: *const c_void, namelen: i
     let f: FnConnect = unsafe { std::mem::transmute(orig) };
     let sin_sz = std::mem::size_of::<SockAddrIn>();
 
-    if PRIVATE_ACTIVE.load(Ordering::Acquire) && !name.is_null() && (namelen as usize) >= sin_sz {
+    if PRIVATE_ACTIVE.load(Ordering::Acquire) && !name.is_null() && is_valid_sockaddr_in_len(namelen)
+    {
         let mut sin: SockAddrIn = unsafe { (name as *const SockAddrIn).read_unaligned() };
         if sin.sin_family == AF_INET {
             let dst_port = u16::from_be_bytes(sin.sin_port);
@@ -384,9 +594,42 @@ unsafe extern "system" fn hook_connect(s: usize, name: *const c_void, namelen: i
                 if local_port != 0 {
                     sin.sin_port = local_port.to_be_bytes();
                     reset_lobby_scanner();
+                    clear_pending_lobby_preface();
                     LAST_ADVERTISED_ZONE_IP_NET.store(0, Ordering::Release);
                     ACTIVE_LOBBY_SOCKET.store(s, Ordering::Release);
-                    return unsafe { f(s, (&sin as *const SockAddrIn).cast(), sin_sz as i32) };
+                    let rc = unsafe { f(s, (&sin as *const SockAddrIn).cast(), sin_sz as i32) };
+                    let preface = clone_active_state().and_then(|st| st.copy_view_proxy_preface());
+                    if let Some(mut preface) = preface {
+                        if rc == 0 {
+                            let send_res = unsafe { send_preface_all_blocking(s, &preface, 0) };
+                            zeroize_byte_slice(&mut preface);
+                            if let Err(err) = send_res {
+                                untag_lobby_socket_if_matches(s);
+                                unsafe { wsa_set_last_error(err) };
+                                return SOCKET_ERROR;
+                            }
+                            return 0;
+                        }
+                        let saved_err = unsafe { wsa_get_last_error() };
+                        if saved_err == WSAEWOULDBLOCK || saved_err == WSAEINPROGRESS {
+                            store_pending_lobby_preface(s, preface);
+                            zeroize_byte_slice(&mut preface);
+                            unsafe { wsa_set_last_error(saved_err) };
+                            return SOCKET_ERROR;
+                        }
+                        zeroize_byte_slice(&mut preface);
+                        untag_lobby_socket_if_matches(s);
+                        unsafe { wsa_set_last_error(saved_err) };
+                        return rc;
+                    }
+                    if rc == SOCKET_ERROR {
+                        let saved_err = unsafe { wsa_get_last_error() };
+                        if saved_err != WSAEWOULDBLOCK && saved_err != WSAEINPROGRESS {
+                            untag_lobby_socket_if_matches(s);
+                        }
+                        unsafe { wsa_set_last_error(saved_err) };
+                    }
+                    return rc;
                 }
             } else if HAIRPIN_ENABLED.load(Ordering::Acquire)
                 && sin.sin_addr != LOOPBACK_IPV4
@@ -402,7 +645,23 @@ unsafe extern "system" fn hook_connect(s: usize, name: *const c_void, namelen: i
 
 fn untag_lobby_socket_if_matches(s: usize) {
     let _ = ACTIVE_LOBBY_SOCKET.compare_exchange(s, INVALID_SOCKET, Ordering::AcqRel, Ordering::Relaxed);
+    clear_pending_lobby_preface_for(s);
     reset_lobby_scanner();
+}
+
+unsafe extern "system" fn hook_send(s: usize, buf: *const u8, len: i32, flags: i32) -> i32 {
+    if PRIVATE_ACTIVE.load(Ordering::Acquire)
+        && s == ACTIVE_LOBBY_SOCKET.load(Ordering::Acquire)
+        && let Err(err) = unsafe { flush_pending_lobby_preface(s) }
+    {
+        unsafe { wsa_set_last_error(err) };
+        return SOCKET_ERROR;
+    }
+    let orig = ORIG_SEND.load(Ordering::Relaxed);
+    if orig == 0 {
+        return SOCKET_ERROR;
+    }
+    unsafe { (std::mem::transmute::<usize, FnSend>(orig))(s, buf, len, flags) }
 }
 
 unsafe extern "system" fn hook_recv(s: usize, buf: *mut u8, len: i32, flags: i32) -> i32 {
@@ -437,9 +696,17 @@ unsafe extern "system" fn hook_sendto(
     let sin_sz = std::mem::size_of::<SockAddrIn>();
 
     if PRIVATE_ACTIVE.load(Ordering::Acquire)
+        && s == ACTIVE_LOBBY_SOCKET.load(Ordering::Acquire)
+        && let Err(err) = unsafe { flush_pending_lobby_preface(s) }
+    {
+        unsafe { wsa_set_last_error(err) };
+        return SOCKET_ERROR;
+    }
+
+    if PRIVATE_ACTIVE.load(Ordering::Acquire)
         && HAIRPIN_ENABLED.load(Ordering::Acquire)
         && !to.is_null()
-        && (tolen as usize) >= sin_sz
+        && is_valid_sockaddr_in_len(tolen)
     {
         let mut dst: SockAddrIn = unsafe { (to as *const SockAddrIn).read_unaligned() };
         if dst.sin_family == AF_INET {
@@ -482,7 +749,7 @@ unsafe extern "system" fn hook_recvfrom(
         && !fromlen.is_null()
     {
         let actual_len = unsafe { fromlen.read_unaligned() };
-        if (actual_len as usize) >= std::mem::size_of::<SockAddrIn>() {
+        if is_valid_sockaddr_in_len(actual_len) {
             let latched = LAST_ADVERTISED_ZONE_IP_NET.load(Ordering::Acquire);
             if latched != 0 {
                 let mut src: SockAddrIn = unsafe { (from as *const SockAddrIn).read_unaligned() };
@@ -510,7 +777,7 @@ unsafe extern "system" fn hook_closesocket(s: usize) -> i32 {
     unsafe { (std::mem::transmute::<usize, FnCloseSocket>(orig))(s) }
 }
 
-/// Install `WS2_32.dll` Winsock IAT hooks (`gethostbyname`, `connect`, `recv`, `sendto`,
+/// Install `WS2_32.dll` Winsock IAT hooks (`gethostbyname`, `connect`, `send`, `recv`, `sendto`,
 /// `recvfrom`, `closesocket`) on `module` across both ordinal and ASCII name imports.
 pub(crate) unsafe fn install_ws2_hooks_in_module<FLog>(
     module: *mut c_void,
@@ -532,13 +799,20 @@ pub(crate) unsafe fn install_ws2_hooks_in_module<FLog>(
             );
             return;
         }
+        if let Some(p) = GetProcAddress(ws2, c"WSAGetLastError".as_ptr().cast()) {
+            store_orig_once(&ORIG_WSA_GET_LAST_ERROR, p as *const c_void);
+        }
         if let Some(p) = GetProcAddress(ws2, c"WSASetLastError".as_ptr().cast()) {
             store_orig_once(&ORIG_WSA_SET_LAST_ERROR, p as *const c_void);
         }
+        if let Some(p) = GetProcAddress(ws2, c"select".as_ptr().cast()) {
+            store_orig_once(&ORIG_SELECT, p as *const c_void);
+        }
 
-        let entries: [(&str, &CStr, *const c_void, &AtomicUsize, bool); 6] = [
+        let entries: [(&str, &CStr, *const c_void, &AtomicUsize, bool); 7] = [
             ("gethostbyname", c"gethostbyname", hook_gethostbyname as *const c_void, &ORIG_GETHOSTBYNAME, false),
             ("connect", c"connect", hook_connect as *const c_void, &ORIG_CONNECT, true),
+            ("send", c"send", hook_send as *const c_void, &ORIG_SEND, false),
             ("recv", c"recv", hook_recv as *const c_void, &ORIG_RECV, false),
             ("sendto", c"sendto", hook_sendto as *const c_void, &ORIG_SENDTO, false),
             ("recvfrom", c"recvfrom", hook_recvfrom as *const c_void, &ORIG_RECVFROM, false),
@@ -577,7 +851,7 @@ pub(crate) unsafe fn install_ws2_hooks_in_module<FLog>(
             LogLevel::Info,
             "private",
             format!(
-                "Installed private WS2_32 IAT hooks on {module_label} ({hooked_count}/6 endpoints, local_view=127.0.0.1:{}, hairpin={})",
+                "Installed private WS2_32 IAT hooks on {module_label} ({hooked_count}/7 endpoints, local_view=127.0.0.1:{}, hairpin={})",
                 LOCAL_VIEW_PORT_HOST.load(Ordering::Acquire),
                 HAIRPIN_ENABLED.load(Ordering::Acquire),
             ),

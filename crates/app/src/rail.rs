@@ -253,9 +253,8 @@ pub fn render_account_rail(
                             .border_1()
                             .border_color(if all_picked || some_picked { theme.ice } else { theme.line })
                             .bg(if all_picked || some_picked { theme.ice } else { theme.field })
-                            .flex()
-                            .items_center()
-                            .justify_center()
+                            .flex().items_center().justify_center()
+                            .hover(move |s| s.border_color(theme.ice)).active(|s| s.opacity(0.82))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.rail_menu = RailMenu::None;
@@ -331,9 +330,8 @@ pub fn render_account_rail(
                         .mt(px(4.0))
                         .rounded(px(9.0))
                         .bg(theme.ice)
-                        .hover(|s| s.opacity(0.92))
-                        .cursor_pointer()
-                        .justify_center()
+                        .hover(|s| s.opacity(0.92)).active(|s| s.opacity(0.80))
+                        .cursor_pointer().justify_center()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rail_menu = RailMenu::None;
                             this.dispatch(EngineAction::AddStarterRetailAccount, cx);
@@ -395,7 +393,7 @@ pub fn render_account_rail(
                         .text_size(px(13.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme.sub)
-                        .hover(|s| s.bg(theme.fill).text_color(theme.ink2))
+                        .hover(|s| s.bg(theme.fill).text_color(theme.ink2)).active(|s| s.opacity(0.82))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.rail_menu = RailMenu::None;
@@ -517,7 +515,7 @@ pub fn render_account_rail(
                                                 .flex()
                                                 .items_center()
                                                 .whitespace_nowrap()
-                                                .hover(|s| s.bg(theme.fill).text_color(theme.ice_hi))
+                                                .hover(|s| s.bg(theme.fill).text_color(theme.ice_hi)).active(|s| s.opacity(0.80))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| this.dispatch(EngineAction::AutoTileRunning, cx))),
                                         )
@@ -534,7 +532,7 @@ pub fn render_account_rail(
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(theme.ink2)
                                             .whitespace_nowrap()
-                                            .hover(|s| s.bg(theme.fill).text_color(theme.ink))
+                                            .hover(|s| s.bg(theme.fill).text_color(theme.ink)).active(|s| s.opacity(0.80))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.dispatch(if stop_picked_only { EngineAction::ShutdownPicked } else { EngineAction::ShutdownRunning }, cx);
@@ -573,14 +571,8 @@ pub fn render_account_rail(
                         .border_color(if play_enabled { theme.play_edge } else { theme.hairline })
                         .when(!play_enabled, |el| el.bg(theme.fill))
                         .when(play_enabled, |el| {
-                            el.cursor_pointer().child(
-                                img(play_facet)
-                                    .absolute()
-                                    .inset_0()
-                                    .w_full()
-                                    .h_full()
-                                    .rounded(px(11.0))
-                                    .object_fit(ObjectFit::Fill),
+                            el.cursor_pointer().hover(|s| s.opacity(0.93)).active(|s| s.opacity(0.82)).child(
+                                img(play_facet).absolute().inset_0().w_full().h_full().rounded(px(11.0)).object_fit(ObjectFit::Fill),
                             )
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -648,7 +640,7 @@ pub fn render_account_rail(
                                         .text_size(px(12.5))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(theme.sub)
-                                        .hover(|s| s.bg(theme.fill).text_color(theme.ink2))
+                                        .hover(|s| s.bg(theme.fill).text_color(theme.ink2)).active(|s| s.opacity(0.82))
                                         .cursor_pointer()
                                         .on_click(cx.listener(|this, _, _, cx| this.dispatch(EngineAction::CyclePickedHook, cx)))
                                         .child(t(snap.picked_hook_label))
@@ -667,7 +659,7 @@ pub fn render_account_rail(
                                             .text_size(px(11.5))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(if win_state.is_busy() { theme.ice_hi } else if win_state.needs_dotnet { theme.warn } else { theme.ink2 })
-                                            .hover(|s| s.bg(theme.fill2).text_color(theme.ink))
+                                            .hover(|s| s.bg(theme.fill2).text_color(theme.ink)).active(|s| s.opacity(0.82))
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, _, cx| win_state.dispatch(this, false, cx)))
                                             .child(if win_state.is_busy() { t("Running") } else if win_state.needs_dotnet { t("Needs .NET") } else { t("Open") })
@@ -722,6 +714,8 @@ mod tests {
             window_size: None,
             sound_enabled: true,
             virtual_dwords: BTreeMap::new(),
+            effective_dwords: BTreeMap::new(),
+            overrides: crystal_core::AccountOverrideDiagnostics::default(),
             pad_flags: [false; 6],
             padsin: [0; 32],
             playtime_secs: 0,

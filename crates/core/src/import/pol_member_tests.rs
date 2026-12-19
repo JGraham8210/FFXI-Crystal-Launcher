@@ -36,6 +36,7 @@ use super::pol_member::*;
             let enc_se = enc_field(se);
             rec[0x5358..0x5358 + enc_se.len()].copy_from_slice(&enc_se);
             rec[0x5369] = enc_se.len() as u8;
+            rec[0x536A] = u8::from(se.len() > 1);
             if let Some(pw) = pw_plain {
                 let mut pw_with_nul = pw.to_vec();
                 pw_with_nul.push(0);
@@ -224,6 +225,7 @@ use super::pol_member::*;
             let enc_se = enc_field(se);
             rec[0x5358..0x5358 + enc_se.len()].copy_from_slice(&enc_se);
             rec[0x5369] = enc_se.len() as u8;
+            rec[0x536A] = u8::from(se.len() > 1);
             let sum: u32 = rec.iter().map(|&b| u32::from(b)).sum();
             put_u32(&mut rec, CHECKSUM, sum);
             rec
@@ -319,4 +321,200 @@ use super::pol_member::*;
         assert_eq!(bundle.accounts[0].profile.pol_id, "WXYZ5678");
         assert_eq!(bundle.accounts[0].profile.name, "MirrorHero");
         assert_eq!(bundle.accounts[0].credentials.se_id, "mirror_se");
+    }
+
+    #[test]
+    fn login_w_respects_has_se_id_flag_and_handles_missing_or_cleared_se_id() {
+        fn put_u32(b: &mut [u8], off: usize, v: u32) {
+            b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        fn enc_field(plain: &[u8]) -> Vec<u8> {
+            plain
+                .iter()
+                .rev()
+                .enumerate()
+                .map(|(i, &b)| (b ^ if i % 2 == 1 { 0xFF } else { 0 }).rotate_left((i % 8) as u32))
+                .collect()
+        }
+        fn make_rec(
+            id: &[u8; 8],
+            label: &[u8],
+            se_bytes: Option<&[u8]>,
+            has_se_id: u8,
+            prev: i32,
+            next: i32,
+        ) -> Vec<u8> {
+            let mut rec = vec![0u8; RECORD];
+            put_u32(&mut rec, 0, prev as u32);
+            put_u32(&mut rec, 4, next as u32);
+            rec[8..16].copy_from_slice(&enc_field(id));
+            let enc_label = enc_field(label);
+            rec[0x38..0x38 + enc_label.len()].copy_from_slice(&enc_label);
+            rec[0x4D] = enc_label.len() as u8;
+            if let Some(se) = se_bytes {
+                let enc_se = enc_field(se);
+                rec[0x5358..0x5358 + enc_se.len()].copy_from_slice(&enc_se);
+                rec[0x5369] = enc_se.len() as u8;
+            }
+            rec[0x536A] = has_se_id;
+            let sum: u32 = rec.iter().map(|&b| u32::from(b)).sum();
+            put_u32(&mut rec, CHECKSUM, sum);
+            rec
+        }
+
+        let guest = make_rec(b"\0\0\0\0\0\0\0\0", b"Guest\0", None, 0, -1, 1);
+        // Slot 1: no SE ID linked (`rec[0x536A] == 0, rec[0x5369] == 0`).
+        let no_se = make_rec(b"AAAA1111", b"NoSeBox\0", None, 0, 0, 2);
+        // Slot 2: cleared SE ID (`rec[0x536A] == 0`, stale bytes + non-zero len remain).
+        let cleared_se = make_rec(b"BBBB2222", b"ClearedSe\0", Some(b"stale_id\0"), 0, 1, 3);
+        // Slot 3: active SE ID (`rec[0x536A] == 1, rec[0x5369] > 0`).
+        let active_se = make_rec(b"CCCC3333", b"ActiveSe\0", Some(b"real_se\0"), 1, 2, -1);
+
+        let mut hdr = vec![0u8; HEADER];
+        hdr[..MAGIC.len()].copy_from_slice(MAGIC);
+        put_u32(&mut hdr, 0x40, HEADER as u32);
+        put_u32(&mut hdr, 0x44, RECORD as u32);
+        put_u32(&mut hdr, 0x50, 4);
+        put_u32(&mut hdr, 0x54, 0);
+        put_u32(&mut hdr, 0x58, 3);
+        put_u32(&mut hdr, 0x5C, (-1i32) as u32);
+        put_u32(&mut hdr, 0x60, 4);
+        put_u32(&mut hdr, 0x4C, u32::MAX);
+
+        let mut file_bytes = hdr.clone();
+        let mut total_sum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+        const LEGACY_KEY: [u8; 8] = 0x8324_A3D9_4FF1_377Bu64.to_le_bytes();
+        for mut r in [guest, no_se, cleared_se, active_se] {
+            let r_sum: u32 = r.iter().map(|&b| u32::from(b)).sum();
+            total_sum = total_sum.wrapping_add(r_sum);
+            for (i, b) in r.iter_mut().enumerate() {
+                *b = (*b ^ LEGACY_KEY[i % 8]).wrapping_add(LEGACY_KEY[i % 8] ^ i as u8);
+            }
+            file_bytes.extend_from_slice(&r);
+        }
+        put_u32(&mut file_bytes, 0x48, total_sum);
+        put_u32(&mut file_bytes, 0x4C, !total_sum);
+
+        let members = parse_login_w(&file_bytes, None, &[]).unwrap();
+        assert_eq!(members.len(), 3);
+        assert_eq!(members[0].pol_id, "AAAA1111");
+        assert_eq!(members[0].se_id, "");
+        assert_eq!(members[1].pol_id, "BBBB2222");
+        assert_eq!(
+            members[1].se_id, "",
+            "stale SE ID bytes must be ignored when has_se_id == 0"
+        );
+        assert_eq!(members[2].pol_id, "CCCC3333");
+        assert_eq!(members[2].se_id, "real_se");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn resolve_password_keys_handles_non_utf8_bytes_in_wine_system_reg() {
+        fn unrotate_path_words(bytes: &mut [u8]) {
+            let last = word(bytes, 255 * 4);
+            for i in (0..256).rev() {
+                let prev = if i == 0 { last } else { word(bytes, (i - 1) * 4) };
+                let val = (word(bytes, i * 4) >> 1) | (prev << 31);
+                bytes[i * 4..i * 4 + 4].copy_from_slice(&val.to_le_bytes());
+            }
+        }
+        fn encode_sps000(win_path: &str) -> Vec<u8> {
+            let mut payload = vec![0u8; 1024];
+            for (i, u) in win_path.encode_utf16().enumerate() {
+                payload[i * 2..i * 2 + 2].copy_from_slice(&u.to_le_bytes());
+            }
+            let mut checksum = KEY_SEED;
+            let mut fb = [0u32; 64];
+            for i in 0..256 {
+                let val = word(&payload, i * 4);
+                checksum = checksum.wrapping_add(val);
+                let swapped =
+                    ((val >> 4) & 0x00F0_00F0) | ((val & 0x00F0_00F0) << 4) | (val & 0xF00F_F00F);
+                let enc = swapped ^ fb[i % 64];
+                fb[(i + 1) % 64] ^= enc;
+                payload[i * 4..i * 4 + 4].copy_from_slice(&enc.to_le_bytes());
+            }
+            unrotate_path_words(&mut payload);
+            unrotate_path_words(&mut payload);
+
+            let mut decoded = vec![0u8; KEY_PATH_BYTES];
+            decoded[0..4].copy_from_slice(&checksum.to_le_bytes());
+            for i in 0..512usize {
+                let bit = i * 9;
+                let off = 0x104 + bit / 8;
+                let shift = 7 - (bit % 8);
+                let pair = u16::from_be_bytes([decoded[off], decoded[off + 1]]) | ((i as u16) << shift);
+                decoded[off..off + 2].copy_from_slice(&pair.to_be_bytes());
+            }
+            decoded[0x344..].copy_from_slice(&payload);
+
+            let (mut seed, mut feedback) = (KEY_SEED, KEY_SEED);
+            for offset in (0..KEY_PATH_BYTES).step_by(4) {
+                let plain = word(&decoded, offset);
+                let enc = plain ^ feedback;
+                decoded[offset..offset + 4].copy_from_slice(&enc.to_le_bytes());
+                feedback ^= enc.wrapping_add(seed);
+                seed = seed.rotate_right(1);
+            }
+            decoded
+        }
+
+        let root = TestDir::new("pol-sysreg-nonutf8");
+        let pfx = root.join("pfx");
+        let drive_c = pfx.join("drive_c");
+        let usr_all =
+            drive_c.join("Program Files (x86)/PlayOnline/SquareEnix/PlayOnlineViewer/usr/all");
+        let key_dir = drive_c.join("users/hero/AppData/Local");
+        std::fs::create_dir_all(&usr_all).unwrap();
+        std::fs::create_dir_all(&key_dir).unwrap();
+        let login_w = usr_all.join("login_w.bin");
+        std::fs::write(&login_w, b"stub").unwrap();
+
+        let pw_key = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let win_path = r"C:\users\hero\AppData\Local\polkey.dat";
+        let initial = win_path.encode_utf16().fold(KEY_SEED, |s, u| {
+            s.rotate_left(1).wrapping_add(u32::from(u))
+        });
+        let mut raw15 = [0u8; 15];
+        let ksum = initial.wrapping_add(pw_key.iter().map(|&b| u32::from(b)).sum::<u32>()) as u16;
+        raw15[0..2].copy_from_slice(&ksum.to_le_bytes());
+        raw15[2..4].copy_from_slice(&8u16.to_le_bytes());
+        let mut seed = initial;
+        for i in 0..8 {
+            raw15[i + 4] = pw_key[i] ^ seed as u8;
+            seed = seed.rotate_left(1).wrapping_add(8);
+        }
+        for i in 12..15 {
+            raw15[i] = raw15[i - 1] ^ seed as u8;
+            seed = seed.rotate_left(1).wrapping_add(8);
+        }
+        let mut enc26 = Vec::with_capacity(26);
+        for chunk in raw15.as_chunks::<5>().0 {
+            let mut val = 0u64;
+            for &b in chunk {
+                val = (val << 8) | u64::from(b);
+            }
+            for shift in (0..8).rev() {
+                enc26.push(KEY_ALPHABET[((val >> (shift * 5)) & 31) as usize]);
+            }
+        }
+        enc26.extend_from_slice(b"\r\n");
+        std::fs::write(key_dir.join("polkey.dat"), &enc26).unwrap();
+
+        let sps_blob = encode_sps000(win_path);
+        assert_eq!(decode_sps000_key_path(&sps_blob).as_deref(), Some(win_path));
+        let hex_csv: Vec<String> = sps_blob.iter().map(|b| format!("{b:02x}")).collect();
+        let mut reg_bytes = Vec::new();
+        reg_bytes.extend_from_slice(b"WINE REGISTRY Version 2\n[Software\\\\Dummy]\n\"NonUtf8\"=\"");
+        reg_bytes.extend_from_slice(&[0x83, 0x95, 0xFF, 0xFE]);
+        reg_bytes.extend_from_slice(
+            b"\"\n\n[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\SquareEnix\\\\PlayOnlineViewer]\n\"SPS000\"=hex:",
+        );
+        reg_bytes.extend_from_slice(hex_csv.join(",").as_bytes());
+        reg_bytes.push(b'\n');
+        std::fs::write(pfx.join("system.reg"), &reg_bytes).unwrap();
+
+        let keys = resolve_password_keys(&login_w, Region::Us);
+        assert_eq!(keys, vec![pw_key]);
     }

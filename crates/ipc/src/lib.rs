@@ -117,6 +117,7 @@ mod tests {
             eco: EcoMode::default_ghost(),
             eco_policy: EcoPolicy::default(),
             asset_pool: AssetPoolSize::Gb1,
+            low_va_compat: false,
             native_fps: NativeFpsMode::Fps60SafeCutscenes,
             anisotropic_filtering: AnisoMode::X16,
             ultrawide_aspect: true,
@@ -150,6 +151,7 @@ mod tests {
             resolved_server_ip: [127, 0, 0, 1],
             local_view_port: 54111,
             hairpin: true,
+            view_proxy_token: Some("0123456789abcdef0123456789abcdef".into()),
         });
         let cmds = vec![
             HostCommand::Park(Box::new(sample_park)),
@@ -193,6 +195,9 @@ mod tests {
                 mode: NativeFpsMode::Off,
             },
             HostCommand::SetNativeFps {
+                mode: NativeFpsMode::Fps30,
+            },
+            HostCommand::SetNativeFps {
                 mode: NativeFpsMode::Fps60SafeCutscenes,
             },
             HostCommand::SetNativeFps {
@@ -200,6 +205,7 @@ mod tests {
             },
             HostCommand::ReconnectController,
             HostCommand::SetMuteInBackground { enabled: true },
+            HostCommand::SetBlockUnfocusedPad { enabled: true },
             HostCommand::SetExternalFocus { focused: None },
             HostCommand::SetExternalFocus { focused: Some(false) },
             HostCommand::SetExternalFocus { focused: Some(true) },
@@ -321,16 +327,21 @@ mod tests {
         let dbg = format!("{auth:?}");
         assert!(!dbg.contains("SecretPolPassword") && !dbg.contains("SecretSePassword") && !dbg.contains("999999"));
 
-        // Verify PrivateSessionSpec debug output never leaks session_hash bytes
+        // Verify PrivateSessionSpec debug output never leaks session_hash or view_proxy_token
         let priv_spec = PrivateSessionSpec {
             account_id: 500,
             session_hash: [241; 16],
             resolved_server_ip: [127, 0, 0, 1],
             local_view_port: 54222,
             hairpin: false,
+            view_proxy_token: Some("abcdef0123456789abcdef0123456789".into()),
         };
         let priv_dbg = format!("{priv_spec:?}");
-        assert!(priv_dbg.contains("<redacted>") && !priv_dbg.contains("241"));
+        assert!(
+            priv_dbg.contains("<redacted>")
+                && !priv_dbg.contains("241")
+                && !priv_dbg.contains("abcdef0123456789")
+        );
     }
 
     #[test]

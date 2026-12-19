@@ -87,28 +87,28 @@ impl Engine {
             EngineAction::ToggleAccountPadBlock(idx) => {
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
                     acc.block_unfocused_pad = !acc.block_unfocused_pad;
+                    let acc_id = acc.id.clone();
+                    let enabled = acc.block_unfocused_pad;
+                    let _ = self
+                        .supervisor
+                        .send(&acc_id, HostCommand::SetBlockUnfocusedPad { enabled });
                     self.save_config();
                 }
             }
             EngineAction::SetAccountResolution { idx, width, height } => {
+                let settings = &self.config.settings;
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
-                    acc.virtual_config.dwords.insert("0001".into(), width);
-                    acc.virtual_config.dwords.insert("0002".into(), height);
+                    acc.set_dword_override("0001", width, settings);
+                    acc.set_dword_override("0002", height, settings);
                     self.save_config();
                 }
             }
             EngineAction::SetAccountMenuResolution { idx, size } => {
+                let settings = &self.config.settings;
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
-                    match size {
-                        Some((w, h)) => {
-                            acc.virtual_config.dwords.insert("0037".into(), w);
-                            acc.virtual_config.dwords.insert("0038".into(), h);
-                        }
-                        None => {
-                            acc.virtual_config.dwords.remove("0037");
-                            acc.virtual_config.dwords.remove("0038");
-                        }
-                    }
+                    let (w, h) = size.unwrap_or((0, 0));
+                    acc.set_dword_override("0037", w, settings);
+                    acc.set_dword_override("0038", h, settings);
                     self.save_config();
                 }
             }
@@ -123,19 +123,39 @@ impl Engine {
                 }
             }
             EngineAction::SetAccountWindowMode { idx, mode } => {
+                let settings = &self.config.settings;
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
-                    acc.virtual_config.dwords.insert("0034".into(), mode);
+                    acc.set_dword_override("0034", mode, settings);
                     self.save_config();
                 }
             }
             EngineAction::SetAccountDword { idx, key, value } => {
+                let settings = &self.config.settings;
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
                     if key == "0003" {
-                        acc.virtual_config.dwords.insert("0004".into(), value);
+                        acc.set_dword_override("0004", value, settings);
                     }
-                    acc.virtual_config.dwords.insert(key, value);
+                    acc.set_dword_override(&key, value, settings);
                     self.save_config();
                 }
+            }
+            EngineAction::SetGlobalDword { key, value } => self.set_global_dword(key, value),
+            EngineAction::SetGlobalDwords(pairs) => self.set_global_dwords(pairs),
+            EngineAction::ResetGlobalGraphicsDefaults => self.reset_global_graphics_defaults(),
+            EngineAction::ResetGlobalSoundDefaults => self.reset_global_sound_defaults(),
+            EngineAction::ClearAccountDwordOverride { idx, keys } => {
+                self.clear_account_dword_override(idx, keys)
+            }
+            EngineAction::ApplyAccountSettingsToAll { source_idx, scope } => {
+                self.apply_account_settings_to_all(source_idx, scope)
+            }
+            EngineAction::CopyAccountSettingsFrom {
+                target_idx,
+                source_idx,
+                scope,
+            } => self.copy_account_settings_from(target_idx, source_idx, scope),
+            EngineAction::SyncCrystalDisplayToWindowerProfile { account_idx } => {
+                self.sync_crystal_display_to_windower_profile(account_idx)
             }
             EngineAction::SetInstallWrapper {
                 install_id,
@@ -146,11 +166,14 @@ impl Engine {
                 self.set_install_proton_path(&install_id, path)
             }
             EngineAction::ToggleAccountSound(idx) => {
+                let settings = &self.config.settings;
                 if let Some(acc) = self.config.accounts.get_mut(idx) {
-                    let cur = acc.virtual_config.dwords.get("0007").copied().unwrap_or(1);
-                    acc.virtual_config
-                        .dwords
-                        .insert("0007".into(), u32::from(cur == 0));
+                    let eff_sound = acc
+                        .effective_dwords(settings)
+                        .get("0007")
+                        .copied()
+                        .unwrap_or(1);
+                    acc.set_dword_override("0007", u32::from(eff_sound == 0), settings);
                     self.save_config();
                 }
             }
@@ -595,6 +618,19 @@ impl Engine {
             }
             EngineAction::ToggleAutoUpdateGithubAddons => {
                 self.toggle_auto_update_github_addons_action()
+            }
+            EngineAction::ReorderHookItem {
+                tool,
+                kind,
+                name,
+                move_up,
+            } => self.reorder_hook_item_action(tool, kind, name, move_up),
+            EngineAction::CleanWindowerInitDuplicates => {
+                self.clean_windower_init_duplicates_action()
+            }
+            EngineAction::OpenWindowerInitScript => self.open_windower_init_script_action(),
+            EngineAction::SetWindowerPreferInitTxt(prefer) => {
+                self.set_windower_prefer_init_txt_action(prefer)
             }
             _ => unreachable!("handled in dispatch"),
         }

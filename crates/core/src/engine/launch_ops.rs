@@ -265,7 +265,9 @@ impl Engine {
                     pid: s.host_pid,
                     start_time: s.host_start_time,
                     bootstrapped_with_ashita: s.bootstrapped_with_ashita,
+                    attached_hook: s.attached_hook.clone(),
                     host_wrapper: s.host_wrapper,
+                    host_low_va_compat: s.host_low_va_compat,
                     started_clock: s.started_clock.clone(),
                     signed_in: is_signed_in && !s.is_live_game(),
                 })
@@ -325,7 +327,9 @@ impl Engine {
                 if self.supervisor.reattach(target).is_ok() {
                     let sess = self.sessions.entry(rec.account_id).or_default();
                     sess.bootstrapped_with_ashita = rec.bootstrapped_with_ashita;
+                    sess.attached_hook = rec.attached_hook;
                     sess.host_wrapper = rec.host_wrapper;
+                    sess.host_low_va_compat = rec.host_low_va_compat;
                     sess.reattach_port = Some(rec.reattach_port);
                     sess.reattach_token = Some(auth_token.to_string());
                     sess.host_pid = rec.pid;

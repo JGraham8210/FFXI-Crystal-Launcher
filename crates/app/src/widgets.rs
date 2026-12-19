@@ -170,6 +170,7 @@ pub fn icon_btn(
         .items_center()
         .justify_center()
         .hover(move |s| s.bg(theme.fill))
+        .active(move |s| s.bg(theme.fill2).opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
         .child(icon(path, icon_size.0, icon_size.1, color))
@@ -204,6 +205,8 @@ pub fn checkbox(
 ) -> Stateful<Div> {
     checkbox_visual(size_px, radius_px, checked, theme)
         .id(id)
+        .hover(move |s| s.bg(if checked { theme.ice_hi } else { theme.fill2 }).border_color(theme.ice))
+        .active(|s| s.opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
 }
@@ -224,54 +227,15 @@ pub fn labeled_checkbox(
     };
     hstack(gap)
         .id(id)
+        .px(px(4.0))
+        .py(px(2.0))
+        .rounded(px(6.0))
+        .hover(move |s| s.bg(theme.fill2))
+        .active(|s| s.opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
         .child(checkbox_visual(box_sz, radius, checked, theme))
         .child(txt(font_sz, color, t(label)).min_w_0())
-}
-
-fn toggle_row_inner(
-    id: impl Into<ElementId>,
-    title: &'static str,
-    desc: &'static str,
-    on: bool,
-    card_padded: bool,
-    theme: SkylineTheme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    let desc = t(desc);
-    let title_weight = if card_padded {
-        FontWeight::SEMIBOLD
-    } else {
-        FontWeight::MEDIUM
-    };
-    hbetween(16.0)
-        .id(id)
-        .when(card_padded, |el| el.px(px(16.0)))
-        .py(px(14.0))
-        .border_b_1()
-        .border_color(theme.hairline)
-        .cursor_pointer()
-        .on_click(on_click)
-        .child(
-            vstack(2.0)
-                .flex_1()
-                .min_w_0()
-                .child(txt(14.0, theme.ink, t(title)).font_weight(title_weight))
-                .when(!desc.is_empty(), |el| el.child(txt(12.5, theme.sub, desc))),
-        )
-        .child(toggle_switch(on, theme))
-}
-
-pub fn toggle_row(
-    id: impl Into<ElementId>,
-    title: &'static str,
-    desc: &'static str,
-    on: bool,
-    theme: SkylineTheme,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> Stateful<Div> {
-    toggle_row_inner(id, title, desc, on, true, theme, on_click)
 }
 
 pub fn flat_toggle_row(
@@ -282,7 +246,24 @@ pub fn flat_toggle_row(
     theme: SkylineTheme,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    toggle_row_inner(id, title, desc, on, false, theme, on_click)
+    let desc = t(desc);
+    hbetween(16.0)
+        .id(id)
+        .py(px(14.0))
+        .border_b_1()
+        .border_color(theme.hairline)
+        .hover(move |s| s.bg(theme.fill2))
+        .active(|s| s.opacity(0.82))
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(
+            vstack(2.0)
+                .flex_1()
+                .min_w_0()
+                .child(txt(14.0, theme.ink, t(title)).font_weight(FontWeight::MEDIUM))
+                .when(!desc.is_empty(), |el| el.child(txt(12.5, theme.sub, desc))),
+        )
+        .child(toggle_switch(on, theme))
 }
 
 pub fn left_toggle_row(
@@ -299,6 +280,11 @@ pub fn left_toggle_row(
         .flex()
         .items_start()
         .gap(px(14.0))
+        .px(px(6.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .hover(move |s| s.bg(theme.fill2))
+        .active(|s| s.opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
         .child(div().pt(px(1.0)).child(toggle_switch(on, theme)))
@@ -362,6 +348,7 @@ pub fn subnav_item(
             hsla(0.0, 0.0, 0.0, 0.0)
         })
         .hover(move |s| s.bg(theme.fill))
+        .active(move |s| s.bg(theme.fill2).opacity(0.86))
         .cursor_pointer()
         .on_click(on_click)
         .child(
@@ -405,6 +392,7 @@ pub fn action_btn(
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(if primary { theme.ice_ink } else { theme.ink })
         .hover(move |s| s.bg(if primary { theme.ice_hi } else { theme.fill2 }))
+        .active(move |s| s.bg(if primary { theme.ice } else { theme.field }).opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
         .child(label.into())
@@ -426,6 +414,7 @@ pub fn danger_btn(
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme.ice_ink)
         .hover(|s| s.opacity(0.9))
+        .active(|s| s.opacity(0.76))
         .cursor_pointer()
         .on_click(on_click)
         .child(label.into())
@@ -469,6 +458,7 @@ pub fn seg_item(
         .whitespace_nowrap()
         .text_ellipsis()
         .hover(move |s| s.text_color(theme.ink))
+        .active(move |s| s.bg(theme.fill2).opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
 }
@@ -516,6 +506,7 @@ pub fn dropdown_trigger(
         .border_color(if open { theme.ice } else { theme.line })
         .bg(theme.field)
         .hover(move |s| s.bg(theme.fill))
+        .active(move |s| s.bg(theme.fill2).opacity(0.85))
         .cursor_pointer()
         .on_click(on_click)
         .child(
@@ -572,6 +563,7 @@ pub fn menu_check_item(
             hsla(0.0, 0.0, 0.0, 0.0)
         })
         .hover(move |s| s.bg(theme.fill2))
+        .active(move |s| s.bg(theme.fill).opacity(0.84))
         .cursor_pointer()
         .on_click(on_click)
         .child(
@@ -679,6 +671,7 @@ pub fn pill_toggle(
         .border_color(if active { theme.ice } else { theme.line })
         .bg(if active { theme.badge } else { theme.fill })
         .hover(move |s| s.border_color(theme.ice).text_color(theme.ink))
+        .active(move |s| s.bg(theme.fill2).opacity(0.82))
         .cursor_pointer()
         .on_click(on_click)
 }

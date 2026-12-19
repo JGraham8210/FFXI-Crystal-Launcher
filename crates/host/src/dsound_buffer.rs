@@ -15,6 +15,7 @@ use crate::dsound_proxy::{
     should_fast_fail_se_lock, silence_fill_byte, BufferKind, GetPositionAction, BGM_MUTE_SLEEP_MS,
     DSBLOCK_ENTIREBUFFER, DSBPLAY_LOOPING, DSBSTATUS_BUFFERLOST, DSBSTATUS_LOOPING,
     DSBSTATUS_PLAYING, DSERR_BUFFERLOST, DS_OK, E_FAIL, E_INVALIDARG, E_NOINTERFACE, E_NOTIMPL,
+    PCM_WAVE_FORMAT_BYTES,
 };
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -69,14 +70,15 @@ impl BufferMeta {
             com_call!(raw_buf, 5, (std::ptr::null_mut() => *mut c_void, 0u32 => u32, &mut fmt_needed => *mut u32) -> i32)
         };
         let mut wf = (Vec::new(), 16u16, 176_400u32);
-        if fmt_needed as usize >= std::mem::size_of::<WaveFormatEx>() && fmt_needed <= 512 {
+        if fmt_needed as usize >= PCM_WAVE_FORMAT_BYTES && fmt_needed <= 512 {
             let mut buf = vec![0u8; fmt_needed as usize];
             let mut written = 0u32;
             if unsafe {
                 com_call!(raw_buf, 5, (buf.as_mut_ptr().cast::<c_void>() => *mut c_void, fmt_needed => u32, &mut written => *mut u32) -> i32)
             } == DS_OK
             {
-                wf = unsafe { copy_wave_format(buf.as_ptr().cast::<WaveFormatEx>()) };
+                let max_bytes = (written.min(fmt_needed)) as usize;
+                wf = unsafe { copy_wave_format(buf.as_ptr().cast::<WaveFormatEx>(), Some(max_bytes)) };
             }
         }
         Self::from_parts(caps.dw_flags, caps.dw_buffer_bytes, ComGuid::new(0, 0, 0, [0; 8]), wf.0, wf.1, wf.2)
@@ -513,7 +515,7 @@ buf_forward!(buf_set_current_position, slot = 13, (new_pos: u32), pre = |st| {
     }
 });
 buf_forward!(buf_set_format, slot = 14, (fmt: *const WaveFormatEx), pre = |st| {
-    let (wf, bits, avg_bps) = copy_wave_format(fmt);
+    let (wf, bits, avg_bps) = copy_wave_format(fmt, None);
     st.meta.wave_format = wf;
     st.meta.bits_per_sample = bits;
     st.meta.avg_bytes_per_sec = avg_bps;

@@ -9,7 +9,8 @@ use super::github_inspect::{
     scan_dir_capabilities_and_hash, CapabilityFlag, GithubInspectReport, PeDllClassification,
     GITHUB_TREE_MAX_DEPTH,
 };
-use super::windower::{install_windower_plugin, toggle_windower_autoload};
+use super::windower::install_windower_plugin_with_opts;
+use super::windower_scripts::{toggle_windower_autoload, windower_init_loads_item};
 use super::{is_safe_hook_item_name, HookItemKind, HookManagerTool};
 use crate::http::{
     download_file_to_path, fetch_https, parse_https_host, validate_redirect_location,
@@ -307,6 +308,12 @@ fn should_skip_top_data_for_addon(tool_dir: &Path, tool: HookManagerTool, name: 
         .is_some()
 }
 
+#[derive(Clone, Copy)]
+enum CopyEnableMode {
+    Skip,
+    Enable { windower_prefer_init_txt: bool },
+}
+
 fn copy_candidate_into_tool(
     tool_dir: &Path,
     ashita_ini: &str,
@@ -314,11 +321,17 @@ fn copy_candidate_into_tool(
     kind: HookItemKind,
     name: &str,
     src_path: &Path,
-    enable_after: bool,
+    enable_mode: CopyEnableMode,
 ) -> Result<(Vec<CapabilityFlag>, String), String> {
     if !is_real_dir(tool_dir) || !is_safe_hook_item_name(name) {
         return Err("Invalid target folder or item name.".into());
     }
+    let prefer_init = matches!(
+        enable_mode,
+        CopyEnableMode::Enable {
+            windower_prefer_init_txt: true
+        }
+    );
     match (tool, kind) {
         (_, HookItemKind::Addon) => {
             if !is_real_dir(src_path) {
@@ -329,7 +342,7 @@ fn copy_candidate_into_tool(
                     .and_then(|d| find_case_insensitive_file(&d, "LuaCore.dll"))
                     .is_none()
             {
-                let _ = install_windower_plugin(tool_dir, "LuaCore");
+                let _ = install_windower_plugin_with_opts(tool_dir, "LuaCore", prefer_init);
             }
             let dst_addons = find_case_insensitive_dir(tool_dir, "addons").unwrap_or_else(|| tool_dir.join("addons"));
             reject_if_symlink(&dst_addons).map_err(|_| "Refused symbolic link for addons dir.".to_string())?;
@@ -340,9 +353,18 @@ fn copy_candidate_into_tool(
             let (caps, hash) = scan_dir_capabilities_and_hash(src_path, skip_top_data);
             copy_github_addon_tree(src_path, &dst_dir, skip_top_data)
                 .map_err(|e| format!("Install {} addon '{name}' failed: {e}", tool.label()))?;
-            if enable_after {
+            if let CopyEnableMode::Enable {
+                windower_prefer_init_txt,
+            } = enable_mode
+            {
                 match tool {
-                    HookManagerTool::Windower4 => toggle_windower_autoload(tool_dir, HookItemKind::Addon, name, true)?,
+                    HookManagerTool::Windower4 => {
+                        if !windower_prefer_init_txt
+                            && !windower_init_loads_item(tool_dir, HookItemKind::Addon, name)
+                        {
+                            toggle_windower_autoload(tool_dir, HookItemKind::Addon, name, true)?;
+                        }
+                    }
                     HookManagerTool::Ashita4 => toggle_ashita_item(tool_dir, ashita_ini, HookItemKind::Addon, name, true)?,
                 }
             }
@@ -369,7 +391,7 @@ fn copy_candidate_into_tool(
             let dst = find_case_insensitive_file(&dst_dir, &fname).unwrap_or_else(|| dst_dir.join(&fname));
             copy_file_atomic_retry(src_path, &dst)
                 .map_err(|e| format!("Install '{fname}' failed: {e}"))?;
-            if enable_after {
+            if matches!(enable_mode, CopyEnableMode::Enable { .. }) {
                 toggle_ashita_item(tool_dir, ashita_ini, kind, name, true)?;
             }
             Ok((vec![CapabilityFlag::NativeDll], hash))
@@ -381,11 +403,22 @@ fn copy_candidate_into_tool(
 }
 
 /// Download a commit-pinned GitHub archive, install the selected addon/plugin (preserving user
-/// `data/`), enable it, and return the `TrackedGithubItem` record.
+/// `data/`), enable it (unless Windower `init.txt` already loads it or `windower_prefer_init_txt`
+/// is set), and return the `TrackedGithubItem` record.
 pub fn install_github_item(
     tool_dir: &Path,
     ashita_ini: &str,
     req: &GithubInstallRequest,
+) -> Result<TrackedGithubItem, String> {
+    install_github_item_with_opts(tool_dir, ashita_ini, req, false)
+}
+
+/// Variant of `install_github_item` allowing callers to pass `windower_prefer_init_txt`.
+pub fn install_github_item_with_opts(
+    tool_dir: &Path,
+    ashita_ini: &str,
+    req: &GithubInstallRequest,
+    windower_prefer_init_txt: bool,
 ) -> Result<TrackedGithubItem, String> {
     if !is_valid_github_owner(&req.owner)
         || !is_valid_github_repo(&req.repo)
@@ -405,8 +438,17 @@ pub fn install_github_item(
 
     let repo_root = find_unpacked_repo_root(&unpacked);
     let src_path = resolve_confined_subpath(&repo_root, &req.subpath)?;
-    let (caps, content_hash) =
-        copy_candidate_into_tool(tool_dir, ashita_ini, req.tool, req.kind, &req.name, &src_path, true)?;
+    let (caps, content_hash) = copy_candidate_into_tool(
+        tool_dir,
+        ashita_ini,
+        req.tool,
+        req.kind,
+        &req.name,
+        &src_path,
+        CopyEnableMode::Enable {
+            windower_prefer_init_txt,
+        },
+    )?;
 
     Ok(TrackedGithubItem {
         tool: req.tool,
@@ -548,7 +590,15 @@ pub(super) fn apply_unpacked_github_update(
         return Ok(GithubUpdateOutcome::PausedNewCapabilities { item: paused, added });
     }
 
-    let _ = copy_candidate_into_tool(tool_dir, ashita_ini, item.tool, item.kind, &item.name, &src_path, false)?;
+    let _ = copy_candidate_into_tool(
+        tool_dir,
+        ashita_ini,
+        item.tool,
+        item.kind,
+        &item.name,
+        &src_path,
+        CopyEnableMode::Skip,
+    )?;
     let mut updated = item.clone();
     updated.installed_sha = target_sha.to_ascii_lowercase();
     updated.installed_content_hash = new_hash;

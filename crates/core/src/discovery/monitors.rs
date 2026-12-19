@@ -518,12 +518,10 @@ pub(super) mod linux_ipc {
         query_hyprland_ipc(b"j/clients").or_else(|| run_stdout("hyprctl", &["-j", "clients"]))
     }
 
-    pub(in crate::discovery) fn query_hyprland_active_address() -> Option<String> {
+    pub(in crate::discovery) fn query_hyprland_active_address() -> Option<Option<String>> {
         let raw = query_hyprland_ipc(b"j/activewindow")
             .or_else(|| run_stdout("hyprctl", &["-j", "activewindow"]))?;
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .ok()
-            .and_then(|v| v.get("address").and_then(|a| a.as_str()).map(str::to_string))
+        crate::discovery::wayland_wm::parse_hyprland_active_address(&raw)
     }
 
     pub(in crate::discovery) fn query_sway_tree_json() -> Option<String> {

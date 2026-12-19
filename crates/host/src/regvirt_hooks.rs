@@ -2,7 +2,10 @@
 //! registry virtualization backed by [`crate::regvirt::VirtualRegistry`].
 
 use crate::iat::{patch_iat_all_modules, patch_iat_in_module, store_orig_once};
-use crate::regvirt::{RegValue, VirtualBucket, VirtualRegistry, GLOBAL_REG};
+use crate::regvirt::{
+    rewrite_pad_mode_background_bit, RegValue, SubkeyTarget, VirtualBucket, VirtualRegistry,
+    GLOBAL_REG,
+};
 use crate::win32_util::x86::{
     ansi_ptr_to_string_bounded, encode_utf8_to_acp_nul, resolve_originals,
     wide_ptr_to_string_bounded,
@@ -22,6 +25,8 @@ const KEY_READ_ACCESS: u32 = 0x20019;
 const KEY_WOW64_MASK: u32 = 0x0300;
 
 type FnRegOpenKeyExA = unsafe extern "system" fn(HKEY, *const u8, u32, u32, *mut HKEY) -> u32;
+type FnRegQueryValueExA =
+    unsafe extern "system" fn(HKEY, *const u8, *mut u32, *mut u32, *mut u8, *mut u32) -> u32;
 type FnRegCloseKey = unsafe extern "system" fn(HKEY) -> u32;
 
 macro_rules! atomic_slots {
@@ -31,6 +36,7 @@ atomic_slots!(
     ORIG_OPEN_LEG_A, ORIG_OPEN_LEG_W, ORIG_OPEN_A, ORIG_OPEN_W,
     ORIG_CREATE_A, ORIG_CREATE_W, ORIG_QUERY_A, ORIG_QUERY_W,
     ORIG_SET_A, ORIG_SET_W, ORIG_DELETE_A, ORIG_DELETE_W, ORIG_CLOSE,
+    TRACKED_REAL_PARENTS,
 );
 
 unsafe fn ensure_originals_resolved() {
@@ -151,66 +157,248 @@ unsafe fn open_virtual_handle_for_path(full_path: &str, sam: u32) -> Option<HKEY
     None
 }
 
-enum VirtualOpenOutcome {
-    /// Request resolved to a virtual handle or terminal error (`*result` already populated on success).
-    Handled(u32),
-    /// `hkey` was a virtual parent handle (`HKLM\SOFTWARE` / `WOW6432Node`) opening/creating an
-    /// unvirtualized child key -> forward the original Win32 call with this real parent `HKEY`
-    /// so caller's `sam`, WOW64 flags, `options`, `class`, and A/W encoding are preserved.
-    ForwardRealParent(HKEY),
+fn track_real_parent_global(real_hkey: usize, prefix_norm: String) {
+    if real_hkey == 0 || VirtualRegistry::is_virtual_handle(real_hkey) {
+        return;
+    }
+    if let Some(lock) = GLOBAL_REG.get()
+        && let Ok(mut reg) = lock.lock()
+    {
+        reg.track_real_parent(real_hkey, prefix_norm);
+        TRACKED_REAL_PARENTS.store(reg.real_parent_count(), Ordering::Release);
+    }
 }
 
-unsafe fn dispatch_virtual_open(
+fn untrack_real_parent_global(real_hkey: usize) {
+    if real_hkey == 0
+        || VirtualRegistry::is_virtual_handle(real_hkey)
+        || TRACKED_REAL_PARENTS.load(Ordering::Acquire) == 0
+    {
+        return;
+    }
+    if let Some(lock) = GLOBAL_REG.get()
+        && let Ok(mut reg) = lock.lock()
+        && reg.untrack_real_parent(real_hkey)
+    {
+        TRACKED_REAL_PARENTS.store(reg.real_parent_count(), Ordering::Release);
+    }
+}
+
+enum VirtualOpenPlan {
+    /// Request resolved to a synthetic virtual handle or terminal error (`*result` populated on success).
+    Handled(u32),
+    /// Forward the original Win32 call using `effective_hkey` (preserving caller's `sam`, WOW64
+    /// flags, `options`, `class`, `sec`, and A/W encoding), then track `*result` as a real parent
+    /// prefix when `track_prefix` is `Some` — or fall back to a synthetic handle for PlayOnline-only
+    /// ancestors missing from real HKLM.
+    ForwardReal {
+        effective_hkey: HKEY,
+        track_prefix: Option<String>,
+        fallback_virtual_path: Option<String>,
+    },
+}
+
+impl VirtualOpenPlan {
+    const fn passthrough(effective_hkey: HKEY) -> Self {
+        Self::ForwardReal {
+            effective_hkey,
+            track_prefix: None,
+            fallback_virtual_path: None,
+        }
+    }
+}
+
+unsafe fn write_virtual_open_result(
+    result: *mut HKEY,
+    disposition: Option<*mut u32>,
+    vh: HKEY,
+) -> u32 {
+    unsafe {
+        result.write_unaligned(vh);
+        if let Some(disp) = disposition
+            && !disp.is_null()
+        {
+            disp.write_unaligned(2); // REG_OPENED_EXISTING_KEY
+        }
+    }
+    ERROR_SUCCESS
+}
+
+unsafe fn plan_for_resolved_path(
+    full_path: &str,
+    effective_hkey: HKEY,
+    can_forward_real: bool,
+    sam: u32,
+    result: *mut HKEY,
+    disposition: Option<*mut u32>,
+) -> VirtualOpenPlan {
+    match VirtualRegistry::classify_target(full_path) {
+        Some(SubkeyTarget::Bucket(_)) => {
+            if let Some(vh) = unsafe { open_virtual_handle_for_path(full_path, sam) } {
+                VirtualOpenPlan::Handled(unsafe {
+                    write_virtual_open_result(result, disposition, vh)
+                })
+            } else if can_forward_real {
+                VirtualOpenPlan::passthrough(effective_hkey)
+            } else {
+                VirtualOpenPlan::Handled(ERROR_FILE_NOT_FOUND)
+            }
+        }
+        Some(SubkeyTarget::OsParentPrefix(norm)) if can_forward_real => {
+            VirtualOpenPlan::ForwardReal {
+                effective_hkey,
+                track_prefix: Some(norm),
+                fallback_virtual_path: None,
+            }
+        }
+        Some(SubkeyTarget::PlayOnlineParentPrefix(norm)) if can_forward_real => {
+            VirtualOpenPlan::ForwardReal {
+                effective_hkey,
+                track_prefix: Some(norm.clone()),
+                fallback_virtual_path: Some(norm),
+            }
+        }
+        Some(SubkeyTarget::PlayOnlineParentPrefix(norm)) => {
+            if let Some(vh) = unsafe { open_virtual_handle_for_path(&norm, sam) } {
+                VirtualOpenPlan::Handled(unsafe {
+                    write_virtual_open_result(result, disposition, vh)
+                })
+            } else {
+                VirtualOpenPlan::Handled(ERROR_FILE_NOT_FOUND)
+            }
+        }
+        None if can_forward_real => VirtualOpenPlan::passthrough(effective_hkey),
+        Some(SubkeyTarget::OsParentPrefix(_)) | None => {
+            VirtualOpenPlan::Handled(ERROR_FILE_NOT_FOUND)
+        }
+    }
+}
+
+unsafe fn plan_virtual_open(
     hkey: HKEY,
     child_path: &str,
     sam: u32,
     result: *mut HKEY,
     disposition: Option<*mut u32>,
-) -> Option<VirtualOpenOutcome> {
-    let handle = hkey as usize;
-    if result.is_null() || (child_path.is_empty() && !VirtualRegistry::is_virtual_handle(handle)) {
-        return None;
+) -> VirtualOpenPlan {
+    if result.is_null() {
+        return VirtualOpenPlan::passthrough(hkey);
     }
-    let finish_virtual = |vh: HKEY| -> VirtualOpenOutcome {
-        unsafe {
-            result.write_unaligned(vh);
-            if let Some(disp) = disposition
-                && !disp.is_null()
-            {
-                disp.write_unaligned(2); // REG_OPENED_EXISTING_KEY
-            }
-        }
-        VirtualOpenOutcome::Handled(ERROR_SUCCESS)
-    };
     if hkey == HKEY_LOCAL_MACHINE {
-        VirtualRegistry::classify_target(child_path)?;
-        return unsafe { open_virtual_handle_for_path(child_path, sam) }.map(finish_virtual);
+        if child_path.is_empty() {
+            return VirtualOpenPlan::passthrough(hkey);
+        }
+        return unsafe {
+            plan_for_resolved_path(child_path, hkey, true, sam, result, disposition)
+        };
     }
-    if !VirtualRegistry::is_virtual_handle(handle) {
-        return None;
+
+    let handle = hkey as usize;
+    if VirtualRegistry::is_virtual_handle(handle) {
+        let (full_opt, parent_real) = GLOBAL_REG
+            .get()
+            .and_then(|l| l.lock().ok())
+            .map(|reg| {
+                let full = reg.resolve_relative_subkey(handle, child_path);
+                let real = reg.handle_info(handle).map(|(_, r)| r).unwrap_or(0);
+                (full, real)
+            })
+            .unwrap_or((None, 0));
+        let Some(full_path) = full_opt else {
+            return VirtualOpenPlan::Handled(ERROR_FILE_NOT_FOUND);
+        };
+        return unsafe {
+            plan_for_resolved_path(
+                &full_path,
+                parent_real as HKEY,
+                parent_real != 0,
+                sam,
+                result,
+                disposition,
+            )
+        };
     }
-    let (full_opt, parent_real) = GLOBAL_REG
+
+    if TRACKED_REAL_PARENTS.load(Ordering::Acquire) == 0 {
+        return VirtualOpenPlan::passthrough(hkey);
+    }
+    let full_opt = GLOBAL_REG
         .get()
         .and_then(|l| l.lock().ok())
-        .map(|reg| {
-            let full = reg.resolve_relative_subkey(handle, child_path);
-            let real = reg.handle_info(handle).map(|(_, r)| r).unwrap_or(0);
-            (full, real)
-        })
-        .unwrap_or((None, 0));
-
+        .and_then(|reg| reg.resolve_relative_subkey(handle, child_path));
     let Some(full_path) = full_opt else {
-        return Some(VirtualOpenOutcome::Handled(ERROR_FILE_NOT_FOUND));
+        return VirtualOpenPlan::passthrough(hkey);
     };
-    if VirtualRegistry::classify_target(&full_path).is_some()
-        && let Some(vh) = unsafe { open_virtual_handle_for_path(&full_path, sam) }
-    {
-        return Some(finish_virtual(vh));
+    unsafe { plan_for_resolved_path(&full_path, hkey, true, sam, result, disposition) }
+}
+
+unsafe fn run_virtual_open(
+    hkey: HKEY,
+    child_path: &str,
+    sam: u32,
+    result: *mut HKEY,
+    disposition: Option<*mut u32>,
+    call_real: impl FnOnce(HKEY) -> u32,
+) -> u32 {
+    let plan = unsafe { plan_virtual_open(hkey, child_path, sam, result, disposition) };
+    match plan {
+        VirtualOpenPlan::Handled(rc) => rc,
+        VirtualOpenPlan::ForwardReal {
+            effective_hkey,
+            track_prefix,
+            fallback_virtual_path,
+        } => {
+            let rc = call_real(effective_hkey);
+            if rc == ERROR_SUCCESS {
+                if !result.is_null() {
+                    let real_out = unsafe { result.read_unaligned() } as usize;
+                    if let Some(prefix) = track_prefix {
+                        track_real_parent_global(real_out, prefix);
+                    } else {
+                        untrack_real_parent_global(real_out);
+                    }
+                }
+                return rc;
+            }
+            if let Some(full_path) = fallback_virtual_path
+                && !result.is_null()
+                && let Some(vh) = unsafe { open_virtual_handle_for_path(&full_path, sam) }
+            {
+                return unsafe { write_virtual_open_result(result, disposition, vh) };
+            }
+            rc
+        }
     }
-    if parent_real != 0 {
-        return Some(VirtualOpenOutcome::ForwardRealParent(parent_real as HKEY));
+}
+
+unsafe fn read_real_reg_sz_a(real_hkey: HKEY, value_name: &str) -> Option<String> {
+    let orig = ORIG_QUERY_A.load(Ordering::Relaxed);
+    if orig == 0 || real_hkey.is_null() {
+        return None;
     }
-    Some(VirtualOpenOutcome::Handled(ERROR_FILE_NOT_FOUND))
+    let c_name = CString::new(value_name).ok()?;
+    let mut ty = 0u32;
+    let mut buf = [0u8; 128];
+    let mut len = buf.len() as u32;
+    unsafe {
+        let f: FnRegQueryValueExA = std::mem::transmute(orig);
+        let rc = f(
+            real_hkey,
+            c_name.as_ptr() as *const u8,
+            std::ptr::null_mut(),
+            &mut ty,
+            buf.as_mut_ptr(),
+            &mut len,
+        );
+        if rc == ERROR_SUCCESS && (ty == REG_SZ || ty == REG_EXPAND_SZ) && len > 0 {
+            Some(ansi_ptr_to_string_bounded(
+                buf.as_ptr(),
+                (len as usize).min(buf.len()),
+            ))
+        } else {
+            None
+        }
+    }
 }
 
 unsafe fn dispatch_virtual_query(
@@ -228,6 +416,7 @@ unsafe fn dispatch_virtual_query(
         }
         let mut fallback_real: usize = 0;
         let mut ffxi_fallback: Option<RegValue> = None;
+        let mut pad_bg_override: Option<bool> = None;
 
         if let Some(lock) = GLOBAL_REG.get()
             && let Ok(reg) = lock.lock()
@@ -239,8 +428,19 @@ unsafe fn dispatch_virtual_query(
                 fallback_real = real;
                 if bucket_opt == Some(VirtualBucket::FfxiConfig) {
                     ffxi_fallback = reg.fallback_for_ffxi(name);
+                    if name.eq_ignore_ascii_case("padmode000") {
+                        pad_bg_override = reg.pad_background_override();
+                    }
                 }
             }
+        }
+
+        if let Some(allow_bg) = pad_bg_override
+            && fallback_real != 0
+            && let Some(real_pad_mode) = read_real_reg_sz_a(fallback_real as HKEY, "padmode000")
+        {
+            let rewritten = rewrite_pad_mode_background_bit(&real_pad_mode, allow_bg);
+            return write_reg_value(&RegValue::Sz(rewritten), wide, val_type, data, cb_data);
         }
 
         if fallback_real != 0
@@ -320,22 +520,16 @@ macro_rules! def_reg_aw_hooks {
             result: *mut HKEY,
         ) -> u32 {
             unsafe {
-                let mut effective_hkey = hkey;
-                let path = $dec(subkey, 2048);
-                match dispatch_virtual_open(hkey, &path, KEY_READ_ACCESS, result, None) {
-                    Some(VirtualOpenOutcome::Handled(rc)) => return rc,
-                    Some(VirtualOpenOutcome::ForwardRealParent(real_parent)) => {
-                        effective_hkey = real_parent;
-                    }
-                    None => {}
-                }
                 let orig = $orig_open_leg.load(Ordering::Relaxed);
-                if orig != 0 {
+                if orig == 0 {
+                    return $open_ex(hkey, subkey, 0, KEY_READ_ACCESS, result);
+                }
+                let path = $dec(subkey, 2048);
+                run_virtual_open(hkey, &path, KEY_READ_ACCESS, result, None, |eff| {
                     let f: unsafe extern "system" fn(HKEY, *const $ch, *mut HKEY) -> u32 =
                         std::mem::transmute(orig);
-                    return f(effective_hkey, subkey, result);
-                }
-                $open_ex(effective_hkey, subkey, 0, KEY_READ_ACCESS, result)
+                    f(eff, subkey, result)
+                })
             }
         }
 
@@ -347,22 +541,18 @@ macro_rules! def_reg_aw_hooks {
             result: *mut HKEY,
         ) -> u32 {
             unsafe {
-                let mut effective_hkey = hkey;
                 let path = $dec(subkey, 2048);
-                match dispatch_virtual_open(hkey, &path, sam, result, None) {
-                    Some(VirtualOpenOutcome::Handled(rc)) => return rc,
-                    Some(VirtualOpenOutcome::ForwardRealParent(real_parent)) => {
-                        effective_hkey = real_parent;
-                    }
-                    None => {}
-                }
                 let orig = $orig_open_ex.load(Ordering::Relaxed);
-                if orig != 0 {
-                    let f: unsafe extern "system" fn(HKEY, *const $ch, u32, u32, *mut HKEY) -> u32 =
-                        std::mem::transmute(orig);
-                    return f(effective_hkey, subkey, options, sam, result);
-                }
-                ERROR_FILE_NOT_FOUND
+                run_virtual_open(hkey, &path, sam, result, None, |eff| {
+                    if orig != 0 {
+                        let f: unsafe extern "system" fn(
+                            HKEY, *const $ch, u32, u32, *mut HKEY,
+                        ) -> u32 = std::mem::transmute(orig);
+                        f(eff, subkey, options, sam, result)
+                    } else {
+                        ERROR_FILE_NOT_FOUND
+                    }
+                })
             }
         }
 
@@ -378,34 +568,19 @@ macro_rules! def_reg_aw_hooks {
             disposition: *mut u32,
         ) -> u32 {
             unsafe {
-                let mut effective_hkey = hkey;
                 let path = $dec(subkey, 2048);
-                match dispatch_virtual_open(hkey, &path, sam, result, Some(disposition)) {
-                    Some(VirtualOpenOutcome::Handled(rc)) => return rc,
-                    Some(VirtualOpenOutcome::ForwardRealParent(real_parent)) => {
-                        effective_hkey = real_parent;
-                    }
-                    None => {}
-                }
                 let orig = $orig_create.load(Ordering::Relaxed);
-                if orig != 0 {
-                    let f: unsafe extern "system" fn(
-                        HKEY, *const $ch, u32, *const $ch, u32, u32,
-                        *const c_void, *mut HKEY, *mut u32,
-                    ) -> u32 = std::mem::transmute(orig);
-                    return f(
-                        effective_hkey,
-                        subkey,
-                        reserved,
-                        class,
-                        options,
-                        sam,
-                        sec,
-                        result,
-                        disposition,
-                    );
-                }
-                ERROR_FILE_NOT_FOUND
+                run_virtual_open(hkey, &path, sam, result, Some(disposition), |eff| {
+                    if orig != 0 {
+                        let f: unsafe extern "system" fn(
+                            HKEY, *const $ch, u32, *const $ch, u32, u32,
+                            *const c_void, *mut HKEY, *mut u32,
+                        ) -> u32 = std::mem::transmute(orig);
+                        f(eff, subkey, reserved, class, options, sam, sec, result, disposition)
+                    } else {
+                        ERROR_FILE_NOT_FOUND
+                    }
+                })
             }
         }
 
@@ -554,6 +729,7 @@ unsafe extern "system" fn hook_reg_close_key(hkey: HKEY) -> u32 {
             close_real_if_nonzero(real_to_close);
             return ERROR_SUCCESS;
         }
+        untrack_real_parent_global(handle);
         let orig = ORIG_CLOSE.load(Ordering::Relaxed);
         if orig != 0 {
             let f: FnRegCloseKey = std::mem::transmute(orig);

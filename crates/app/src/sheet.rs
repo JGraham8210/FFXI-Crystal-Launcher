@@ -14,8 +14,8 @@ use private_controls::render_private_server_controls;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, bold_txt, hbetween, hstack, icon, icon_btn, inline_confirm_bar,
-    portrait_badge, sanitize_ui_text, seg_bar, seg_item, seg_options, text_input_box, txt, vstack,
-    TextInput,
+    pill_badge, portrait_badge, sanitize_ui_text, seg_bar, seg_item, seg_options, text_input_box,
+    txt, vstack, TextInput,
 };
 use crate::CrystalApp;
 use crystal_core::locale::{fmt, status};
@@ -32,6 +32,7 @@ pub fn render_account_sheet(
     cx: &mut Context<CrystalApp>,
 ) -> impl IntoElement {
     let privacy_on = snap.settings.privacy_mode;
+    let has_unsaved = draft.has_identity_edits(acc) || draft.has_credential_edits();
     let regions = [
         (Region::Us, status::region_label(Region::Us)),
         (Region::Eu, status::region_label(Region::Eu)),
@@ -131,7 +132,7 @@ pub fn render_account_sheet(
                                     t("How it appears in Crystal, e.g. Main")
                                 },
                                 value: &draft.name,
-                                secret: privacy_on && draft.active_field != Some(SheetField::Name),
+                                secret: privacy_on,
                                 focused: draft.active_field == Some(SheetField::Name),
                             },
                             theme,
@@ -244,7 +245,10 @@ pub fn render_account_sheet(
                                                         lbl.child(
                                                             bold_txt(11.5, theme.ice, if draft.show_se_pass { t("Hide") } else { t("Show") })
                                                                 .id("sheet-toggle-sepass")
-                                                                .hover(|s| s.opacity(0.85))
+                                                                .px(px(4.0))
+                                                                .rounded(px(4.0))
+                                                                .hover(|s| s.bg(theme.fill2))
+                                                                .active(|s| s.opacity(0.80))
                                                                 .cursor_pointer()
                                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                                     this.sheet_draft.show_se_pass = !this.sheet_draft.show_se_pass;
@@ -374,6 +378,7 @@ pub fn render_account_sheet(
                                                 .id("sheet-clear-vault")
                                                 .flex_shrink_0()
                                                 .hover(|s| s.opacity(0.85))
+                                                .active(|s| s.opacity(0.75))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.sheet_draft.confirm_clear_vault = true;
@@ -399,6 +404,7 @@ pub fn render_account_sheet(
                                 .py(px(5.0))
                                 .rounded(px(7.0))
                                 .hover(|s| s.bg(theme.fill))
+                                .active(|s| s.opacity(0.80))
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(live_idx) = resolve_sheet_idx(this) {
@@ -409,6 +415,13 @@ pub fn render_account_sheet(
                         )
                         .child(
                             hstack(8.0)
+                                .when(has_unsaved, |row| {
+                                    row.child(
+                                        pill_badge(t("Unsaved changes"), theme.warn, false)
+                                            .border_1()
+                                            .border_color(theme.warn.opacity(0.45)),
+                                    )
+                                })
                                 .child(action_btn("sheet-footer-cancel", t("Cancel"), false, theme, cx.listener(|this, _, _, cx| this.close_sheet(cx))))
                                 .child(action_btn("sheet-footer-save", t("Save"), true, theme, cx.listener(|this, _, _, cx| {
                                     let _ = commit_sheet_draft(this, cx);

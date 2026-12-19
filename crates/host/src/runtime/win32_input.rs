@@ -379,8 +379,8 @@ unsafe fn dispatch_get_device_state(
             && !lpv_data.is_null()
         {
             if let Some(ctx) = crate::com::hook_context()
-                && !ctx.gfx.eco.is_focused()
                 && ctx.block_unfocused_pad.load(Ordering::Relaxed)
+                && !crate::com::is_pad_input_focused(ctx)
             {
                 let buf = std::slice::from_raw_parts_mut(lpv_data as *mut u8, cb_data as usize);
                 neutralize_dinput_joy_state(buf);

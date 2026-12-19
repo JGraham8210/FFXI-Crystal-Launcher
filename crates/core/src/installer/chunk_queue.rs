@@ -27,25 +27,45 @@ pub(super) struct RemotePartMeta {
 pub(super) struct ChunkState {
     pub(super) total_size: u64,
     pub(super) chunk_size: u64,
+    pub(super) expected_sha256: Option<String>,
     pub(super) done: Vec<bool>,
 }
 
 impl ChunkState {
-    pub(super) fn new(total_size: u64, chunk_size: u64) -> Self {
+    pub(super) fn new(total_size: u64, chunk_size: u64, expected_sha256: Option<&str>) -> Self {
         let count = total_size.div_ceil(chunk_size.max(1)) as usize;
+        let expected_sha256 = expected_sha256
+            .map(str::trim)
+            .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(str::to_ascii_lowercase);
         Self {
             total_size,
             chunk_size: chunk_size.max(1),
+            expected_sha256,
             done: vec![false; count],
         }
     }
 
     pub(super) fn load_any(path: &Path) -> Option<Self> {
         let raw = std::fs::read_to_string(path).ok()?;
-        let mut parts = raw.trim().splitn(3, ':');
-        let total_size = parts.next()?.parse::<u64>().ok()?;
-        let chunk_size = parts.next()?.parse::<u64>().ok()?;
-        let bits = parts.next()?;
+        let parts: Vec<&str> = raw.trim().split(':').collect();
+        let (total_size_s, chunk_size_s, expected_sha256, bits) = match parts.as_slice() {
+            [t, c, b] => (*t, *c, None, *b),
+            [t, c, sha, b] => {
+                let s = sha.trim();
+                let opt = if s.is_empty() {
+                    None
+                } else if s.len() == 64 && s.bytes().all(|ch| ch.is_ascii_hexdigit()) {
+                    Some(s.to_ascii_lowercase())
+                } else {
+                    return None;
+                };
+                (*t, *c, opt, *b)
+            }
+            _ => return None,
+        };
+        let total_size = total_size_s.parse::<u64>().ok()?;
+        let chunk_size = chunk_size_s.parse::<u64>().ok()?;
         if total_size == 0 || total_size > MAX_INSTALLER_PART_BYTES || chunk_size == 0 {
             return None;
         }
@@ -64,12 +84,27 @@ impl ChunkState {
         Some(Self {
             total_size,
             chunk_size,
+            expected_sha256,
             done,
         })
     }
 
-    pub(super) fn load_matching(path: &Path, total_size: u64, chunk_size: u64) -> Option<Self> {
-        Self::load_any(path).filter(|s| s.total_size == total_size && s.chunk_size == chunk_size)
+    pub(super) fn load_matching(
+        path: &Path,
+        total_size: u64,
+        chunk_size: u64,
+        expected_sha256: Option<&str>,
+    ) -> Option<Self> {
+        Self::load_any(path).filter(|s| {
+            if s.total_size != total_size || s.chunk_size != chunk_size {
+                return false;
+            }
+            match (expected_sha256.map(str::trim).filter(|h| !h.is_empty()), s.expected_sha256.as_deref()) {
+                (Some(want), Some(saved)) => saved.eq_ignore_ascii_case(want),
+                (Some(_), None) => false,
+                (None, _) => true,
+            }
+        })
     }
 
     pub(super) fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -78,7 +113,11 @@ impl ChunkState {
         for &d in &self.done {
             bits.push(if d { '1' } else { '0' });
         }
-        let payload = format!("{}:{}:{bits}\n", self.total_size, self.chunk_size);
+        let payload = if let Some(ref sha) = self.expected_sha256 {
+            format!("{}:{}:{sha}:{bits}\n", self.total_size, self.chunk_size)
+        } else {
+            format!("{}:{}:{bits}\n", self.total_size, self.chunk_size)
+        };
         write_atomic(path, payload.as_bytes())
     }
 

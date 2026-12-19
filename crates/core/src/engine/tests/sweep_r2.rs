@@ -585,3 +585,170 @@ fn prefix_target_reattach_metadata_and_wayland_size_only_window_pos() {
     assert_eq!(niri_spec.virtual_config.window_pos, None);
     assert_eq!(niri_spec.virtual_config.window_size, None);
 }
+
+#[test]
+fn deep_audit_engine_low_va_reattach_layout_dwords_pool_and_social_exit() {
+    use crystal_ipc::AssetPoolSize;
+
+    let dir = TestDir::new("deep-audit-engine");
+    let mut engine = new_seeded_for_test(&dir);
+    let acc_id = engine.config.accounts[0].id.clone();
+
+    // 1. P1 #3 & P2 #4: persist & restore `host_low_va_compat` + `attached_hook` across reattach.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let token = [0x42u8; 32];
+    let token_hex = crystal_ipc::encode_token_hex(&token);
+    let fake_host = thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        crystal_ipc::accept_server_handshake(&mut s, &token).unwrap();
+        // Wait for detach / shutdown command when low_va_compat mismatch tears down the host.
+        let _ = crystal_ipc::read_frame::<_, HostCommand>(&mut s);
+    });
+    {
+        let sess = engine.sessions.entry(acc_id.clone()).or_default();
+        sess.lamp = AccountLamp::SignedIn;
+        sess.signed_in = true;
+        sess.reattach_port = Some(port);
+        sess.reattach_token = Some(token_hex.clone());
+        sess.host_wrapper = engine.config.installations[0].wrapper;
+        sess.host_low_va_compat = true;
+        sess.attached_hook = Some((HookLayer::Windower4, Some("MainProf".into())));
+    }
+    engine.sync_live_sessions_file();
+    engine.sessions.clear();
+    engine.reattach_live_sessions();
+    assert!(engine.sessions[&acc_id].host_low_va_compat);
+    assert_eq!(
+        engine.sessions[&acc_id].attached_hook,
+        Some((HookLayer::Windower4, Some("MainProf".into())))
+    );
+    // Flip `low_va_compat` to false and call `launch_index`: `low_va_compat_mismatch` MUST detach
+    // the mismatched host cleanly (instead of reusing it via StartGame).
+    engine.config.accounts[0].windower_profile = Some("MainProf".into());
+    engine.config.settings.low_va_compat = false;
+    engine.launch_index(0);
+    assert!(!engine.supervisor.has_host(&acc_id));
+    fake_host.join().unwrap();
+
+    // 2. P1 #8 & P1 #14 (layout): layout reads `effective_dwords` & includes live `window_title`.
+    engine.config.accounts[0].virtual_config.dwords.remove("0034");
+    engine.config.accounts[0].virtual_config.window_pos = None;
+    engine.config.accounts[0].virtual_config.window_size = None;
+    engine.dispatch(EngineAction::SetGlobalDword {
+        key: "0034".into(),
+        value: 0, // Fullscreen inherited from Global
+    });
+    assert!(
+        !super::super::layout::remember_window_rect_in_memory(
+            &mut engine.config,
+            0,
+            100,
+            200,
+            1280,
+            720
+        ),
+        "remember_window_rect_in_memory must honor Global Fullscreen (0034 = 0)"
+    );
+    assert_eq!(engine.config.accounts[0].virtual_config.window_pos, None);
+
+    engine.sessions.entry(acc_id.clone()).or_default().telemetry.window_title =
+        Some("CharacterTitle".into());
+    let query_names = engine.compositor_query_window_names();
+    assert!(query_names.iter().any(|n| n == "CharacterTitle"));
+    assert!(query_names.iter().any(|n| n == &engine.config.accounts[0].name));
+
+    // 3. P1 #9 & P2 #29: account DWORD setters prune entries equal to global defaults;
+    // SetAccountMenuResolution(None) writes 0 when global != 0 and prunes when global == 0;
+    // SetAssetPool prunes matching per-account asset_pool overrides.
+    engine.dispatch(EngineAction::SetGlobalDwords(vec![
+        ("0001".into(), 2560),
+        ("0002".into(), 1440),
+        ("0003".into(), 4096),
+        ("0034".into(), 3),
+        ("0037".into(), 1280),
+        ("0038".into(), 720),
+    ]));
+    engine.dispatch(EngineAction::SetAccountResolution {
+        idx: 0,
+        width: 2560,
+        height: 1440,
+    });
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0001"));
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0002"));
+    engine.dispatch(EngineAction::SetAccountDword {
+        idx: 0,
+        key: "0003".into(),
+        value: 4096,
+    });
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0003"));
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0004"));
+    engine.dispatch(EngineAction::SetAccountWindowMode { idx: 0, mode: 3 });
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0034"));
+
+    // Global menu res is 1280x720 -> setting account menu res to None (Auto) writes explicit 0.
+    engine.dispatch(EngineAction::SetAccountMenuResolution { idx: 0, size: None });
+    assert_eq!(engine.config.accounts[0].virtual_config.dwords.get("0037"), Some(&0));
+    assert_eq!(engine.config.accounts[0].virtual_config.dwords.get("0038"), Some(&0));
+    // Resetting global menu res to 0 then setting account menu res to None prunes 0037/0038.
+    engine.dispatch(EngineAction::SetGlobalDwords(vec![
+        ("0037".into(), 0),
+        ("0038".into(), 0),
+    ]));
+    engine.dispatch(EngineAction::SetAccountMenuResolution { idx: 0, size: None });
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0037"));
+    assert!(!engine.config.accounts[0].virtual_config.dwords.contains_key("0038"));
+
+    // SetAssetPool prunes matching per-account override.
+    engine.dispatch(EngineAction::SetAccountAssetPool {
+        idx: 0,
+        pool: Some(AssetPoolSize::Mb512),
+    });
+    assert_eq!(engine.config.accounts[0].asset_pool, Some(AssetPoolSize::Mb512));
+    engine.dispatch(EngineAction::SetAssetPool(AssetPoolSize::Mb512));
+    assert_eq!(engine.config.accounts[0].asset_pool, None);
+
+    // 4. P2 #6: Keep-Signed-In exit (`InGame -> SignedIn`) restores `PolSocialState::SignedIn`.
+    let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port2 = listener2.local_addr().unwrap().port();
+    let token2 = [0x55u8; 32];
+    let hex2 = crystal_ipc::encode_token_hex(&token2);
+    let host2 = thread::spawn(move || {
+        let (mut s, _) = listener2.accept().unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        crystal_ipc::accept_server_handshake(&mut s, &token2).unwrap();
+        crystal_ipc::write_frame(&mut s, &HostEvent::Stage(RuntimeStage::SignedIn)).unwrap();
+        let _ = crystal_ipc::read_frame::<_, HostCommand>(&mut s);
+    });
+    engine.social_state = PolSocialState::InGameSuspended {
+        account_id: acc_id.clone(),
+        pol_id: "ABCD1234".into(),
+        updated_at: "12:00:00".into(),
+    };
+    {
+        let sess = engine.sessions.entry(acc_id.clone()).or_default();
+        sess.lamp = AccountLamp::Game;
+        sess.started_at = Some(Instant::now());
+    }
+    let acc_name = engine.config.accounts[0].name.clone();
+    reattach_mock(&engine, &acc_id, &acc_name, port2, &hex2);
+    let mut transitioned = false;
+    for _ in 0..40 {
+        engine.poll_events();
+        if matches!(
+            engine.social_state,
+            PolSocialState::SignedIn { ref account_id, .. } if account_id == &acc_id
+        ) {
+            transitioned = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        transitioned,
+        "InGame -> SignedIn (Keep Signed In) must restore PolSocialState::SignedIn"
+    );
+    let _ = engine.supervisor.detach_and_sign_out(&acc_id);
+    host2.join().unwrap();
+}

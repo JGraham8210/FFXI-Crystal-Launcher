@@ -1,16 +1,20 @@
+use crate::sanitize::{display_ashita_ini_name, display_profile_name};
+use crate::settings_page::scope_bar::{
+    all_installs_use_xiris, any_install_uses_xiris, conflict_amber_row, fg_cap_clamp_label,
+};
 use crate::theme::SkylineTheme;
 use crate::widgets::{
-    action_btn, asset_pool_badge, bold_txt, card, dropdown_trigger, eco_mode_options,
-    flat_toggle_row, format_live_telemetry_parts, hbetween, hstack, icon, inline_confirm_bar,
-    labeled_checkbox, mono_txt, pane_title, pill_badge, redact_sensitive_text, sanitize_ui_text,
-    seg_options, txt, vstack, WindowerLaunchState,
+    action_btn, asset_pool_badge, bold_txt, card, checkbox_visual, dropdown_trigger,
+    eco_mode_options, flat_toggle_row, format_live_telemetry_parts, hbetween, hstack, icon,
+    inline_confirm_bar, labeled_checkbox, mono_txt, pane_title, pill_badge, pill_toggle,
+    redact_sensitive_text, sanitize_ui_text, seg_options, txt, vstack, WindowerLaunchState,
 };
 use crate::CrystalApp;
 use crystal_core::locale::{fmt, status};
 use crystal_core::{
     is_japanese, phrase, t, AccountLamp, AppSnapshot, DiscordStatus, EngineAction, HookUpdateState,
 };
-use crystal_ipc::{EcoPolicy, HookLayer};
+use crystal_ipc::{EcoMode, EcoPolicy, HookLayer};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
@@ -32,6 +36,7 @@ pub(super) fn render_backups_pane(
                         .rounded(px(8.0))
                         .bg(theme.ice)
                         .hover(|s| s.bg(theme.ice_hi))
+                        .active(|s| s.opacity(0.82))
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.backup_confirm_id = None;
@@ -210,18 +215,54 @@ fn format_hook_detail(
     hook: HookLayer,
     windower_profile: Option<&str>,
     ashita_ini: Option<&str>,
+    privacy_mode: bool,
 ) -> String {
     let lbl = status::hook_layer_label(hook);
     match hook {
         HookLayer::Windower4 => match windower_profile.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(p) => format!("{lbl} · {p}"),
+            Some(p) => format!("{lbl} · {}", display_profile_name(p, privacy_mode)),
             None => format!("{lbl} · {}", t("default profile")),
         },
         HookLayer::Ashita4 => match ashita_ini.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(ini) => format!("{lbl} · {ini}"),
+            Some(ini) => format!("{lbl} · {}", display_ashita_ini_name(ini, privacy_mode)),
             None => format!("{lbl} · {}", t("default boot config")),
         },
         HookLayer::Vanilla => format!("{lbl} · {}", t("direct launch")),
+    }
+}
+
+fn format_missing_hook_warning(is_windower: bool, raw_name: &str, privacy_mode: bool) -> String {
+    let shown = if is_windower {
+        display_profile_name(raw_name, privacy_mode)
+    } else {
+        display_ashita_ini_name(raw_name, privacy_mode)
+    };
+    fmt::missing_hook_profile(is_windower, &shown)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BgMuteCheckboxState {
+    checked: bool,
+    locked: bool,
+    show_forced_badge: bool,
+}
+
+const fn resolve_bg_mute_checkbox(
+    global_mute_bg_boxes: bool,
+    acc_mute_in_background: bool,
+) -> BgMuteCheckboxState {
+    if global_mute_bg_boxes {
+        BgMuteCheckboxState {
+            checked: true,
+            locked: true,
+            show_forced_badge: true,
+        }
+    } else {
+        BgMuteCheckboxState {
+            checked: acc_mute_in_background,
+            locked: false,
+            show_forced_badge: false,
+        }
     }
 }
 
@@ -245,6 +286,15 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
         (50, "5 fps"),
     ];
     let bg_fps_presets: [u8; 6] = [10, 12, 15, 20, 30, 60];
+    let any_xiris = any_install_uses_xiris(&snap.installations)
+        || snap
+            .accounts
+            .iter()
+            .any(|a| a.overrides.xiris_bypasses_crystal_gfx);
+    let all_xiris = all_installs_use_xiris(&snap.installations);
+    let fg_clamp_msg = (!all_xiris)
+        .then(|| fg_cap_clamp_label(snap.settings.native_fps, policy.foreground_fps_cap))
+        .flatten();
     let any_session_busy = snap.running_count > 0 || snap.signing_in_count > 0 || snap.signed_in_count > 0;
     let win_banner = render_hook_update_banner(
         HookBannerSpec {
@@ -315,8 +365,15 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                         .border_color(theme.hairline)
                         .child(
                             vstack(2.0)
-                                .child(txt(13.5, theme.ink, t("Foreground FPS cap")).font_weight(FontWeight::MEDIUM))
-                                .child(txt(12.0, theme.sub, t("Caps active game FPS. Skipped automatically when XIris is active."))),
+                                .child(
+                                    hstack(8.0)
+                                        .flex_wrap()
+                                        .child(txt(13.5, theme.ink, t("Foreground FPS cap")).font_weight(FontWeight::MEDIUM))
+                                        .when(any_xiris, |row| {
+                                            row.child(pill_badge(t("Synced to xiris.ini"), theme.ice, false))
+                                        }),
+                                )
+                                .child(txt(12.0, theme.sub, t("Caps active game FPS. Syncs to xiris.ini when XIris is active."))),
                         )
                         .child(seg_options(
                             "feat-fg-cap",
@@ -325,7 +382,10 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                             theme,
                             |next, this, cx| this.dispatch(EngineAction::SetEcoPolicy(next), cx),
                             cx,
-                        )),
+                        ))
+                        .when_some(fg_clamp_msg, |col, msg| {
+                            col.child(conflict_amber_row(msg, None, theme))
+                        }),
                 )
                 .child(
                     vstack(8.0)
@@ -361,7 +421,6 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                 })))
                 .child(flat_toggle_row("feat-mute-bg-all", t("Mute background boxes"), t("Mutes unfocused game windows automatically."), snap.settings.mute_bg_boxes, theme, cx.listener(|this, _, _, cx| this.dispatch(EngineAction::ToggleMuteBgBoxes, cx))))
                 .child(flat_toggle_row("feat-zero-dsp-mute", t("Pause muted audio"), t("Pauses background audio processing while muted to save CPU across multiple accounts."), snap.settings.zero_dsp_mute, theme, cx.listener(|this, _, _, cx| this.dispatch(EngineAction::ToggleZeroDspMute, cx))))
-                .child(flat_toggle_row("feat-auto-update-hooks", t("Auto-update Windower 4 & Ashita v4"), t("Update Windower 4 and Ashita v4 on startup when no games are running."), snap.settings.auto_update_hooks, theme, cx.listener(|this, _, _, cx| this.dispatch(EngineAction::ToggleAutoUpdateHooks, cx))))
                 .when(win_banner.is_some() || ash_banner.is_some(), |col| {
                     col.child(
                         vstack(6.0)
@@ -373,15 +432,56 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                     )
                 }),
         )
-        .child(bold_txt(12.5, theme.sub, t("Per account")))
+        .child(
+            hbetween(10.0)
+                .flex_wrap()
+                .child(bold_txt(12.5, theme.sub, t("Per account")))
+                .when(!snap.accounts.is_empty(), |row| {
+                    let presets: [(&'static str, EcoMode); 4] = [
+                        ("Full", EcoMode::Full),
+                        ("Eco (15)", EcoMode::default_eco()),
+                        ("0-GPU (12)", EcoMode::default_zero_gpu()),
+                        ("Ghost (10)", EcoMode::default_ghost()),
+                    ];
+                    let shared = snap.accounts.first().and_then(|first| {
+                        snap.accounts
+                            .iter()
+                            .all(|a| {
+                                std::mem::discriminant(&a.eco) == std::mem::discriminant(&first.eco)
+                            })
+                            .then_some(first.eco)
+                    });
+                    row.child(
+                        hstack(6.0)
+                            .flex_wrap()
+                            .child(txt(11.5, theme.faint, t("Apply to all:")))
+                            .children(presets.into_iter().enumerate().map(|(pi, (lbl, mode))| {
+                                let active = shared.is_some_and(|s| {
+                                    std::mem::discriminant(&s) == std::mem::discriminant(&mode)
+                                });
+                                pill_toggle(
+                                    SharedString::from(format!("clients-eco-all-{pi}")),
+                                    t(lbl),
+                                    active,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.dispatch(EngineAction::ApplyEcoToAll(mode), cx);
+                                    }),
+                                )
+                            })),
+                    )
+                }),
+        )
         .child(
             vstack(12.0).children(snap.accounts.iter().map(|acc| {
                 let idx = acc.index;
                 let cur_bg_fps = acc.eco.target_fps();
+                let privacy_on = snap.settings.privacy_mode;
                 let hook_detail = format_hook_detail(
                     acc.hook,
                     acc.windower_profile.as_deref(),
                     acc.ashita_ini.as_deref(),
+                    privacy_on,
                 );
                 let hook_warning: Option<String> = match acc.hook {
                     HookLayer::Windower4 => if !snap.windower_detected {
@@ -390,7 +490,7 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                         && !snap.windower_profiles.is_empty()
                         && !snap.windower_profiles.iter().any(|p| p.eq_ignore_ascii_case(prof))
                     {
-                        Some(fmt::missing_hook_profile(true, prof))
+                        Some(format_missing_hook_warning(true, prof, privacy_on))
                     } else { None },
                     HookLayer::Ashita4 => if !snap.ashita_detected {
                         Some(t("Ashita v4 not found on disk").into())
@@ -398,7 +498,7 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                         && !snap.ashita_inis.is_empty()
                         && !snap.ashita_inis.iter().any(|a| a.eq_ignore_ascii_case(ini))
                     {
-                        Some(fmt::missing_hook_profile(false, ini))
+                        Some(format_missing_hook_warning(false, ini, privacy_on))
                     } else { None },
                     HookLayer::Vanilla => None,
                 };
@@ -411,7 +511,15 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                     .child(
                         hbetween(10.0)
                             .flex_wrap()
-                            .child(bold_txt(14.5, theme.ink, acc.display_name.clone()).min_w_0().overflow_hidden())
+                            .child(
+                                hstack(8.0)
+                                    .flex_wrap()
+                                    .child(bold_txt(14.5, theme.ink, acc.display_name.clone()).min_w_0().overflow_hidden())
+                                    .when(acc.overrides.xiris_bypasses_crystal_gfx, |row| {
+                                        row.child(pill_badge(t("Bypassed on XIris"), theme.warn, false))
+                                            .child(pill_badge(t("Bg FPS synced to xiris.ini"), theme.ice, false))
+                                    }),
+                            )
                             .when_some(live_metrics, |hdr, metrics| {
                                 hdr.child(
                                     hstack(6.0)
@@ -453,6 +561,7 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                                         .justify_center()
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .hover(|s| s.text_color(theme.ink).bg(theme.fill2))
+                                        .active(|s| s.opacity(0.80))
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.dispatch(EngineAction::SetAccountEcoFps { idx, target_fps: fps_val }, cx);
@@ -461,9 +570,45 @@ pub(super) fn render_clients_pane(snap: &AppSnapshot, theme: SkylineTheme, cx: &
                         )
                     })
                     .child(
-                        hstack(16.0)
+                        hstack(14.0)
                             .flex_wrap()
-                            .child(labeled_checkbox(SharedString::from(format!("client-mute-{idx}")), t("Mute in background"), acc.mute_in_background, true, theme, cx.listener(move |this, _, _, cx| this.dispatch(EngineAction::ToggleAccountMuteBg(idx), cx))))
+                            .child({
+                                let mute_ui = resolve_bg_mute_checkbox(
+                                    snap.settings.mute_bg_boxes,
+                                    acc.mute_in_background,
+                                );
+                                hstack(6.0)
+                                    .flex_wrap()
+                                    .child(if mute_ui.locked {
+                                        hstack(7.0)
+                                            .id(SharedString::from(format!("client-mute-locked-{idx}")))
+                                            .px(px(4.0))
+                                            .py(px(2.0))
+                                            .rounded(px(6.0))
+                                            .opacity(0.58)
+                                            .cursor_default()
+                                            .child(checkbox_visual(16.0, 4.0, true, theme))
+                                            .child(txt(12.5, theme.sub, t("Mute in background")).min_w_0())
+                                    } else {
+                                        labeled_checkbox(
+                                            SharedString::from(format!("client-mute-{idx}")),
+                                            t("Mute in background"),
+                                            mute_ui.checked,
+                                            true,
+                                            theme,
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.dispatch(EngineAction::ToggleAccountMuteBg(idx), cx);
+                                            }),
+                                        )
+                                    })
+                                    .when(mute_ui.show_forced_badge, |r| {
+                                        r.child(pill_badge(
+                                            t("Forced ON by global 'Mute background boxes'"),
+                                            theme.warn,
+                                            false,
+                                        ))
+                                    })
+                            })
                             .child(labeled_checkbox(SharedString::from(format!("client-pad-{idx}")), t("Block unfocused pad"), acc.block_unfocused_pad, true, theme, cx.listener(move |this, _, _, cx| this.dispatch(EngineAction::ToggleAccountPadBlock(idx), cx))))
                             .child(labeled_checkbox(SharedString::from(format!("client-idle-{idx}")), t("Anti-IDLE guard"), acc.prevent_idle_priority, true, theme, cx.listener(move |this, _, _, cx| this.dispatch(EngineAction::ToggleAccountIdleGuard(idx), cx)))),
                     )
@@ -544,24 +689,95 @@ mod tests {
     #[core::prelude::v1::test]
     fn hook_detail_matches_active_hook_layer_without_stale_profiles() {
         assert_eq!(
-            format_hook_detail(HookLayer::Windower4, Some("Main"), Some("boot.ini")),
+            format_hook_detail(HookLayer::Windower4, Some("Main"), Some("boot.ini"), false),
             "Windower 4 · Main"
         );
         assert_eq!(
-            format_hook_detail(HookLayer::Windower4, None, Some("boot.ini")),
+            format_hook_detail(HookLayer::Windower4, None, Some("boot.ini"), false),
             "Windower 4 · default profile"
         );
         assert_eq!(
-            format_hook_detail(HookLayer::Ashita4, Some("Main"), Some("boot.ini")),
+            format_hook_detail(HookLayer::Ashita4, Some("Main"), Some("boot.ini"), false),
             "Ashita v4 · boot.ini"
         );
         assert_eq!(
-            format_hook_detail(HookLayer::Ashita4, Some("Main"), None),
+            format_hook_detail(HookLayer::Ashita4, Some("Main"), None, false),
             "Ashita v4 · default boot config"
         );
         assert_eq!(
-            format_hook_detail(HookLayer::Vanilla, Some("Main"), Some("boot.ini")),
+            format_hook_detail(HookLayer::Vanilla, Some("Main"), Some("boot.ini"), false),
             "Vanilla · direct launch"
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn hook_detail_and_missing_warning_mask_custom_names_in_privacy_mode() {
+        // Stock names stay readable in Privacy Mode.
+        assert_eq!(
+            format_hook_detail(HookLayer::Windower4, Some("Default"), None, true),
+            "Windower 4 · Default"
+        );
+        assert_eq!(
+            format_hook_detail(HookLayer::Ashita4, None, Some("example-retail.ini"), true),
+            "Ashita v4 · example-retail.ini"
+        );
+        assert_eq!(
+            format_missing_hook_warning(false, "default.ini", true),
+            "Ashita boot file 'default.ini' missing"
+        );
+
+        // Custom user/character/server names are masked in Privacy Mode.
+        assert_eq!(
+            format_hook_detail(HookLayer::Windower4, Some("SecretMain"), None, true),
+            "Windower 4 · Profile (hidden)"
+        );
+        assert_eq!(
+            format_hook_detail(HookLayer::Ashita4, None, Some("horizon-main.ini"), true),
+            "Ashita v4 · Custom config (hidden)"
+        );
+        assert_eq!(
+            format_missing_hook_warning(true, "SecretMain", true),
+            "Windower profile 'Profile (hidden)' missing"
+        );
+        assert_eq!(
+            format_missing_hook_warning(false, "horizon-main.ini", true),
+            "Ashita boot file 'Custom config (hidden)' missing"
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn per_account_bg_mute_locks_and_shows_forced_badge_while_global_mute_is_on() {
+        assert_eq!(
+            resolve_bg_mute_checkbox(false, false),
+            BgMuteCheckboxState {
+                checked: false,
+                locked: false,
+                show_forced_badge: false,
+            }
+        );
+        assert_eq!(
+            resolve_bg_mute_checkbox(false, true),
+            BgMuteCheckboxState {
+                checked: true,
+                locked: false,
+                show_forced_badge: false,
+            }
+        );
+        assert_eq!(
+            resolve_bg_mute_checkbox(true, false),
+            BgMuteCheckboxState {
+                checked: true,
+                locked: true,
+                show_forced_badge: true,
+            }
+        );
+        assert_eq!(
+            resolve_bg_mute_checkbox(true, true),
+            BgMuteCheckboxState {
+                checked: true,
+                locked: true,
+                show_forced_badge: true,
+            }
         );
     }
 }

@@ -721,5 +721,89 @@ mod tests {
             match_ffxi_wayland_window_with_title(&single_win, "Main", None, 0).map(|w| w.id),
             Some(71)
         );
+
+        // P1 #15: Hyprland empty workspace `{}` returns `Some(None)` (unfocusing all clients),
+        // invalid JSON returns `None`, and unmapped/hidden clients are excluded.
+        assert_eq!(parse_hyprland_active_address("{}"), Some(None));
+        assert_eq!(
+            parse_hyprland_active_address(r#"{"address":"0x20b","class":"pol.exe"}"#),
+            Some(Some("0x20b".into()))
+        );
+        assert_eq!(parse_hyprland_active_address("not-json"), None);
+        let hypr_filtered = r#"[
+            {"address":"0x111","class":"pol.exe","title":"Visible","mapped":true,"hidden":false,"focusHistoryID":0,"at":[0,0],"size":[1280,720]},
+            {"address":"0x222","class":"pol.exe","title":"Unmapped","mapped":false,"hidden":false,"focusHistoryID":1,"at":[0,0],"size":[1280,720]},
+            {"address":"0x333","class":"pol.exe","title":"Hidden","mapped":true,"hidden":true,"focusHistoryID":2,"at":[0,0],"size":[1280,720]}
+        ]"#;
+        let mut hypr_live = parse_hyprland_clients_json(hypr_filtered, &[], &["Visible"]);
+        assert_eq!(hypr_live.len(), 1);
+        assert!(hypr_live[0].is_focused);
+        // Empty workspace `{}` -> `Some(None)` clears `is_focused`.
+        if let Some(active_opt) = parse_hyprland_active_address("{}") {
+            apply_hyprland_active_address(&mut hypr_live, active_opt.as_deref());
+        }
+        assert!(!hypr_live[0].is_focused);
+
+        // P2 #26: Positional slot fallback never steals a window owned by another known account/live title.
+        let named_only = [WaylandWindowTarget {
+            id: 91,
+            pid: Some(1001),
+            address: None,
+            title: "MainChar".into(),
+            app_id: "steam_app_default".into(),
+            output: Some("DP-1".into()),
+            is_focused: true,
+            is_floating: false,
+            size: Some((1920, 1080)),
+            floating_pos: None,
+        }];
+        assert!(
+            match_ffxi_wayland_window_with_known_titles(
+                &named_only,
+                "AltBox",
+                None,
+                &["AltBox", "MainBox", "MainChar"],
+                0
+            )
+            .is_none(),
+            "slot 0 fallback must not steal a window owned by another known title"
+        );
+        let mixed = [
+            named_only[0].clone(),
+            WaylandWindowTarget {
+                id: 92,
+                pid: Some(1002),
+                address: None,
+                title: "FINAL FANTASY XI".into(),
+                app_id: "pol.exe".into(),
+                output: Some("DP-1".into()),
+                is_focused: false,
+                is_floating: false,
+                size: Some((1920, 1080)),
+                floating_pos: None,
+            },
+        ];
+        assert_eq!(
+            match_ffxi_wayland_window_with_known_titles(
+                &mixed,
+                "AltBox",
+                None,
+                &["AltBox", "MainBox", "MainChar"],
+                0
+            )
+            .map(|w| w.id),
+            Some(92)
+        );
+        assert_eq!(
+            match_ffxi_wayland_window_with_known_titles(
+                &mixed,
+                "AltBox",
+                None,
+                &["MainBox", "MainChar", "AltBox"],
+                1
+            )
+            .map(|w| w.id),
+            Some(92)
+        );
     }
 }

@@ -1,4 +1,4 @@
-use crate::types::{Region, zeroize_byte_slice};
+use crate::types::{Region, zeroize_byte_slice, zeroize_string_in_place};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -58,12 +58,20 @@ pub struct PrivateSessionSpec {
     pub resolved_server_ip: [u8; 4],
     pub local_view_port: u16,
     pub hairpin: bool,
+    /// Ephemeral 128-bit (32 lowercase hex chars) loopback authentication token required by
+    /// `LsbLobbyProxy` (`b"CRVP" || token[0..16]`) before forwarding lobby traffic.
+    #[serde(default)]
+    pub view_proxy_token: Option<String>,
 }
 
 impl PrivateSessionSpec {
-    /// Explicitly scrub `session_hash` in place using volatile zero writes.
+    /// Explicitly scrub `session_hash` and `view_proxy_token` in place using volatile zero writes.
     pub fn zeroize(&mut self) {
         zeroize_byte_slice(&mut self.session_hash);
+        if let Some(ref mut token) = self.view_proxy_token {
+            zeroize_string_in_place(token);
+        }
+        self.view_proxy_token = None;
     }
 }
 
@@ -81,6 +89,10 @@ impl fmt::Debug for PrivateSessionSpec {
             .field("resolved_server_ip", &self.resolved_server_ip)
             .field("local_view_port", &self.local_view_port)
             .field("hairpin", &self.hairpin)
+            .field(
+                "view_proxy_token",
+                &self.view_proxy_token.as_ref().map(|_| "<redacted>"),
+            )
             .finish()
     }
 }
@@ -136,10 +148,23 @@ mod tests {
             resolved_server_ip: [192, 168, 1, 77],
             local_view_port: 51999,
             hairpin: true,
+            view_proxy_token: Some("0123456789abcdef0123456789abcdef".into()),
         };
         let json = serde_json::to_string(&spec).unwrap();
         let decoded: PrivateSessionSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, spec);
+
+        // Legacy JSON without `view_proxy_token` must default cleanly to `None`.
+        let legacy_json = r#"{
+            "account_id": 4242,
+            "session_hash": [16,33,50,67,84,101,118,135,152,169,186,203,220,237,254,15],
+            "resolved_server_ip": [192,168,1,77],
+            "local_view_port": 51999,
+            "hairpin": true
+        }"#;
+        let legacy_decoded: PrivateSessionSpec = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_decoded.view_proxy_token, None);
+        assert_eq!(legacy_decoded.account_id, 4242);
     }
 
     #[test]
@@ -153,6 +178,7 @@ mod tests {
             resolved_server_ip: [10, 0, 0, 8],
             local_view_port: 50123,
             hairpin: false,
+            view_proxy_token: Some("deadbeefcafebabe0123456789abcdef".into()),
         };
         let dbg = format!("{spec:?}");
         assert!(dbg.contains("<redacted>"));
@@ -166,6 +192,10 @@ mod tests {
             );
         }
         assert!(!dbg.to_ascii_lowercase().contains("d3d4d5"));
+        assert!(
+            !dbg.to_ascii_lowercase().contains("deadbeef"),
+            "Debug output leaked view_proxy_token: {dbg}"
+        );
     }
 
     #[test]
@@ -176,9 +206,11 @@ mod tests {
             resolved_server_ip: [127, 0, 0, 1],
             local_view_port: 54001,
             hairpin: true,
+            view_proxy_token: Some("00112233445566778899aabbccddeeff".into()),
         };
         spec.zeroize();
         assert_eq!(spec.session_hash, [0u8; 16]);
+        assert!(spec.view_proxy_token.is_none());
 
         assert!(std::mem::needs_drop::<PrivateSessionSpec>());
         let mut slot = std::mem::MaybeUninit::new(PrivateSessionSpec {
@@ -187,6 +219,7 @@ mod tests {
             resolved_server_ip: [127, 0, 0, 1],
             local_view_port: 54002,
             hairpin: false,
+            view_proxy_token: Some("ffeeddccbbaa99887766554433221100".into()),
         });
         let post_drop_bytes: [u8; 16] = unsafe {
             let ptr = slot.as_mut_ptr();

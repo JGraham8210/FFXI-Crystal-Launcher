@@ -206,14 +206,34 @@ pub fn apply_registration_plan_windows(plan: &RegistrationPlan) -> Result<(), In
     Ok(())
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn is_playonline_com_path(existing: &str, pol_dir: &str, ffxi_dir: &str) -> bool {
+    let low = existing.replace('/', "\\").to_ascii_lowercase();
+    let pol_low = pol_dir
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let ffxi_low = ffxi_dir
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase();
+    let in_dir = |root: &str| {
+        !root.is_empty()
+            && (low == root
+                || (low.starts_with(root) && low.as_bytes().get(root.len()) == Some(&b'\\')))
+    };
+    in_dir(&pol_low)
+        || in_dir(&ffxi_low)
+        || low.contains("\\playonline\\")
+        || low.contains("\\playonlineviewer\\")
+        || low.contains("\\final fantasy xi\\")
+}
+
 #[cfg(target_os = "windows")]
-fn verify_not_hijacking_existing_com_path(
+fn read_win32_reg_sz(
     hkey: windows_sys::Win32::System::Registry::HKEY,
     name_ptr: *const u16,
-    entry_key: &str,
-    pol_dir: &str,
-    ffxi_dir: &str,
-) -> Result<(), InstallerError> {
+) -> Option<String> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{REG_EXPAND_SZ, REG_SZ, RegQueryValueExW};
 
@@ -230,7 +250,7 @@ fn verify_not_hijacking_existing_com_path(
         )
     };
     if rc != ERROR_SUCCESS || sz < 2 || (ty != REG_SZ && ty != REG_EXPAND_SZ) {
-        return Ok(());
+        return None;
     }
     let words = (sz as usize).div_ceil(2).min(4096);
     let mut buf = vec![0u16; words];
@@ -246,7 +266,7 @@ fn verify_not_hijacking_existing_com_path(
         )
     };
     if rc2 != ERROR_SUCCESS {
-        return Ok(());
+        return None;
     }
     let len = (out_sz as usize / 2).min(buf.len());
     let trimmed = buf[..len]
@@ -254,32 +274,123 @@ fn verify_not_hijacking_existing_com_path(
         .position(|&c| c == 0)
         .map_or(&buf[..len], |z| &buf[..z]);
     let existing = String::from_utf16_lossy(trimmed).trim().to_string();
-    if existing.is_empty() {
-        return Ok(());
-    }
-    let low = existing.replace('/', "\\").to_ascii_lowercase();
-    let pol_low = pol_dir
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    let ffxi_low = ffxi_dir
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-    let in_dir = |root: &str| {
-        !root.is_empty()
-            && (low == root
-                || (low.starts_with(root) && low.as_bytes().get(root.len()) == Some(&b'\\')))
+    (!existing.is_empty()).then_some(existing)
+}
+
+#[cfg(target_os = "windows")]
+fn read_hkcr_subkey_default_sz(subkey: &str, wow_flag: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, RegCloseKey, RegOpenKeyExW,
     };
-    if !(in_dir(&pol_low)
-        || in_dir(&ffxi_low)
-        || low.contains("\\playonline\\")
-        || low.contains("\\playonlineviewer\\")
-        || low.contains("\\final fantasy xi\\"))
-    {
+
+    let full = format!("SOFTWARE\\Classes\\{subkey}");
+    let full_w: Vec<u16> = full.encode_utf16().chain(Some(0)).collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            full_w.as_ptr(),
+            0,
+            KEY_QUERY_VALUE | wow_flag,
+            &mut hkey,
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return None;
+    }
+    let val = read_win32_reg_sz(hkey, std::ptr::null());
+    unsafe {
+        RegCloseKey(hkey);
+    }
+    val
+}
+
+#[cfg(target_os = "windows")]
+fn verify_not_hijacking_existing_com_path(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    name_ptr: *const u16,
+    entry_key: &str,
+    pol_dir: &str,
+    ffxi_dir: &str,
+) -> Result<(), InstallerError> {
+    let Some(existing) = read_win32_reg_sz(hkey, name_ptr) else {
+        return Ok(());
+    };
+    if !is_playonline_com_path(&existing, pol_dir, ffxi_dir) {
         return Err(InstallerError::Setup(format!(
             "refused to overwrite existing non-PlayOnline COM target '{existing}' at '{entry_key}'"
         )));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn verify_not_hijacking_existing_clsid_guid(
+    clsid: &str,
+    entry_key: &str,
+    pol_dir: &str,
+    ffxi_dir: &str,
+) -> Result<(), InstallerError> {
+    use windows_sys::Win32::System::Registry::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+    if !super::direct_reg::is_valid_braced_guid(clsid) {
+        return Err(InstallerError::Setup(format!(
+            "refused to overwrite unexpected existing ProgID CLSID '{clsid}' at '{entry_key}'"
+        )));
+    }
+    for wow in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+        for server_sub in ["InprocServer32", "LocalServer32"] {
+            let subkey = format!("CLSID\\{clsid}\\{server_sub}");
+            if let Some(existing_server) = read_hkcr_subkey_default_sz(&subkey, wow)
+                && !is_playonline_com_path(&existing_server, pol_dir, ffxi_dir)
+            {
+                return Err(InstallerError::Setup(format!(
+                    "refused to overwrite existing non-PlayOnline ProgID CLSID '{clsid}' -> '{existing_server}' at '{entry_key}'"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn verify_not_hijacking_existing_progid_clsid(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    name_ptr: *const u16,
+    entry_key: &str,
+    pol_dir: &str,
+    ffxi_dir: &str,
+) -> Result<(), InstallerError> {
+    let Some(existing_clsid) = read_win32_reg_sz(hkey, name_ptr) else {
+        return Ok(());
+    };
+    verify_not_hijacking_existing_clsid_guid(&existing_clsid, entry_key, pol_dir, ffxi_dir)
+}
+
+#[cfg(target_os = "windows")]
+fn verify_not_hijacking_existing_progid_curver(
+    hkey: windows_sys::Win32::System::Registry::HKEY,
+    name_ptr: *const u16,
+    entry_key: &str,
+    pol_dir: &str,
+    ffxi_dir: &str,
+) -> Result<(), InstallerError> {
+    use windows_sys::Win32::System::Registry::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+
+    let Some(existing_curver) = read_win32_reg_sz(hkey, name_ptr) else {
+        return Ok(());
+    };
+    if !super::direct_reg::is_valid_prog_id(&existing_curver) {
+        return Err(InstallerError::Setup(format!(
+            "refused to overwrite existing non-PlayOnline ProgID CurVer '{existing_curver}' at '{entry_key}'"
+        )));
+    }
+    let clsid_subkey = format!("{existing_curver}\\CLSID");
+    for wow in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+        if let Some(clsid) = read_hkcr_subkey_default_sz(&clsid_subkey, wow) {
+            verify_not_hijacking_existing_clsid_guid(&clsid, entry_key, pol_dir, ffxi_dir)?;
+        }
     }
     Ok(())
 }
@@ -377,6 +488,35 @@ fn write_win32_reg_entry(
                     pol_dir,
                     ffxi_dir,
                 )?;
+            } else if low_key.ends_with("\\clsid") {
+                verify_not_hijacking_existing_progid_clsid(
+                    hkey,
+                    name_ptr,
+                    &entry.key,
+                    pol_dir,
+                    ffxi_dir,
+                )?;
+            } else if low_key.ends_with("\\curver") {
+                verify_not_hijacking_existing_progid_curver(
+                    hkey,
+                    name_ptr,
+                    &entry.key,
+                    pol_dir,
+                    ffxi_dir,
+                )?;
+            } else if !low_key.contains('\\') {
+                use windows_sys::Win32::System::Registry::{KEY_WOW64_32KEY, KEY_WOW64_64KEY};
+                let clsid_subkey = format!("{}\\CLSID", entry.key);
+                for wow in [KEY_WOW64_32KEY, KEY_WOW64_64KEY] {
+                    if let Some(existing_clsid) = read_hkcr_subkey_default_sz(&clsid_subkey, wow) {
+                        verify_not_hijacking_existing_clsid_guid(
+                            &existing_clsid,
+                            &entry.key,
+                            pol_dir,
+                            ffxi_dir,
+                        )?;
+                    }
+                }
             }
         }
         let set_rc = match &entry.value {

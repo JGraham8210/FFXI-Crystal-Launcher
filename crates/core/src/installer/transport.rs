@@ -138,6 +138,33 @@ impl RangeTransport {
 
 /// Parse `curl -i` response headers before streaming any range body bytes.
 ///
+/// Validate an HTTP `206 Partial Content` `Content-Range` header against requested `[start, end]`.
+pub(super) fn validate_content_range_header(
+    cr: &str,
+    start: u64,
+    end: u64,
+) -> Result<(), InstallerError> {
+    let trimmed = cr.trim();
+    let expected_prefix = format!("{start}-{end}/");
+    let valid_range = trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
+        && trimmed[6..]
+            .trim_start()
+            .strip_prefix(&expected_prefix)
+            .is_some_and(|total| {
+                let t = total.trim();
+                t == "*" || t.parse::<u64>().is_ok_and(|sz| sz > end)
+            });
+    if !valid_range {
+        return Err(InstallerError::Network(format!(
+            "unexpected Content-Range '{cr}' for range {start}-{end}"
+        )));
+    }
+    Ok(())
+}
+
 /// Validates every intermediate redirect `Location` against `policy` and verifies the final
 /// response status is HTTP `206` (and that any `Content-Range` matches `start-end`), skipping
 /// `1xx` interim responses and HTTPS proxy `200 Connection established` tunnel headers.
@@ -237,18 +264,7 @@ pub(super) fn parse_curl_range_response_headers<R: std::io::BufRead>(
             )));
         }
         if let Some(cr) = content_range {
-            let trimmed = cr.trim();
-            let expected_prefix = format!("{start}-{end}/");
-            let valid_range = trimmed
-                .as_bytes()
-                .get(..6)
-                .is_some_and(|p| p.eq_ignore_ascii_case(b"bytes "))
-                && trimmed[6..].trim_start().starts_with(&expected_prefix);
-            if !valid_range {
-                return Err(InstallerError::Network(format!(
-                    "unexpected Content-Range '{cr}' for range {start}-{end}"
-                )));
-            }
+            validate_content_range_header(&cr, start, end)?;
         }
         return Ok(status);
     }
@@ -504,8 +520,9 @@ enum WinHttpEvent<'a> {
 #[cfg(windows)]
 pub(super) struct RangeTransport {
     user_agent: String,
-    session: Option<WinHttpHandle>,
+    // Declared BEFORE `session` so child connection handles close before the parent session handle.
     conns: std::collections::HashMap<(String, u16), WinHttpHandle>,
+    session: Option<WinHttpHandle>,
 }
 
 #[cfg(windows)]
@@ -515,8 +532,8 @@ impl RangeTransport {
         let session = winhttp_open_session(&ua).ok();
         Self {
             user_agent: ua,
-            session,
             conns: std::collections::HashMap::new(),
+            session,
         }
     }
 
@@ -660,6 +677,7 @@ where
         &req,
         policy,
         Some(&range_hdr),
+        Some((start, end)),
         expected_span,
         cancel,
         abort_flag,
@@ -671,6 +689,8 @@ where
             WinHttpEvent::Chunk(chunk) => on_chunk(chunk),
         },
     );
+    // Close the child WinHTTP request handle BEFORE potentially closing its parent connection handle.
+    drop(req);
     if res.is_err() || abort_flag.load(Ordering::Acquire) {
         transport.reset_connection(&host, port);
     }
@@ -678,10 +698,15 @@ where
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "WinHTTP streaming executor forwards trust policy, optional byte range validation, and cancel flags"
+)]
 fn winhttp_execute_request_with_status<F>(
     req: &WinHttpHandle,
     policy: UrlTrustPolicy,
     extra_headers: Option<&str>,
+    expected_range: Option<(u64, u64)>,
     max_body_bytes: u64,
     cancel: &AtomicBool,
     abort_flag: &AtomicBool,
@@ -691,7 +716,8 @@ where
     F: FnMut(WinHttpEvent<'_>) -> Result<(), InstallerError>,
 {
     use windows_sys::Win32::Networking::WinHttp::{
-        WinHttpQueryDataAvailable, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+        WINHTTP_QUERY_CONTENT_RANGE, WinHttpQueryDataAvailable, WinHttpReadData,
+        WinHttpReceiveResponse, WinHttpSendRequest,
     };
 
     let w_hdrs = extra_headers.map(crate::util::wide_nul);
@@ -729,6 +755,18 @@ where
         } else {
             None
         };
+        if code == 206
+            && let Some((range_start, range_end)) = expected_range
+        {
+            let cr = winhttp_query_header_string(req.0, WINHTTP_QUERY_CONTENT_RANGE).ok_or_else(
+                || {
+                    InstallerError::Network(format!(
+                        "WinHTTP 206 response missing Content-Range for range {range_start}-{range_end}"
+                    ))
+                },
+            )?;
+            validate_content_range_header(&cr, range_start, range_end)?;
+        }
         on_event(WinHttpEvent::Status(code))?;
 
         let mut buf = vec![0u8; IO_BUF_BYTES];

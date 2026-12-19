@@ -242,10 +242,44 @@ pub fn init_hook_context(gfx: Arc<GfxRuntimeState>, block_unfocused_pad: bool) -
     ctx
 }
 
-/// Latch controller buttons consumed by a global launcher hotkey across all XInput slots.
+/// Latch controller buttons and triggers (`0..=17`, including `PAD_LT`/`PAD_RT`) consumed by a
+/// global launcher hotkey across all XInput slots.
 pub fn consume_pad_buttons(mask: u32) {
     if let Some(ctx) = HOOK_CTX.get() {
-        ctx.pad_filter.consume_all_slots((mask & 0xFFFF) as u16);
+        ctx.pad_filter.consume_all_slots(mask);
+    }
+}
+
+/// Update unfocused gamepad blocking live on the active host hook context and virtual registry.
+pub fn set_block_unfocused_pad(enabled: bool) {
+    if let Some(ctx) = HOOK_CTX.get() {
+        ctx.block_unfocused_pad.store(enabled, Ordering::Relaxed);
+    }
+    crate::regvirt::apply_block_unfocused_pad_policy(enabled);
+}
+
+/// Return `true` when this host process is focused for controller input filtering:
+/// - On native Windows (`!is_running_under_wine()`), checks live OS foreground process ownership
+///   (`GetForegroundWindow()` + `GetWindowThreadProcessId == GetCurrentProcessId()`), eliminating
+///   1600 ms `summon_grace` bleed and D3D8 frame-poll lag.
+/// - Under Wine/Wayland, retains `ctx.gfx.eco.is_focused()`.
+#[cfg(all(windows, target_arch = "x86"))]
+pub(crate) fn is_pad_input_focused(ctx: &HostHookContext) -> bool {
+    if !crate::win32_util::win::is_running_under_wine() {
+        unsafe {
+            use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                GetForegroundWindow, GetWindowThreadProcessId,
+            };
+            let fg = GetForegroundWindow();
+            if fg.is_null() {
+                return false;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(fg, &mut pid) != 0 && pid == GetCurrentProcessId()
+        }
+    } else {
+        ctx.gfx.eco.is_focused()
     }
 }
 
@@ -278,7 +312,8 @@ where
     gfx.set_anisotropic_filtering(spec.anisotropic_filtering);
     gfx.set_ultrawide_aspect(spec.ultrawide_aspect);
     crate::dsound_proxy::set_zero_dsp_mute(spec.zero_dsp_mute);
-    crate::crash::configure_minidumps(spec.crash_minidumps, spec.crash_dir.as_deref());
+    // Minidumps stay disarmed during PlayOnline login and are armed strictly after auth finishes
+    // and credentials have been dropped/zeroized (see `com_session::run_session_loop`).
     gfx.set_desired_window_pos(spec.virtual_config.window_pos);
     gfx.set_desired_window_size(spec.virtual_config.window_size);
     let effective_keep_signed_in = spec.keep_signed_in && !spec.target.is_private();
@@ -287,6 +322,7 @@ where
     *windower_attached |= spec.hook == HookLayer::Windower4;
 
     init_virtual_registry(region, &spec.virtual_config);
+    crate::regvirt::apply_block_unfocused_pad_policy(spec.block_unfocused_pad);
     let _ctx = init_hook_context(gfx.clone(), spec.block_unfocused_pad);
 
     let skip_pad_enum = pad_config_disabled(&spec.virtual_config);
@@ -300,13 +336,14 @@ where
         LogLevel::Info,
         "host",
         format!(
-            "Launching '{}' ({}, {}, wrapper={}, {:?}, pool={}, fps={}, af={}, uw={}, zdsp={}, dumps={}, start_now={}, keep_signed_in={}, skip_pad_enum={})",
+            "Launching '{}' ({}, {}, wrapper={}, {:?}, pool={}, low_va={}, fps={}, af={}, uw={}, zdsp={}, dumps={}, start_now={}, keep_signed_in={}, skip_pad_enum={})",
             spec.display_name,
             spec.target.short_name(),
             spec.hook.label(),
             spec.wrapper.label(),
             effective_eco,
             spec.asset_pool.short_label(),
+            spec.low_va_compat,
             spec.native_fps.short_label(),
             spec.anisotropic_filtering.label(),
             spec.ultrawide_aspect,
@@ -448,6 +485,7 @@ where
             windower_attached,
             &mut callbacks.emit_log,
         );
+        crate::crash::configure_minidumps(spec.crash_minidumps, spec.crash_dir.as_deref());
         let ffxi_dll = Path::new(&spec.virtual_config.ffxi_dir).join("FFXi.dll");
         if !ffxi_dll.exists() {
             (callbacks.emit_log)(
@@ -652,6 +690,7 @@ mod tests {
             eco: EcoMode::Full,
             eco_policy: Default::default(),
             asset_pool: Default::default(),
+            low_va_compat: false,
             native_fps: Default::default(),
             anisotropic_filtering: Default::default(),
             ultrawide_aspect: false,
@@ -680,6 +719,9 @@ mod tests {
         // Switching to Vanilla on a Keep-Signed-In relaunch must keep `windower_attached == true`
         // because `Hook.dll` stays mapped in the process until exit.
         spec.hook = HookLayer::Vanilla;
+        spec.crash_minidumps = true;
+        spec.crash_dir = Some(r"C:\Crystal\crashes".into());
+        crate::crash::configure_minidumps(false, None);
         apply_spec_runtime(
             &spec,
             &gfx,
@@ -688,5 +730,28 @@ mod tests {
             &mut |_, _, _| {},
         );
         assert!(windower_attached);
+        assert!(
+            !crate::crash::is_minidumps_enabled(),
+            "apply_spec_runtime must keep crash minidumps disarmed until PlayOnline login completes"
+        );
+    }
+
+    #[test]
+    fn consume_pad_buttons_preserves_lt_rt_trigger_bits_on_hook_context() {
+        let eco = Arc::new(crate::eco::EcoController::new());
+        let gfx = Arc::new(GfxRuntimeState::new(eco));
+        let ctx = init_hook_context(gfx, false);
+
+        consume_pad_buttons(crate::input::PAD_LT_BIT | crate::input::PAD_RT_BIT | 0x0200);
+        assert_eq!(
+            ctx.pad_filter.filter_xinput_gamepad(0, 0x0200, 220, 210, false),
+            (0, 0, 0)
+        );
+        // Releasing triggers + button clears latch cleanly for subsequent tests/reads.
+        assert_eq!(ctx.pad_filter.filter_xinput_gamepad(0, 0, 0, 0, false), (0, 0, 0));
+        assert_eq!(
+            ctx.pad_filter.filter_xinput_gamepad(0, 0x0200, 220, 210, false),
+            (0x0200, 220, 210)
+        );
     }
 }

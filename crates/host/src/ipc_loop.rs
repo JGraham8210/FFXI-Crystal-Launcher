@@ -10,8 +10,9 @@ use crate::eco::EcoController;
 use crate::sibling_spawn::{spawn_sibling_process, SecretEnvList};
 use crate::{com, dsound_proxy, polcore_bridge, runtime};
 use crystal_ipc::{
-    accept_server_handshake, read_frame, write_frame, zeroize_byte_slice, zeroize_string_in_place,
-    HostCommand, HostEvent, LogLevel, RuntimeStage,
+    accept_server_handshake, encode_token_hex, fill_os_random, read_frame, write_frame,
+    zeroize_byte_slice, zeroize_string_in_place, HostCommand, HostEvent, LogLevel, RuntimeStage,
+    WireError,
 };
 use std::io::Write;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -225,6 +226,115 @@ pub fn try_send_event(writer: &Arc<Mutex<Option<TcpStream>>>, event: &HostEvent)
     }
 }
 
+/// Heap-stored 256-bit reattach token kept strictly off thread stacks and scrubbed before
+/// `MiniDumpWriteDump` captures process memory.
+struct SecretToken32 {
+    bytes: Box<[u8; 32]>,
+    scrubbed: bool,
+}
+
+impl SecretToken32 {
+    fn generate_os_random() -> std::io::Result<Self> {
+        let mut bytes = Box::new([0u8; 32]);
+        if let Err(err) = fill_os_random(&mut *bytes) {
+            zeroize_byte_slice(&mut *bytes);
+            return Err(err);
+        }
+        Ok(Self {
+            bytes,
+            scrubbed: false,
+        })
+    }
+
+    fn to_hex_ephemeral(&self) -> Option<String> {
+        (!self.scrubbed).then(|| encode_token_hex(&self.bytes))
+    }
+
+    fn accept_handshake(&self, stream: &mut TcpStream) -> Result<(), WireError> {
+        if self.scrubbed {
+            return Err(WireError::Unauthorized);
+        }
+        accept_server_handshake(stream, &self.bytes)
+    }
+
+    fn zeroize_in_place(&mut self) {
+        zeroize_byte_slice(&mut *self.bytes);
+        self.scrubbed = true;
+    }
+}
+
+impl Drop for SecretToken32 {
+    fn drop(&mut self) {
+        self.zeroize_in_place();
+    }
+}
+
+static REATTACH_TOKEN_STORE: Mutex<Option<SecretToken32>> = Mutex::new(None);
+
+/// Generate and store a fresh 256-bit reattach token on the heap (off all thread stacks).
+pub fn init_reattach_token() -> bool {
+    let generated = SecretToken32::generate_os_random().ok();
+    let ok = generated.is_some();
+    if let Ok(mut guard) = REATTACH_TOKEN_STORE.lock() {
+        *guard = generated;
+    }
+    ok
+}
+
+/// True when an active, unscrubbed reattach token is stored.
+pub fn has_reattach_token() -> bool {
+    REATTACH_TOKEN_STORE
+        .lock()
+        .ok()
+        .is_some_and(|guard| guard.as_ref().is_some_and(|t| !t.scrubbed))
+}
+
+/// Drop and volatile-zeroize the stored reattach token on clean shutdown.
+pub fn clear_reattach_token() {
+    if let Ok(mut guard) = REATTACH_TOKEN_STORE.lock() {
+        *guard = None;
+    }
+}
+
+/// Non-blocking, zero-allocation crash pre-dump scrubber registered with `crash.rs` to wipe
+/// the heap reattach token strictly before `MiniDumpWriteDump` runs.
+pub fn scrub_reattach_token_for_crash() {
+    if let Ok(mut guard) = REATTACH_TOKEN_STORE.try_lock()
+        && let Some(ref mut tok) = *guard
+    {
+        tok.zeroize_in_place();
+    }
+}
+
+fn accept_reattach_handshake(stream: &mut TcpStream) -> Result<(), WireError> {
+    let guard = REATTACH_TOKEN_STORE
+        .lock()
+        .map_err(|_| WireError::Unauthorized)?;
+    let Some(ref tok) = *guard else {
+        return Err(WireError::Unauthorized);
+    };
+    tok.accept_handshake(stream)
+}
+
+/// Derive the 64-hex `reattach_token` ephemerally, transmit `HostEvent::Hello`, and immediately
+/// volatile-zeroize the hex string in place.
+pub fn send_hello_with_ephemeral_token(
+    writer: &Arc<Mutex<Option<TcpStream>>>,
+    wine_version: Option<String>,
+    reattach_port: Option<u16>,
+    start_time: u64,
+) {
+    let token_hex = reattach_port.and_then(|_| {
+        REATTACH_TOKEN_STORE
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(SecretToken32::to_hex_ephemeral))
+    });
+    let mut ev = make_hello_event(wine_version, reattach_port, token_hex, start_time);
+    send_event(writer, &ev);
+    ev.zeroize_secrets();
+}
+
 pub fn make_hello_event(
     wine_version: Option<String>,
     reattach_port: Option<u16>,
@@ -315,8 +425,6 @@ pub struct IpcRxContext {
     pub reader: TcpStream,
     pub reattach_listener: Option<TcpListener>,
     pub reattach_port: Option<u16>,
-    pub reattach_token: [u8; 32],
-    pub reattach_token_hex: Option<String>,
     pub start_time: u64,
     pub wine_version: Option<String>,
     pub eco: Arc<EcoController>,
@@ -387,8 +495,10 @@ fn initiate_graceful_stop(
 
 fn take_launch_spec(spec: &mut crystal_ipc::LaunchSpec) -> crystal_ipc::LaunchSpec {
     let auth = spec.retail_auth.take();
+    let private_session = spec.private_session.take();
     let mut cloned = spec.clone();
     cloned.retail_auth = auth;
+    cloned.private_session = private_session;
     cloned
 }
 
@@ -540,6 +650,9 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                             dsound_proxy::notify_audio_state_changed();
                             emit_telemetry_if_hwnd(&ctx.writer, &ctx.gfx);
                         }
+                        HostCommand::SetBlockUnfocusedPad { enabled } => {
+                            com::set_block_unfocused_pad(*enabled);
+                        }
                         HostCommand::SetExternalFocus { focused } => {
                             ctx.eco.set_external_focus(*focused);
                             dsound_proxy::notify_audio_state_changed();
@@ -625,7 +738,7 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                 if explicit_stop
                     || ctx.shutdown_requested.load(Ordering::Acquire)
                     || !live_or_idle
-                    || ctx.reattach_token_hex.is_none()
+                    || !has_reattach_token()
                 {
                     break;
                 }
@@ -651,7 +764,7 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                             let _ = s.set_nodelay(true);
                             let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
                             let _ = s.set_write_timeout(Some(Duration::from_millis(500)));
-                            if accept_server_handshake(&mut s, &ctx.reattach_token).is_ok() {
+                            if accept_reattach_handshake(&mut s).is_ok() {
                                 let _ = s.set_read_timeout(None);
                                 let _ = s.set_write_timeout(None);
                                 break Some(s);
@@ -676,14 +789,11 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                 if let Ok(mut g) = ctx.writer.lock() {
                     *g = Some(stream);
                 }
-                send_event(
+                send_hello_with_ephemeral_token(
                     &ctx.writer,
-                    &make_hello_event(
-                        ctx.wine_version.clone(),
-                        ctx.reattach_port,
-                        ctx.reattach_token_hex.clone(),
-                        ctx.start_time,
-                    ),
+                    ctx.wine_version.clone(),
+                    ctx.reattach_port,
+                    ctx.start_time,
                 );
                 let snap = ctx.gfx.snapshot_telemetry();
                 let stage = reattach_runtime_stage(
@@ -700,7 +810,7 @@ pub fn spawn_ipc_rx_thread(mut ctx: IpcRxContext) -> std::io::Result<()> {
                 ctx.reader = new_reader;
             }
 
-            zeroize_byte_slice(&mut ctx.reattach_token);
+            clear_reattach_token();
             crate::crash::set_shutdown_teardown(true);
             ctx.shutdown_requested.store(true, Ordering::Release);
             ctx.eco.wake_pacer();
@@ -983,5 +1093,60 @@ mod tests {
             Some(HostEvent::Stage(RuntimeStage::Exited { code: 0 }))
         ));
         assert!(eof.is_none());
+    }
+
+    #[test]
+    fn reattach_token_store_sends_ephemeral_hello_and_scrubs_before_minidump() {
+        use crystal_ipc::{decode_token_hex, write_client_handshake};
+
+        assert!(init_reattach_token());
+        assert!(has_reattach_token());
+
+        // Verify ephemeral Hello transmission yields a valid 64-hex token matching the heap store.
+        let hello_listener = TcpListener::bind("127.0.0.1:0").expect("bind hello");
+        let hello_addr = hello_listener.local_addr().expect("hello addr");
+        let hello_srv = std::thread::spawn(move || {
+            let (mut s, _) = hello_listener.accept().expect("accept hello");
+            read_frame::<_, HostEvent>(&mut s).expect("read hello")
+        });
+        let hello_stream = TcpStream::connect(hello_addr).expect("connect hello");
+        let writer = Arc::new(Mutex::new(Some(hello_stream)));
+        send_hello_with_ephemeral_token(&writer, None, Some(54321), 999);
+        let hello = hello_srv.join().expect("hello join");
+        let token_hex = match hello {
+            Some(HostEvent::Hello {
+                reattach_port: Some(54321),
+                reattach_token: Some(ref hex),
+                ..
+            }) => hex.clone(),
+            other => panic!("unexpected hello event: {other:?}"),
+        };
+        let decoded = decode_token_hex(&token_hex).expect("valid 64-hex reattach token");
+        assert_ne!(decoded, [0u8; 32]);
+
+        // Verify reattach handshake succeeds directly from heap store.
+        let hs_listener = TcpListener::bind("127.0.0.1:0").expect("bind hs");
+        let hs_addr = hs_listener.local_addr().expect("hs addr");
+        let hs_srv = std::thread::spawn(move || {
+            let (mut s, _) = hs_listener.accept().expect("accept hs");
+            accept_reattach_handshake(&mut s)
+        });
+        let mut hs_cli = TcpStream::connect(hs_addr).expect("connect hs");
+        write_client_handshake(&mut hs_cli, &decoded).expect("client handshake");
+        hs_srv.join().expect("hs join").expect("server handshake");
+
+        // Registering and triggering crash pre-dump scrubbers must wipe the heap token to all zeroes.
+        crate::crash::register_pre_dump_scrubber(scrub_reattach_token_for_crash);
+        crate::crash::run_pre_dump_scrubbers();
+        assert!(!has_reattach_token());
+        {
+            let guard = REATTACH_TOKEN_STORE.lock().expect("lock store");
+            let tok = guard.as_ref().expect("slot still allocated without heap free");
+            assert_eq!(*tok.bytes, [0u8; 32]);
+            assert!(tok.scrubbed);
+            assert!(tok.to_hex_ephemeral().is_none());
+        }
+        clear_reattach_token();
+        assert!(!has_reattach_token());
     }
 }

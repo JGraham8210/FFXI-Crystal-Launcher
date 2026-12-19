@@ -60,8 +60,15 @@ impl LogRing {
         {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
+            #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+            const LINUX_O_NOFOLLOW: i32 = 0o100_000;
+            #[cfg(all(
+                target_os = "linux",
+                not(any(target_arch = "aarch64", target_arch = "arm"))
+            ))]
+            const LINUX_O_NOFOLLOW: i32 = 0o400_000;
             #[cfg(target_os = "linux")]
-            opts.custom_flags(0o400_000); // O_NOFOLLOW
+            opts.custom_flags(LINUX_O_NOFOLLOW);
         }
         if let Ok(f) = opts.open(path) {
             #[cfg(unix)]
@@ -182,6 +189,7 @@ pub fn sanitize_log_text(raw: &str, sensitive_tokens: &[String]) -> String {
     for tok in &owned {
         text = replace_ascii_case_insensitive(&text, tok, "[redacted]");
     }
+    text = scrub_arbitrary_user_paths(&text);
     scrub_structured_secrets(&text)
 }
 
@@ -216,9 +224,83 @@ fn push_username_path_variants(owned: &mut Vec<String>, user: &str) {
         "C:\\users\\",
         "C:/users/",
         "\\Users\\",
+        "\\home\\",
     ] {
         owned.push(format!("{prefix}{u}"));
     }
+}
+
+fn scrub_known_user_dir_prefix(s: &str, prefix: &str, sep: char) -> String {
+    let p_low = prefix.to_ascii_lowercase();
+    let mut current = s.to_string();
+    loop {
+        let c_low = current.to_ascii_lowercase();
+        let mut replaced = false;
+        let mut search_from = 0usize;
+        while let Some(rel) = c_low[search_from..].find(&p_low) {
+            let start = search_from + rel;
+            let user_start = start + prefix.len();
+            if !current.is_char_boundary(start) || !current.is_char_boundary(user_start) {
+                search_from = user_start.min(current.len());
+                continue;
+            }
+            let rest = &current[user_start..];
+            if rest.starts_with("[redacted]") {
+                search_from = user_start + "[redacted]".len();
+                if search_from >= current.len() {
+                    break;
+                }
+                continue;
+            }
+            let seg_len = rest
+                .find([sep, '/', '\\', ' ', '\t', '\r', '\n', '"', '\'', ')', ']', ',', ';'])
+                .unwrap_or(rest.len());
+            let seg = &rest[..seg_len];
+            if !seg.is_empty()
+                && !seg.eq_ignore_ascii_case("Public")
+                && !seg.eq_ignore_ascii_case("Default")
+                && !seg.eq_ignore_ascii_case("All Users")
+                && !seg.eq_ignore_ascii_case("Default User")
+            {
+                let mut next = String::with_capacity(current.len());
+                next.push_str(&current[..user_start]);
+                next.push_str("[redacted]");
+                next.push_str(&rest[seg_len..]);
+                current = next;
+                replaced = true;
+                break;
+            }
+            let advance = if seg_len > 0 {
+                seg_len
+            } else {
+                rest.chars().next().map(char::len_utf8).unwrap_or(1)
+            };
+            search_from = user_start + advance;
+            if search_from >= current.len() {
+                break;
+            }
+        }
+        if !replaced {
+            break;
+        }
+    }
+    current
+}
+
+fn scrub_arbitrary_user_paths(input: &str) -> String {
+    let mut out = input.to_string();
+    for (prefix, sep) in [
+        ("/home/", '/'),
+        ("/Users/", '/'),
+        ("/run/media/", '/'),
+        ("/media/", '/'),
+        ("\\Users\\", '\\'),
+        ("\\home\\", '\\'),
+        (":/Users/", '/'),
+    ] {
+        out = scrub_known_user_dir_prefix(&out, prefix, sep);
+    }
+    out
 }
 
 fn scrub_structured_secrets(input: &str) -> String {
@@ -422,10 +504,32 @@ mod tests {
 
     #[test]
     fn sanitize_log_text_scrubs_structured_secrets_and_cross_drive_user_paths() {
-        let raw = "cmd --password=MySuperSecret otpauth://totp/SQEX?secret=JBSWY3DPEHPK3PXP path=C:\\users\\alice\\Games";
+        let raw = "cmd --password=MySuperSecret otpauth://totp/SQEX?secret=JBSWY3DPEHPK3PXP path=C:\\users\\alice\\Games unix=/home/Bob/FFXI mac=/Users/Carol/Docs wine=Z:\\home\\Dave\\Games [C:\\Users\\Eva]";
         let scrubbed = sanitize_log_text(raw, &["TokHexSecret123".into()]);
         assert!(!scrubbed.contains("MySuperSecret"));
         assert!(!scrubbed.contains("JBSWY3DPEHPK3PXP"));
         assert!(scrubbed.contains("otpauth://[redacted]"));
+        assert!(!scrubbed.contains("alice"), "Windows user path leaked: {scrubbed}");
+        assert!(!scrubbed.contains("Bob"), "/home user path leaked: {scrubbed}");
+        assert!(!scrubbed.contains("Carol"), "/Users user path leaked: {scrubbed}");
+        assert!(!scrubbed.contains("Dave"), "Wine Z:\\home user path leaked: {scrubbed}");
+        assert!(!scrubbed.contains("Eva"), "Bracketed user path leaked: {scrubbed}");
+        assert!(scrubbed.contains("Games"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn log_ring_with_file_refuses_to_follow_symlink_via_o_nofollow() {
+        let dir = crate::util::TestDir::new("log-nofollow");
+        let victim = dir.join("victim.txt");
+        let link = dir.join("crystal.log");
+        std::fs::write(&victim, "DO_NOT_OVERWRITE").unwrap();
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let ring = LogRing::with_file(32, &link);
+        ring.error("test", "should not overwrite symlink target");
+        drop(ring);
+
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "DO_NOT_OVERWRITE");
     }
 }

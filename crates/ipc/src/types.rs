@@ -95,6 +95,8 @@ pub enum AssetPoolSize {
     /// Untouched retail allocator (192 MiB Class-0 asset pool, zero `.text` writes).
     #[default]
     Stock,
+    /// 384 MiB Class-0 asset pool (fits comfortably below 2 GiB alongside 32-bit external tools).
+    Mb384,
     /// 512 MiB Class-0 asset pool (good balance for HD packs across multiple boxes).
     Mb512,
     /// 1 GiB (1024 MiB) Class-0 asset pool (recommended for large HD texture packs and XIris).
@@ -102,12 +104,13 @@ pub enum AssetPoolSize {
 }
 
 impl AssetPoolSize {
-    pub const ALL: [Self; 3] = [Self::Stock, Self::Mb512, Self::Gb1];
+    pub const ALL: [Self; 4] = [Self::Stock, Self::Mb384, Self::Mb512, Self::Gb1];
 
     /// Target Class-0 asset pool size in MiB.
     pub const fn target_mib(self) -> u32 {
         match self {
             Self::Stock => 192,
+            Self::Mb384 => 384,
             Self::Mb512 => 512,
             Self::Gb1 => 1024,
         }
@@ -126,6 +129,7 @@ impl AssetPoolSize {
     pub const fn label(self) -> &'static str {
         match self {
             Self::Stock => "Stock (192 MiB)",
+            Self::Mb384 => "384 MiB",
             Self::Mb512 => "512 MiB",
             Self::Gb1 => "1 GiB",
         }
@@ -134,13 +138,14 @@ impl AssetPoolSize {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Stock => "192 MiB",
+            Self::Mb384 => "384 MiB",
             Self::Mb512 => "512 MiB",
             Self::Gb1 => "1 GiB",
         }
     }
 }
 
-/// Native 60 FPS frame-rate divisor and zero-spin frame-pacing mode applied inside `crystal-host`.
+/// Native frame-rate divisor and zero-spin frame-pacing mode applied inside `crystal-host`.
 ///
 /// Defaults to `Off` so stock 30 FPS timing or Windower/Ashita FPS plugins remain untouched.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -149,6 +154,8 @@ pub enum NativeFpsMode {
     /// Leave `FFXiMain.dll` frame-rate divisor untouched (stock 30 FPS or controlled by addons).
     #[default]
     Off,
+    /// Enforce 30 FPS game tick (`FrameRateDivisor = 2`) with zero-spin pacing.
+    Fps30,
     /// Run gameplay at 60 FPS and automatically drop to 30 FPS during cutscenes/events.
     Fps60SafeCutscenes,
     /// Run at 60 FPS everywhere, including cutscenes.
@@ -156,7 +163,12 @@ pub enum NativeFpsMode {
 }
 
 impl NativeFpsMode {
-    pub const ALL: [Self; 3] = [Self::Off, Self::Fps60SafeCutscenes, Self::Fps60All];
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Fps30,
+        Self::Fps60SafeCutscenes,
+        Self::Fps60All,
+    ];
 
     /// True when `crystal-host` actively manages `FFXiMain`'s frame-rate divisor.
     pub const fn is_enabled(self) -> bool {
@@ -165,7 +177,8 @@ impl NativeFpsMode {
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Off => "Off (Stock)",
+            Self::Off => "Off (Stock / Addon)",
+            Self::Fps30 => "30 FPS",
             Self::Fps60SafeCutscenes => "60 FPS (Safe Cutscenes)",
             Self::Fps60All => "60 FPS (Always)",
         }
@@ -174,6 +187,7 @@ impl NativeFpsMode {
     pub const fn short_label(self) -> &'static str {
         match self {
             Self::Off => "Off",
+            Self::Fps30 => "30 FPS",
             Self::Fps60SafeCutscenes => "60 Safe",
             Self::Fps60All => "60 All",
         }
@@ -502,9 +516,13 @@ pub struct LaunchSpec {
     /// Shared frame-pacing, 0-GPU redraw, cutscene/zone smart caps, hover-peek, and memory policy.
     #[serde(default)]
     pub eco_policy: EcoPolicy,
-    /// FFXI internal Class-0 asset-pool arena size (`Stock` = untouched 192 MiB, `Mb512` = 512 MiB, `Gb1` = 1024 MiB).
+    /// FFXI internal Class-0 asset-pool arena size (`Stock` = 192 MiB, `Mb384`, `Mb512`, `Gb1`).
     #[serde(default)]
     pub asset_pool: AssetPoolSize,
+    /// Reserve virtual address space `>= 0x7FFF_0000` (zero RAM cost) so all process allocations
+    /// remain below `0x8000_0000` for signed-32-bit external tools (LesserEvil, Alexandria, etc.).
+    #[serde(default)]
+    pub low_va_compat: bool,
     /// Native 60 FPS frame-rate divisor and zero-spin pacing mode (`Off` leaves stock / addon FPS untouched).
     #[serde(default)]
     pub native_fps: NativeFpsMode,
@@ -577,6 +595,9 @@ mod tests {
         assert_eq!(AssetPoolSize::Stock.target_mib(), 192);
         assert_eq!(AssetPoolSize::Stock.expected_arena_bytes(), 201_326_464);
         assert!(!AssetPoolSize::Stock.is_extended());
+        assert_eq!(AssetPoolSize::Mb384.target_mib(), 384);
+        assert_eq!(AssetPoolSize::Mb384.expected_arena_bytes(), 402_653_056);
+        assert!(AssetPoolSize::Mb384.is_extended());
         assert_eq!(AssetPoolSize::Mb512.target_mib(), 512);
         assert_eq!(AssetPoolSize::Mb512.expected_arena_bytes(), 536_870_784);
         assert!(AssetPoolSize::Mb512.is_extended());
@@ -592,15 +613,19 @@ mod tests {
             NativeFpsMode::ALL,
             [
                 NativeFpsMode::Off,
+                NativeFpsMode::Fps30,
                 NativeFpsMode::Fps60SafeCutscenes,
                 NativeFpsMode::Fps60All,
             ]
         );
         assert!(!NativeFpsMode::Off.is_enabled());
+        assert!(NativeFpsMode::Fps30.is_enabled());
         assert!(NativeFpsMode::Fps60SafeCutscenes.is_enabled());
         assert!(NativeFpsMode::Fps60All.is_enabled());
-        assert_eq!(NativeFpsMode::Off.label(), "Off (Stock)");
+        assert_eq!(NativeFpsMode::Off.label(), "Off (Stock / Addon)");
         assert_eq!(NativeFpsMode::Off.short_label(), "Off");
+        assert_eq!(NativeFpsMode::Fps30.label(), "30 FPS");
+        assert_eq!(NativeFpsMode::Fps30.short_label(), "30 FPS");
         assert_eq!(
             NativeFpsMode::Fps60SafeCutscenes.label(),
             "60 FPS (Safe Cutscenes)"
@@ -684,6 +709,7 @@ mod tests {
             resolved_server_ip: [203, 0, 113, 10],
             local_view_port: 54901,
             hairpin: true,
+            view_proxy_token: Some("11223344556677889900aabbccddeeff".into()),
         });
         let encoded = serde_json::to_string(&spec).unwrap();
         let mut decoded: LaunchSpec = serde_json::from_str(&encoded).unwrap();
@@ -693,6 +719,14 @@ mod tests {
         assert_eq!(
             decoded.private_session.as_ref().unwrap().session_hash,
             [0u8; 16]
+        );
+        assert!(
+            decoded
+                .private_session
+                .as_ref()
+                .unwrap()
+                .view_proxy_token
+                .is_none()
         );
     }
 }

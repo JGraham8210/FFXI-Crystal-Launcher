@@ -59,8 +59,8 @@ impl PadPreset {
 
     pub const fn pad_mode_string(self) -> &'static str {
         match self {
-            Self::XInputDefault => "1,1,1,1,1,1",
-            Self::SteamDeck => "1,0,1,1,1,1",
+            Self::XInputDefault => "1,1,1,1,0,1",
+            Self::SteamDeck => "1,0,1,1,0,1",
             Self::Disabled => "0,0,0,0,0,0",
         }
     }
@@ -92,6 +92,31 @@ pub enum AccountSelectionFilter {
     Ready,
     SignedIn,
     NotSignedIn,
+}
+
+/// Scope for bulk Copy / Apply-to-All settings operations across accounts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopySettingsScope {
+    Graphics,
+    Sound,
+    Controller,
+    All,
+}
+
+/// Cached per-account diagnostics flagging external or cross-setting overrides (zero disk I/O in `snapshot()`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AccountOverrideDiagnostics {
+    pub windower_overrides_res: Option<(u32, u32, String)>,
+    pub windower_overrides_mode: Option<(String, String)>,
+    pub windower_controls_menu_scale: Option<(f32, String)>,
+    pub dgvoodoo_forced_resolution: Option<String>,
+    pub saved_window_size_override: Option<(u32, u32)>,
+    pub xiris_bypasses_crystal_gfx: bool,
+    pub native_fps_clamps_fg_cap: bool,
+    pub global_mute_forces_bg_mute: bool,
+    pub custom_graphics_override_count: usize,
+    pub custom_sound_override_count: usize,
+    pub overridden_dword_keys: Vec<String>,
 }
 
 /// Latest LandSandBoat private-server account or trust operation status.
@@ -251,6 +276,17 @@ pub enum EngineAction {
     SetAccountPortrait { idx: usize, portrait: Option<String> },
     SetAccountWindowMode { idx: usize, mode: u32 },
     SetAccountDword { idx: usize, key: String, value: u32 },
+    SetGlobalDword { key: String, value: u32 },
+    SetGlobalDwords(Vec<(String, u32)>),
+    ResetGlobalGraphicsDefaults,
+    ResetGlobalSoundDefaults,
+    ClearAccountDwordOverride { idx: usize, keys: Vec<String> },
+    ApplyAccountSettingsToAll { source_idx: usize, scope: CopySettingsScope },
+    CopyAccountSettingsFrom { target_idx: usize, source_idx: usize, scope: CopySettingsScope },
+    ApplyEcoToAll(EcoMode),
+    SetLowVaCompat(bool),
+    SetHotkeyCaptureSuspended(bool),
+    SyncCrystalDisplayToWindowerProfile { account_idx: usize },
     SetInstallWrapper { install_id: String, wrapper: GraphicsWrapper },
     SetCustomGameDir(PathBuf),
     SetInstallProtonPath { install_id: String, path: Option<String> },
@@ -425,6 +461,10 @@ pub enum EngineAction {
     UpdateAllGithubAddons,
     UninstallAshitaItem { kind: HookItemKind, name: String },
     ToggleAutoUpdateGithubAddons,
+    ReorderHookItem { tool: HookManagerTool, kind: HookItemKind, name: String, move_up: bool },
+    CleanWindowerInitDuplicates,
+    OpenWindowerInitScript,
+    SetWindowerPreferInitTxt(bool),
 }
 
 /// Read-only account view model consumed by any UI layer.
@@ -460,6 +500,8 @@ pub struct AccountView {
     pub window_size: Option<(u32, u32)>,
     pub sound_enabled: bool,
     pub virtual_dwords: BTreeMap<String, u32>,
+    pub effective_dwords: BTreeMap<String, u32>,
+    pub overrides: AccountOverrideDiagnostics,
     pub pad_flags: [bool; 6],
     pub padsin: [i32; 32],
     pub playtime_secs: u64,
@@ -494,6 +536,9 @@ pub struct LastUpdateResult {
 #[derive(Debug, Clone)]
 pub struct AppSnapshot {
     pub settings: AppSettings,
+    pub default_ffxi_dwords: BTreeMap<String, u32>,
+    pub low_va_compat: bool,
+    pub windower_prefer_init_txt: bool,
     pub clock: VanaClock,
     pub accounts: Vec<AccountView>,
     pub groups: Vec<AccountGroup>,
@@ -585,6 +630,7 @@ pub(super) struct LiveSession {
     pub(super) bootstrapped_with_ashita: bool,
     pub(super) attached_hook: Option<(HookLayer, Option<String>)>,
     pub(super) host_wrapper: GraphicsWrapper,
+    pub(super) host_low_va_compat: bool,
     pub(super) telemetry: Telemetry,
     pub(super) started_at: Option<Instant>,
     pub(super) started_unix: Option<u64>,
@@ -648,6 +694,7 @@ impl Default for LiveSession {
             bootstrapped_with_ashita: false,
             attached_hook: None,
             host_wrapper: GraphicsWrapper::Native,
+            host_low_va_compat: false,
             telemetry: Telemetry::default(),
             started_at: None,
             started_unix: None,
@@ -691,7 +738,11 @@ pub(super) struct LiveSessionRecord {
     #[serde(default)]
     pub(super) bootstrapped_with_ashita: bool,
     #[serde(default)]
+    pub(super) attached_hook: Option<(HookLayer, Option<String>)>,
+    #[serde(default)]
     pub(super) host_wrapper: GraphicsWrapper,
+    #[serde(default)]
+    pub(super) host_low_va_compat: bool,
     #[serde(default)]
     pub(super) started_clock: Option<String>,
     #[serde(default)]

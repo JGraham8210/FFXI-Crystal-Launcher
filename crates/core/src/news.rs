@@ -325,18 +325,28 @@ fn shorten_pub_date_for(raw: &str, ja: bool) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
+    let parse_two_ascii_digits = |hi: u8, lo: u8| -> Option<u32> {
+        if hi.is_ascii_digit() && lo.is_ascii_digit() {
+            Some(u32::from(hi - b'0') * 10 + u32::from(lo - b'0'))
+        } else {
+            None
+        }
+    };
     let bytes = raw.as_bytes();
-    if raw.len() >= 10
+    if bytes.len() >= 10
         && (bytes[4] == b'-' || bytes[4] == b'/')
         && (bytes[7] == b'-' || bytes[7] == b'/')
-        && let (Ok(m), Ok(d)) = (raw[5..7].parse::<usize>(), raw[8..10].parse::<u32>())
+        && let (Some(m), Some(d)) = (
+            parse_two_ascii_digits(bytes[5], bytes[6]),
+            parse_two_ascii_digits(bytes[8], bytes[9]),
+        )
         && (1..=12).contains(&m)
         && (1..=31).contains(&d)
     {
         return if ja {
             format!("{m}月{d}日")
         } else {
-            format!("{} {d}", MONTHS[m - 1])
+            format!("{} {d}", MONTHS[(m - 1) as usize])
         };
     }
     let parts: Vec<&str> = raw.split_whitespace().collect();
@@ -603,5 +613,15 @@ mod tests {
             assert_eq!(items[0].url, DEFAULT_POL_NEWS_URL_EN);
             assert_eq!(items[1].url, DEFAULT_POL_NEWS_URL_EN);
         });
+    }
+
+    #[test]
+    fn shorten_pub_date_handles_multibyte_utf8_at_day_boundary_without_panicking() {
+        // `'日'` spans bytes 9..12; slicing `&raw[8..10]` previously panicked!
+        assert_eq!(shorten_pub_date_for("2026/12/1日", false), "2026/12/1日");
+        assert_eq!(shorten_pub_date_for("2026/12/1日", true), "2026/12/1日");
+        assert_eq!(shorten_pub_date_for("2026/1月/1日", false), "2026/1月/1日");
+        assert_eq!(shorten_pub_date_for("2026/12/01", false), "Dec 1");
+        assert_eq!(shorten_pub_date_for("2026/12/01", true), "12月1日");
     }
 }

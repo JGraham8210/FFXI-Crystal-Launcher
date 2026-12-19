@@ -30,6 +30,16 @@ fn cancel_marker_for_ready(ready_path: &Path) -> Option<PathBuf> {
     Some(ready_path.parent()?.join(format!("helper-cancel-{suffix}")))
 }
 
+fn write_elevated_marker_safe(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    crate::util::reject_ancestor_symlinks(path)?;
+    write_private_atomic(path, bytes)
+}
+
+fn remove_elevated_marker_safe(path: &Path) -> io::Result<()> {
+    crate::util::reject_ancestor_symlinks(path)?;
+    fs::remove_file(path)
+}
+
 fn verify_file_sha256(path: &Path, expected: &[u8; 32]) -> Result<(), String> {
     let meta = fs::symlink_metadata(path).map_err(|e| format!("Archive missing: {e}"))?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() == 0 || meta.len() > ARCHIVE_LIMIT
@@ -228,7 +238,9 @@ pub fn start_apply_update(
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
 
         let cancel_path = updates_dir.join(format!("helper-cancel-{stamp}"));
-        let _ = fs::remove_file(&cancel_path);
+        let _ = remove_elevated_marker_safe(&cancel_path);
+        crate::util::reject_ancestor_symlinks(&helper_path)
+            .map_err(|e| format!("Unsafe update helper path: {e}"))?;
         let mut parts = vec![
             "--apply-launcher-update".to_string(),
             std::process::id().to_string(),
@@ -245,17 +257,17 @@ pub fn start_apply_update(
         let proc = match crate::util::spawn_elevated_windows(
             &helper_path,
             Some(&params),
-            Some(updates_dir),
+            Some(install_dir),
             false,
             false,
         ) {
             Ok(p) => p,
             Err(1223) => {
-                let _ = fs::remove_file(&helper_path);
+                let _ = remove_elevated_marker_safe(&helper_path);
                 return Err("Windows permission prompt was declined. Update cancelled.".into());
             }
             Err(code) => {
-                let _ = fs::remove_file(&helper_path);
+                let _ = remove_elevated_marker_safe(&helper_path);
                 return Err(format!("Could not launch elevated update helper (error {code})."));
             }
         };
@@ -276,13 +288,13 @@ pub fn start_apply_update(
             }
             if std::time::Instant::now() >= deadline {
                 // Signal cooperative abort marker instead of doomed Medium-integrity TerminateProcess.
-                let _ = write_private_atomic(&cancel_path, b"timeout");
+                let _ = write_elevated_marker_safe(&cancel_path, b"timeout");
                 let grace = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 while std::time::Instant::now() < grace {
                     if fs::read_to_string(&ready_path).ok().as_deref()
                         == Some(expected_pid.as_str())
                     {
-                        let _ = fs::remove_file(&cancel_path);
+                        let _ = remove_elevated_marker_safe(&cancel_path);
                         return Ok(());
                     }
                     if unsafe { WaitForSingleObject(proc.handle, 0) } == 0 {
@@ -431,12 +443,8 @@ pub fn run_apply_helper_if_requested() -> Option<i32> {
             // Only touch marker files once `apply_helper_main` has proven staging confinement so
             // arbitrary CLI invocations cannot delete or overwrite caller-supplied paths.
             if state.confined {
-                if !fs::symlink_metadata(&err_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = write_private_atomic(&err_path, msg.as_bytes());
-                }
-                if !fs::symlink_metadata(&ready_path).is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = fs::remove_file(&ready_path);
-                }
+                let _ = write_elevated_marker_safe(&err_path, msg.as_bytes());
+                let _ = remove_elevated_marker_safe(&ready_path);
             }
             // If the parent launcher already exited after seeing `ready_path`, relaunch the
             // preserved/rolled-back `target_exe` so the user is never left with a vanished app.
@@ -553,7 +561,7 @@ pub(super) fn apply_helper_main(
     }
 
     // Signal readiness so the parent launcher can quit and release its executable lock.
-    write_private_atomic(args.ready_path, std::process::id().to_string().as_bytes())
+    write_elevated_marker_safe(args.ready_path, std::process::id().to_string().as_bytes())
         .map_err(|e| format!("Could not write ready marker: {e}"))?;
     state.parent_released = true;
 
@@ -594,7 +602,7 @@ pub(super) fn apply_helper_main(
 
     // Relaunch the updated launcher (de-elevated via Explorer shell token if elevated on Windows).
     relaunch_target_exe(args.target_exe, args.background);
-    let _ = fs::remove_file(args.ready_path);
+    let _ = remove_elevated_marker_safe(args.ready_path);
     Ok(())
 }
 
@@ -729,6 +737,35 @@ mod apply_tests {
             staged_archive_filename(Path::new("Crystal-Launcher-1.3.1-Linux-x86_64.tar.gz")),
             "verified-release.tar.gz"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn elevated_marker_helpers_reject_ancestor_symlink_toctou() {
+        let root = TestDir::new("release-marker-ancestors");
+        let victim_dir = root.join("victim");
+        fs::create_dir_all(&victim_dir).unwrap();
+        let victim_err = victim_dir.join("apply-error-1.txt");
+        let victim_ready = victim_dir.join("helper-ready-1");
+        fs::write(&victim_err, b"keep-err").unwrap();
+        fs::write(&victim_ready, b"keep-ready").unwrap();
+
+        let link_updates = root.join("updates-link");
+        std::os::unix::fs::symlink(&victim_dir, &link_updates).unwrap();
+
+        assert!(write_elevated_marker_safe(&link_updates.join("apply-error-1.txt"), b"evil").is_err());
+        assert!(remove_elevated_marker_safe(&link_updates.join("helper-ready-1")).is_err());
+        assert_eq!(fs::read(&victim_err).unwrap(), b"keep-err");
+        assert_eq!(fs::read(&victim_ready).unwrap(), b"keep-ready");
+
+        // Regular clean directory succeeds.
+        let clean_dir = root.join("clean-updates");
+        fs::create_dir_all(&clean_dir).unwrap();
+        let clean_marker = clean_dir.join("helper-ready-2");
+        write_elevated_marker_safe(&clean_marker, b"1234").unwrap();
+        assert_eq!(fs::read(&clean_marker).unwrap(), b"1234");
+        remove_elevated_marker_safe(&clean_marker).unwrap();
+        assert!(!clean_marker.exists());
     }
 }
 

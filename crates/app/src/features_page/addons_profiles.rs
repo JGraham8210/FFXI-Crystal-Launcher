@@ -1,4 +1,5 @@
 use super::addons::{AddonsInputField, AddonsUiState};
+use crate::sanitize::display_profile_name;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card, flat_toggle_row, hairline, hbetween, hstack, icon, icon_btn,
@@ -95,6 +96,7 @@ pub(super) fn render_windower_profiles_panel(
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
+    let privacy_on = snap.settings.privacy_mode;
     let hm = &snap.hook_manager;
     let draft = &ui.profile_draft;
     let is_default = !ui.profile_creating_new && ui.profile_selected_name.is_none();
@@ -125,7 +127,11 @@ pub(super) fn render_windower_profiles_panel(
                 .flex_wrap()
                 .children(hm.windower_profiles.iter().enumerate().map(|(i, prof)| {
                     let is_def = prof.is_default();
-                    let label = if is_def { t("Default profile").to_string() } else { sanitize_ui_text(&prof.name, 48, false) };
+                    let label = if is_def {
+                        t("Default profile").to_string()
+                    } else {
+                        display_profile_name(&prof.name, privacy_on)
+                    };
                     let active = !ui.profile_creating_new
                         && ((is_def && ui.profile_selected_name.is_none())
                             || (!is_def && ui.profile_selected_name.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(&prof.name))));
@@ -155,7 +161,7 @@ pub(super) fn render_windower_profiles_panel(
                         TextInput {
                             placeholder: t("Profile name…"),
                             value: &clean_name,
-                            secret: false,
+                            secret: privacy_on,
                             focused: ui.active_input == Some(AddonsInputField::ProfileName),
                             height: 34.0,
                         },
@@ -257,7 +263,7 @@ pub(super) fn render_windower_profiles_panel(
                     .whitespace_nowrap()
                     .when(!can_save, |btn| btn.opacity(0.55).cursor_default()),
                 )
-                .child(render_delete_action(selected_named, is_default, confirming_del, theme, cx)),
+                .child(render_delete_action(selected_named, is_default, confirming_del, privacy_on, theme, cx)),
         )
 }
 
@@ -265,12 +271,13 @@ fn render_delete_action(
     selected_named: Option<&str>,
     is_default: bool,
     confirming_del: bool,
+    privacy_on: bool,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> AnyElement {
     if let Some(sel_name) = selected_named {
         let sel_owned = sel_name.to_string();
-        let sel_clean = sanitize_ui_text(sel_name, 48, false);
+        let sel_clean = display_profile_name(sel_name, privacy_on);
         if confirming_del {
             inline_confirm_bar(
                 "addons-prof-del",

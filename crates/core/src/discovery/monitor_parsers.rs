@@ -286,21 +286,165 @@ pub(crate) fn parse_wlr_randr_json(raw: &str) -> Vec<RawMonitor> {
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn floor_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i > 0 && !s.is_char_boundary(i) {
-        i -= 1;
+fn skip_gvariant_str(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += s[i..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+            b'\'' => return i + 1,
+            _ => i += 1,
+        }
     }
-    i
+    bytes.len()
 }
 
 #[cfg(any(target_os = "linux", test))]
-fn ceil_char_boundary(s: &str, idx: usize) -> usize {
-    let mut i = idx.min(s.len());
-    while i < s.len() && !s.is_char_boundary(i) {
+fn find_matching_gvariant_delim(s: &str, open_pos: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open_pos;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            i = skip_gvariant_str(s, i);
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return Some(i);
+            }
+        }
         i += 1;
     }
-    i
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mode_wh_from_str(mode_id: &str) -> Option<(f64, f64)> {
+    let (wh, _hz) = mode_id.split_once('@')?;
+    let (ws, hs) = wh.split_once('x')?;
+    let w = ws.parse::<u32>().ok()?;
+    let h = hs.parse::<u32>().ok()?;
+    (w >= 320 && h >= 240).then_some((w as f64, h as f64))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_gvariant_is_current_prop(dict_inner: &str) -> Option<bool> {
+    let bytes = dict_inner.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' | b'[' | b'{' | b'<' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' | b'>' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'\'' => {
+                let end = skip_gvariant_str(dict_inner, i);
+                if depth == 0 && &dict_inner[i..end] == "'is-current'" {
+                    let mut j = end;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&b':') {
+                        j += 1;
+                        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                            j += 1;
+                        }
+                        let has_angle = bytes.get(j) == Some(&b'<');
+                        if has_angle {
+                            j += 1;
+                        }
+                        let val_start = j;
+                        while j < bytes.len()
+                            && !matches!(bytes[j], b'>' | b',' | b'}' | b')' | b']')
+                        {
+                            j += 1;
+                        }
+                        let val = dict_inner[val_start..j].trim();
+                        return match val {
+                            "true" | "boolean true" => Some(true),
+                            "false" | "boolean false" => Some(false),
+                            _ => None,
+                        };
+                    }
+                }
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_mutter_mode_tuple_if_current(mode_inner: &str) -> Option<(f64, f64)> {
+    let bytes = mode_inner.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'\'') {
+        return None;
+    }
+    let str_end = skip_gvariant_str(mode_inner, i);
+    let mode_id = &mode_inner[i + 1..str_end.saturating_sub(1)];
+    let mut mode_wh = parse_mode_wh_from_str(mode_id);
+
+    // Fallback to the 2nd/3rd numeric fields `(id, width, height, ...)` when mode_id omits `WxH@fps`.
+    if mode_wh.is_none() {
+        let mut rest = mode_inner[str_end..].split(',');
+        let _ = rest.next();
+        if let (Some(ws), Some(hs)) = (rest.next(), rest.next())
+            && let (Ok(w), Ok(h)) = (
+                ws.trim().trim_start_matches("int32 ").parse::<u32>(),
+                hs.trim().trim_start_matches("int32 ").parse::<u32>(),
+            )
+            && w >= 320
+            && h >= 240
+        {
+            mode_wh = Some((w as f64, h as f64));
+        }
+    }
+
+    // Locate the mode properties `{...}` dictionary at top level of the mode tuple.
+    let mut scan = str_end;
+    let mut depth = 0usize;
+    while scan < bytes.len() {
+        match bytes[scan] {
+            b'\'' => scan = skip_gvariant_str(mode_inner, scan),
+            b'(' | b'[' => {
+                depth += 1;
+                scan += 1;
+            }
+            b')' | b']' => {
+                depth = depth.saturating_sub(1);
+                scan += 1;
+            }
+            b'{' if depth == 0 => {
+                let dict_end = find_matching_gvariant_delim(mode_inner, scan, b'{', b'}')?;
+                if parse_gvariant_is_current_prop(&mode_inner[scan + 1..dict_end]) == Some(true) {
+                    return mode_wh;
+                }
+                scan = dict_end + 1;
+            }
+            _ => scan += 1,
+        }
+    }
+    None
 }
 
 /// Parse GNOME Mutter `gdctl show` output or `org.gnome.Mutter.DisplayConfig.GetCurrentState`
@@ -311,35 +455,79 @@ pub(crate) fn parse_mutter_display_config_text(text: &str) -> Vec<RawMonitor> {
     use std::collections::HashMap;
     let mut current_modes: HashMap<String, (f64, f64)> = HashMap::new();
     let bytes = text.as_bytes();
+
+    // 1. Scan structured physical monitor entries `(('<connector>', ...), [ (<mode>), ... ], { ... })`
+    // without arbitrary fixed byte lookbacks.
     let mut i = 0usize;
-    while let Some(rel) = text[i..].find("'is-current'") {
-        let pos = i + rel;
-        let tail_end = ceil_char_boundary(text, pos.saturating_add(64));
-        let tail = &text[pos..tail_end];
-        if tail.contains("true") {
-            let window_start = floor_char_boundary(text, pos.saturating_sub(240));
-            let back = &text[window_start..pos];
-            let mode_wh = back.rsplit('\'').find_map(|seg| {
-                let (wh, _hz) = seg.split_once('@')?;
-                let (ws, hs) = wh.split_once('x')?;
-                let w = ws.parse::<u32>().ok()?;
-                let h = hs.parse::<u32>().ok()?;
-                (w >= 320 && h >= 240).then_some((w as f64, h as f64))
-            });
-            let conn_start = floor_char_boundary(text, pos.saturating_sub(4096));
-            let conn_window = &text[conn_start..pos];
-            let conn_name = conn_window.rsplit("(('").find_map(|seg| {
-                let end = seg.find('\'')?;
-                let cand = &seg[..end];
-                (!cand.is_empty() && !cand.contains('@')).then(|| cand.to_string())
-            });
-            if let (Some(conn), Some(wh)) = (conn_name, mode_wh) {
-                current_modes.insert(conn, wh);
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = skip_gvariant_str(text, i);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let mut inner_start = i + 1;
+            while inner_start < bytes.len() && bytes[inner_start].is_ascii_whitespace() {
+                inner_start += 1;
+            }
+            if bytes.get(inner_start) == Some(&b'(') {
+                let mut quote_pos = inner_start + 1;
+                while quote_pos < bytes.len() && bytes[quote_pos].is_ascii_whitespace() {
+                    quote_pos += 1;
+                }
+                if bytes.get(quote_pos) == Some(&b'\'')
+                    && let Some(mon_end) = find_matching_gvariant_delim(text, i, b'(', b')')
+                    && let Some(conn_end) =
+                        find_matching_gvariant_delim(text, inner_start, b'(', b')')
+                    && conn_end < mon_end
+                {
+                    let conn_str_end = skip_gvariant_str(text, quote_pos);
+                    let conn_name = &text[quote_pos + 1..conn_str_end.saturating_sub(1)];
+                    if !conn_name.is_empty() && !conn_name.contains('@') {
+                        let mut m = conn_end + 1;
+                        while m < mon_end
+                            && (bytes[m].is_ascii_whitespace() || bytes[m] == b',')
+                        {
+                            m += 1;
+                        }
+                        if bytes.get(m) == Some(&b'[')
+                            && let Some(modes_end) =
+                                find_matching_gvariant_delim(text, m, b'[', b']')
+                            && modes_end < mon_end
+                        {
+                            let mut cur = m + 1;
+                            while cur < modes_end {
+                                match bytes[cur] {
+                                    b'\'' => cur = skip_gvariant_str(text, cur),
+                                    b'(' => {
+                                        let Some(mode_end) =
+                                            find_matching_gvariant_delim(text, cur, b'(', b')')
+                                        else {
+                                            break;
+                                        };
+                                        if mode_end > modes_end {
+                                            break;
+                                        }
+                                        if let Some(wh) = parse_mutter_mode_tuple_if_current(
+                                            &text[cur + 1..mode_end],
+                                        ) {
+                                            current_modes.insert(conn_name.to_string(), wh);
+                                        }
+                                        cur = mode_end + 1;
+                                    }
+                                    _ => cur += 1,
+                                }
+                            }
+                            i = mon_end + 1;
+                            continue;
+                        }
+                    }
+                }
             }
         }
-        i = pos + 12;
+        i += 1;
     }
 
+    // 2. Scan logical monitor tuples `(x, y, scale, transform, primary, [('DP-1', ...)])`.
     let mut out = Vec::new();
     let mut cur = 0usize;
     while let Some(rel) = text[cur..].find("[('") {
@@ -349,10 +537,8 @@ pub(crate) fn parse_mutter_display_config_text(text: &str) -> Vec<RawMonitor> {
             break;
         };
         let connector = &after[..q_end];
-        let prefix_start = floor_char_boundary(text, list_pos.saturating_sub(128));
-        let prefix = &text[prefix_start..list_pos];
-        if let Some(lp) = prefix.rfind('(') {
-            let fields: Vec<&str> = prefix[lp + 1..]
+        if let Some(lp) = text[..list_pos].rfind('(') {
+            let fields: Vec<&str> = text[lp + 1..list_pos]
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -555,5 +741,42 @@ mod tests {
             assert_eq!(mons[0].output_name.as_deref(), Some("DP-1"));
             assert_eq!((mons[0].width, mons[0].height), (2560, 1440));
         }
+    }
+
+    #[test]
+    fn parse_mutter_display_config_handles_long_mode_lists_and_strict_is_current() {
+        // Build 60 dummy modes (> 6 KB) before the active mode, plus a non-current mode with
+        // `'is-current': <false>, 'is-preferred': <true>` and a wide > 300-byte scales array.
+        let mut modes = String::new();
+        for idx in 0..60u32 {
+            let hz = 30 + idx;
+            modes.push_str(&format!(
+                "('1920x1080@{hz}.000', 1920, 1080, {hz}.0, 1.0, [1.0, 1.25, 1.5], \
+                 {{'is-current': <false>, 'is-preferred': <true>}}), "
+            ));
+        }
+        let long_scales = (0..50)
+            .map(|k| format!("{:.2}", 1.0 + (k as f64) * 0.05))
+            .collect::<Vec<_>>()
+            .join(", ");
+        modes.push_str(&format!(
+            "('3840x2160@144.000', 3840, 2160, 144.0, 1.5, [{long_scales}], \
+             {{'is-preferred': <false>, 'is-current': <true>}})"
+        ));
+        // Followed by another non-current mode with `'is-preferred': <true>` that must NOT overwrite.
+        modes.push_str(
+            ", ('1280x720@60.000', 1280, 720, 60.0, 1.0, [1.0], \
+             {'is-current': <false>, 'is-preferred': <true>})",
+        );
+
+        let text = format!(
+            "(uint32 1, [(('HDMI-A-1', 'SAM', 'Odyssey G9', 'SN'), [{modes}], {{}})], \
+             [(0, 0, 1.5, uint32 0, true, [('HDMI-A-1', 'SAM', 'Odyssey G9', 'SN')])], {{}})"
+        );
+        assert!(text.len() > 6000);
+        let mons = finalize_monitors(parse_mutter_display_config_text(&text));
+        assert_eq!(mons.len(), 1);
+        assert_eq!(mons[0].output_name.as_deref(), Some("HDMI-A-1"));
+        assert_eq!((mons[0].width, mons[0].height, mons[0].scale_percent), (2560, 1440, 150));
     }
 }

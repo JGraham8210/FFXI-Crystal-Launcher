@@ -358,6 +358,7 @@ fn build_icon_svg(name: &str) -> Option<String> {
         "power" => "M12 3V12M7.5 5.5 4.5 8.5V16L8 19.5H16L19.5 16V8.5L16.5 5.5",
         "check" => "M4.4 12.6 9.6 17.8 19.8 7.6",
         "minus" => "M6 12H18",
+        "chevron-up" => "M6.5 14.5 12 9 17.5 14.5",
         "chevron-down" => "M6.5 9.5 12 15 17.5 9.5",
         "chevron-right" => "M9.5 6.5 15 12 9.5 17.5",
         "window" => "M4 5.5H20V18.5H4ZM4 9.5H20",

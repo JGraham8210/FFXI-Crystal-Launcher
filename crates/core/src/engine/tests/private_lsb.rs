@@ -194,12 +194,35 @@ fn tofu_fingerprint_populates_and_resets_cleanly_under_privacy_mode() {
         54001,
         true,
     );
+    let unmasked_snap = engine.snapshot();
+    assert!(!unmasked_snap.settings.privacy_mode);
+    assert_eq!(unmasked_snap.accounts[0].lsb_cert_fingerprint.as_deref(), Some(fp));
+
+    engine.logs.info(
+        "lsb",
+        format!(
+            "Pinned PrivateXI cert {fp} ({}…{})",
+            &fp[..6],
+            &fp[fp.len() - 6..]
+        ),
+    );
     engine.dispatch(EngineAction::TogglePrivacy);
 
     let snap = engine.snapshot();
     assert!(snap.settings.privacy_mode);
     let view = &snap.accounts[0];
-    assert_eq!(view.lsb_cert_fingerprint.as_deref(), Some(fp));
+    assert_eq!(
+        view.lsb_cert_fingerprint, None,
+        "Privacy Mode must hide lsb_cert_fingerprint on AccountView"
+    );
+    assert!(
+        !snap.logs.iter().any(|e| {
+            e.message.contains(fp)
+                || e.message.contains(&format!("{}…{}", &fp[..6], &fp[fp.len() - 6..]))
+                || e.message.contains("PrivateXI")
+        }),
+        "Privacy Mode must scrub pinned cert fingerprints and LandSandBoat server names from logs"
+    );
     if let ServerTarget::LandSandBoat { ref host, .. } = view.target {
         assert_eq!(host, "••••••••");
     } else {

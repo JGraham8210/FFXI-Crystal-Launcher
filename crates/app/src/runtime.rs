@@ -1,10 +1,11 @@
 use crate::assets::CrystalAssets;
-use crate::widgets::is_bidi_control;
-use crate::CrystalApp;
+use crate::widgets::{is_bidi_control, spawn_path_picker};
+use crate::{CrystalApp, RailMenu};
 use crystal_core::{
-    ffxiah_server_id, i18n_fmt as fmt, is_japanese, windows_desktop, AppSnapshot, Engine,
-    EngineAction, HookUpdateState, MonitorInfo, ReleaseUpdateState, VanaClock,
+    ffxiah_server_id, i18n_fmt as fmt, is_japanese, t, windows_desktop, AppSnapshot, Engine,
+    EngineAction, HookUpdateState, LogEntry, MonitorInfo, ReleaseUpdateState, VanaClock,
 };
+use crystal_ipc::LogLevel;
 use gpui_kit::*;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -91,10 +92,12 @@ impl CrystalApp {
         cx: &mut Context<Self>,
     ) -> bool {
         if self.force_quit {
+            self.clear_hotkey_capture_silent();
             windows_desktop::clear_tray();
             self.engine.shutdown_idle_hosts();
             return true;
         }
+        self.clear_hotkey_capture_silent();
         let snap = self.engine.snapshot();
         if snap.settings.close_to_tray && windows_desktop::close_to_tray() {
             return false;
@@ -166,6 +169,76 @@ impl CrystalApp {
         self.look_focused = false;
         self.ah_server_menu_open = false;
         cx.notify();
+    }
+
+    pub fn prompt_import_playonline(&mut self, cx: &mut Context<Self>) {
+        spawn_path_picker(
+            true,
+            false,
+            t("Select PlayOnline Viewer login_w.bin"),
+            cx,
+            |app, path, cx| {
+                app.dispatch(
+                    EngineAction::ImportFromPlayOnline {
+                        path: Some(path),
+                        region: None,
+                    },
+                    cx,
+                );
+            },
+        );
+    }
+
+    pub fn commit_companion_arg_edit(&mut self, cx: &mut Context<Self>) {
+        let Some((path, draft)) = self.companion_arg_edit.take() else {
+            return;
+        };
+        let privacy_mode = self.engine.snapshot().settings.privacy_mode;
+        if let Some(arguments) =
+            crate::system_pane::resolve_companion_arg_commit(privacy_mode, &draft)
+        {
+            self.dispatch(EngineAction::SaveCompanionArguments { path, arguments }, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn commit_group_draft(&mut self, cx: &mut Context<Self>) {
+        let name = self.group_name_draft.trim().to_string();
+        self.group_name_draft.clear();
+        self.group_input_active = false;
+        self.rail_menu = RailMenu::None;
+        if !name.is_empty() && name != "••••••••" {
+            self.dispatch(EngineAction::SaveAccountGroup(name), cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn commit_group_rename(&mut self, cx: &mut Context<Self>) {
+        let Some((group_id, draft)) = self.group_rename_edit.take() else {
+            return;
+        };
+        let new_name = draft.trim().to_string();
+        if !new_name.is_empty() && new_name != "••••••••" {
+            self.dispatch(EngineAction::RenameAccountGroup { group_id, new_name }, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn push_ui_warn(&mut self, target: &str, message: impl Into<String>) {
+        let secs = current_unix_secs();
+        let (hh, mm, ss) = ((secs / 3600) % 24, (secs / 60) % 60, secs % 60);
+        if self.ui_logs.len() >= 128 {
+            self.ui_logs.remove(0);
+        }
+        self.ui_logs.push(LogEntry {
+            timestamp: format!("{hh:02}:{mm:02}:{ss:02}"),
+            level: LogLevel::Warn,
+            target: target.to_string(),
+            message: message.into(),
+        });
     }
 }
 
@@ -515,6 +588,32 @@ pub(crate) fn current_unix_secs() -> u64 {
 
 pub(crate) fn current_clock_key() -> (u8, u8, u8) {
     clock_key_from_unix_secs(current_unix_secs() as i64)
+}
+
+pub(crate) fn japanese_font_fallbacks() -> FontFallbacks {
+    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
+    FALLBACKS
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            let fonts = vec![
+                "Yu Gothic UI".into(),
+                "Meiryo".into(),
+                "MS UI Gothic".into(),
+                "Noto Sans CJK JP".into(),
+            ];
+            #[cfg(not(target_os = "windows"))]
+            let fonts = vec![
+                "Noto Sans CJK JP".into(),
+                "Noto Sans JP".into(),
+                "IPAexGothic".into(),
+                "IPAGothic".into(),
+                "VL Gothic".into(),
+                "TakaoPGothic".into(),
+                "Source Han Sans JP".into(),
+            ];
+            FontFallbacks::from_fonts(fonts)
+        })
+        .clone()
 }
 
 #[cfg(test)]

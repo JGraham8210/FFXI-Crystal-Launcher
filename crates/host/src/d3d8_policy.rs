@@ -259,12 +259,27 @@ impl DeviceLostGuard {
     }
 }
 
+/// Modules whose own `d3d8.dll!Direct3DCreate8` IAT slot must NEVER be patched by Crystal:
+/// OS kernel DLLs plus hook layers (`Ashita.dll`, `Hook.dll`) whose `DetourAttach` / proxy
+/// setup must target `d3d8.dll!Direct3DCreate8` cleanly in order.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub fn should_skip_d3d8_iat_module(basename: &str) -> bool {
+    basename.eq_ignore_ascii_case("kernel32.dll")
+        || basename.eq_ignore_ascii_case("kernelbase.dll")
+        || basename.eq_ignore_ascii_case("ntdll.dll")
+        || basename.eq_ignore_ascii_case("ashita.dll")
+        || basename.eq_ignore_ascii_case("hook.dll")
+}
+
 /// Tracks whether Crystal modified `FFXiMain`'s `FrameRateDivisor` so `NativeFpsMode::Off` leaves
-/// stock / addon FPS plugins untouched while restoring stock `2` once when toggled back to `Off`.
+/// stock / addon FPS plugins untouched while restoring stock `2` once when toggled back to `Off`,
+/// and detects if an external addon/plugin overwrites the divisor back to `0` (uncapped).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 #[derive(Debug, Default)]
 pub struct FrameRateDivisorTracker {
     crystal_wrote_divisor: bool,
+    saw_target_divisor: bool,
+    external_zero_warned: bool,
 }
 
 #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -272,12 +287,16 @@ impl FrameRateDivisorTracker {
     pub const fn new() -> Self {
         Self {
             crystal_wrote_divisor: false,
+            saw_target_divisor: false,
+            external_zero_warned: false,
         }
     }
 
     #[cfg(all(windows, target_arch = "x86"))]
     pub fn reset(&mut self) {
         self.crystal_wrote_divisor = false;
+        self.saw_target_divisor = false;
+        self.external_zero_warned = false;
     }
 
     #[cfg(all(windows, target_arch = "x86"))]
@@ -285,35 +304,61 @@ impl FrameRateDivisorTracker {
         self.crystal_wrote_divisor
     }
 
+    /// Evaluate the desired `FrameRateDivisor` write and report `(write_val, external_zero_overwrite)`.
+    /// `external_zero_overwrite` fires at most once per session when `current_divisor` is slammed
+    /// back to `0` (uncapped) after Crystal already established a non-zero target divisor.
+    pub fn sync_divisor(
+        &mut self,
+        mode: NativeFpsMode,
+        in_cutscene: bool,
+        current_divisor: Option<u32>,
+    ) -> (Option<u32>, bool) {
+        match mode {
+            NativeFpsMode::Off => {
+                self.saw_target_divisor = false;
+                if !self.crystal_wrote_divisor {
+                    return (None, false);
+                }
+                self.crystal_wrote_divisor = false;
+                let restore = current_divisor.filter(|&cur| cur <= 4 && cur != 2).map(|_| 2);
+                (restore, false)
+            }
+            NativeFpsMode::Fps30 | NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps60All => {
+                let target = match mode {
+                    NativeFpsMode::Fps30 => 2,
+                    NativeFpsMode::Fps60SafeCutscenes if in_cutscene => 2,
+                    _ => 1,
+                };
+                let Some(cur) = current_divisor else {
+                    return (None, false);
+                };
+                let mut ext_zero = false;
+                if cur == 0 && self.saw_target_divisor && !self.external_zero_warned {
+                    self.external_zero_warned = true;
+                    ext_zero = true;
+                }
+                if cur <= 4 && cur != target {
+                    self.crystal_wrote_divisor = true;
+                    self.saw_target_divisor = true;
+                    (Some(target), ext_zero)
+                } else {
+                    if cur == target {
+                        self.saw_target_divisor = true;
+                    }
+                    (None, ext_zero)
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
     pub fn desired_write(
         &mut self,
         mode: NativeFpsMode,
         in_cutscene: bool,
         current_divisor: Option<u32>,
     ) -> Option<u32> {
-        match mode {
-            NativeFpsMode::Off => {
-                if !self.crystal_wrote_divisor {
-                    return None;
-                }
-                self.crystal_wrote_divisor = false;
-                current_divisor.filter(|&cur| cur <= 4 && cur != 2).map(|_| 2)
-            }
-            NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps60All => {
-                let target = if mode == NativeFpsMode::Fps60SafeCutscenes && in_cutscene {
-                    2
-                } else {
-                    1
-                };
-                let cur = current_divisor?;
-                if cur <= 4 && cur != target {
-                    self.crystal_wrote_divisor = true;
-                    Some(target)
-                } else {
-                    None
-                }
-            }
-        }
+        self.sync_divisor(mode, in_cutscene, current_divisor).0
     }
 }
 
@@ -626,5 +671,28 @@ mod tests {
 
         assert_eq!(tracker.desired_write(NativeFpsMode::Fps60All, true, Some(2)), Some(1));
         assert_eq!(tracker.desired_write(NativeFpsMode::Off, true, Some(1)), Some(2));
+    }
+
+    #[test]
+    fn frame_rate_divisor_tracker_supports_fps30_and_flags_external_zero_overwrite_once() {
+        let mut tracker = FrameRateDivisorTracker::new();
+
+        // Fps30 enforces divisor = 2 (no write when already 2, writes 2 when 0 or 1).
+        assert_eq!(tracker.sync_divisor(NativeFpsMode::Fps30, false, Some(2)), (None, false));
+        // External addon slams divisor to 0 -> re-writes 2 and fires one-time warning!
+        assert_eq!(tracker.sync_divisor(NativeFpsMode::Fps30, false, Some(0)), (Some(2), true));
+        // Repeated overwrite still re-writes 2 without spamming duplicate warnings.
+        assert_eq!(tracker.sync_divisor(NativeFpsMode::Fps30, false, Some(0)), (Some(2), false));
+        assert_eq!(tracker.sync_divisor(NativeFpsMode::Fps30, true, Some(1)), (Some(2), false));
+    }
+
+    #[test]
+    fn d3d8_iat_skip_list_protects_ashita_and_windower_hook_dlls() {
+        assert!(should_skip_d3d8_iat_module("Ashita.dll"));
+        assert!(should_skip_d3d8_iat_module("ashita.dll"));
+        assert!(should_skip_d3d8_iat_module("Hook.dll"));
+        assert!(should_skip_d3d8_iat_module("kernel32.dll"));
+        assert!(!should_skip_d3d8_iat_module("FFXiMain.dll"));
+        assert!(!should_skip_d3d8_iat_module("FFXi.dll"));
     }
 }

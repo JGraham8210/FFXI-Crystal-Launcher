@@ -2,13 +2,15 @@ use crate::features_page::{AddonsInputField, CaptureTarget, FeaturesTab};
 use crate::friends_page::{
     resolve_active_social_account, resolve_selected_friend, FriendsInputField, FriendsPane,
 };
-use crate::settings_page::SettingsTab;
+use crate::input_pointer::{resolve_arrow_key_action, ArrowKeyAction};
+use crate::settings_page::{ControllerFamily, SettingsTab};
 use crate::sheet::SheetField;
 use crate::widgets::is_bidi_control;
 use crate::{CrystalApp, Page, RailMenu};
 use crystal_core::util::zeroize_string;
 use crystal_core::{
-    ffxi_slot_label, key_name_to_vk, EngineAction, KeyBinding, PolSocialState, MOD_MASK_ALT,
+    ffxi_slot_label, format_ffxi_code_for_family, i18n_fmt as fmt, key_name_to_vk,
+    pad_mask_to_ffxi_code, t, EngineAction, KeyBinding, PolSocialState, MOD_MASK_ALT,
     MOD_MASK_CTRL, MOD_MASK_SHIFT, MOD_MASK_WIN,
 };
 use gpui_kit::*;
@@ -120,6 +122,27 @@ fn edit_text_key(
 }
 
 impl CrystalApp {
+    /// If Settings -> Controller is actively listening for a button remap, bind `bit` to that FFXI
+    /// action slot and return `true` (consuming the click event).
+    pub fn commit_pad_remap_bit(&mut self, bit: u32, cx: &mut Context<Self>) -> bool {
+        let Some(slot) = self.pad_bench.remap_slot else {
+            return false;
+        };
+        let Some(code) = pad_mask_to_ffxi_code(bit) else {
+            self.pad_bench.last_event =
+                t("That button cannot be bound in FFXI — pick another button").into();
+            cx.notify();
+            return true;
+        };
+        self.pad_bench.remap_slot = None;
+        let idx = self.engine.snapshot().selected_account;
+        let is_ps = self.pad_bench.family == ControllerFamily::DualSense;
+        let (btn_lbl, _) = format_ffxi_code_for_family(code, is_ps);
+        self.pad_bench.last_event = fmt::mapped_button(ffxi_slot_label(slot), btn_lbl);
+        self.dispatch(EngineAction::SetAccountPadButton { idx, slot, code }, cx);
+        true
+    }
+
     pub fn commit_friends_sign_in(&mut self, account_id: String, cx: &mut Context<Self>) {
         let mut raw = std::mem::take(&mut self.friends_ui.otp_draft);
         let otp = (!raw.trim().is_empty()).then(|| raw.trim().to_string());
@@ -196,7 +219,8 @@ impl CrystalApp {
                 self.close_sheet(cx);
                 return true;
             }
-        } else if self.settings_dropdown.take().is_some() {
+        } else if self.settings_dropdown.take().is_some() || self.settings_copy_menu_open {
+            self.settings_copy_menu_open = false;
         } else if self.confirm_remove_wrapper.is_some()
             || self.confirm_reset_windows
             || self.confirm_delete_group_id.is_some()
@@ -260,13 +284,10 @@ impl CrystalApp {
         {
             match key {
                 "escape" => {
-                    self.hotkey_capture = None;
-                    self.pad_capture_peak = 0;
-                    cx.notify();
+                    self.set_hotkey_capture(None, cx);
                 }
                 "backspace" | "delete" => {
-                    self.hotkey_capture = None;
-                    self.pad_capture_peak = 0;
+                    self.set_hotkey_capture(None, cx);
                     let action = match target {
                         CaptureTarget::Keyboard(action) => {
                             EngineAction::SetKeyBinding { action, binding: None }
@@ -295,7 +316,7 @@ impl CrystalApp {
                         if m.platform {
                             mods |= MOD_MASK_WIN;
                         }
-                        self.hotkey_capture = None;
+                        self.set_hotkey_capture(None, cx);
                         self.dispatch(
                             EngineAction::SetKeyBinding {
                                 action,
@@ -660,34 +681,30 @@ impl CrystalApp {
             "enter" if !self.sheet_open && !modal_open => {
                 self.dispatch(EngineAction::LaunchPicked, cx);
             }
-            "left" | "right" | "up" | "down"
-                if self.page == Page::Features
-                    && self.features_tab == FeaturesTab::Windows
-                    && !self.sheet_open
-                    && !modal_open =>
-            {
-                let step = if ev.keystroke.modifiers.shift { 10 } else { 1 };
-                let (dx, dy) = match key {
-                    "left" => (-step, 0),
-                    "right" => (step, 0),
-                    "up" => (0, -step),
-                    "down" => (0, step),
-                    _ => (0, 0),
-                };
-                self.dispatch(
-                    EngineAction::NudgeAccountWindow {
-                        idx: snap.selected_account,
-                        dx,
-                        dy,
-                    },
-                    cx,
-                );
-            }
-            "up" if !self.sheet_open && !modal_open => {
-                self.dispatch(EngineAction::StepSelectedAccount(-1), cx);
-            }
-            "down" if !self.sheet_open && !modal_open => {
-                self.dispatch(EngineAction::StepSelectedAccount(1), cx);
+            "left" | "right" | "up" | "down" if !self.sheet_open && !modal_open => {
+                let on_windows_tab =
+                    self.page == Page::Features && self.features_tab == FeaturesTab::Windows;
+                match resolve_arrow_key_action(
+                    key,
+                    ev.keystroke.modifiers.shift,
+                    on_windows_tab,
+                    snap.linux_compositor,
+                ) {
+                    Some(ArrowKeyAction::Nudge(dx, dy)) => {
+                        self.dispatch(
+                            EngineAction::NudgeAccountWindow {
+                                idx: snap.selected_account,
+                                dx,
+                                dy,
+                            },
+                            cx,
+                        );
+                    }
+                    Some(ArrowKeyAction::StepAccount(delta)) => {
+                        self.dispatch(EngineAction::StepSelectedAccount(delta), cx);
+                    }
+                    None => {}
+                }
             }
             "[" if !self.sheet_open && !modal_open => {
                 self.clear_transient_inputs();

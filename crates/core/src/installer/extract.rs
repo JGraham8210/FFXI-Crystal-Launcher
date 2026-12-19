@@ -389,7 +389,7 @@ pub fn run_official_setup(
             region,
             custom_installer_dir,
             custom_prefix_dir,
-            cancel,
+            Arc::clone(&cancel),
             tx.clone(),
         )?
     } else {
@@ -428,7 +428,7 @@ pub fn run_official_setup(
                 part_percents: Vec::new(),
             },
         );
-        let code = run_elevated_windows_setup(&setup_exe, &setup_dir, &dir, region)?;
+        let code = run_elevated_windows_setup(&setup_exe, &setup_dir)?;
         if code == 0 {
             "Setup finished — scanning installed PlayOnline & FFXI paths…".to_string()
         } else {
@@ -473,7 +473,7 @@ pub fn run_official_setup(
                 part_percents: Vec::new(),
             },
         );
-        let status = child.wait()?;
+        let status = wait_child_cancellable(&mut child, &cancel)?;
         if status.success() {
             "Setup finished — scanning installed PlayOnline & FFXI paths…".to_string()
         } else {
@@ -502,32 +502,50 @@ pub fn run_official_setup(
     Ok(())
 }
 
+#[cfg(not(target_os = "windows"))]
+pub(super) fn wait_child_cancellable(
+    child: &mut std::process::Child,
+    cancel: &AtomicBool,
+) -> Result<std::process::ExitStatus, InstallerError> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(InstallerError::Cancelled);
+        }
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    }
+}
+
+/// Validate `exe` before UAC elevation: reject any ancestor symlink/reparse point and require a
+/// signed PE32 Authenticode certificate table on `exe` itself (never substituting a sibling archive).
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn verify_setup_exe_pre_elevation(exe: &Path) -> Result<(), InstallerError> {
+    crate::util::reject_ancestor_symlinks(exe).map_err(|e| InstallerError::Setup(e.to_string()))?;
+    if !pe_has_authenticode_cert_table(exe) {
+        return Err(InstallerError::Setup(format!(
+            "Refused unsigned or invalid setup executable '{}'; a verified Authenticode signature on FFXISetup.exe itself is required.",
+            exe.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Launch a UAC-requiring Windows installer (`FFXISetup.exe` has `level="requireAdministrator"`)
 /// via `ShellExecuteExW("runas")` and wait for the elevated setup process to exit.
 #[cfg(target_os = "windows")]
-fn run_elevated_windows_setup(
-    exe: &Path,
-    work_dir: &Path,
-    installer_dir: &Path,
-    region: Region,
-) -> Result<u32, InstallerError> {
+fn run_elevated_windows_setup(exe: &Path, work_dir: &Path) -> Result<u32, InstallerError> {
     use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 
-    // Hold a share-read-only lock across Authenticode verification and elevation handoff so the
-    // binary cannot be swapped or mutated between verification and UAC execution.
+    // Reject ancestor symlinks/junctions and hold a share-read-only lock across Authenticode
+    // verification and elevation handoff so `exe` cannot be swapped or retargeted.
+    verify_setup_exe_pre_elevation(exe)?;
     let _setup_lock = crate::util::open_locked_share_read(exe)?;
-    let _part1_lock = if pe_has_authenticode_cert_table(exe) {
-        crate::util::verify_authenticode(exe, false).map_err(InstallerError::Setup)?;
-        None
-    } else if let Some(part1) = find_part1_exe(installer_dir, region) {
-        let p1_lock = crate::util::open_locked_share_read(&part1)?;
-        crate::util::verify_authenticode(&part1, false).map_err(InstallerError::Setup)?;
-        Some(p1_lock)
-    } else {
-        return Err(InstallerError::Setup(
-            "Refused unsigned FFXISetup.exe without verified Square Enix part1.exe archive".into(),
-        ));
-    };
+    crate::util::reject_ancestor_symlinks(exe).map_err(|e| InstallerError::Setup(e.to_string()))?;
+    crate::util::verify_authenticode(exe, false).map_err(InstallerError::Setup)?;
 
     crate::util::run_elevated_windows(exe, None, Some(work_dir), true, true).map_err(|err| {
         if err == ERROR_CANCELLED {

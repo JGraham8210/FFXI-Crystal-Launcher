@@ -75,8 +75,13 @@ pub(super) fn prepare_ashita_cli_boot_ini(
         host_exe.to_string_lossy().into_owned()
     };
     #[cfg(not(target_os = "windows"))]
-    let host_exe_for_ini =
-        resolve_ashita_wine_host_path(host_exe, &ashita_dir, &safe_id, install.wine_prefix.as_deref());
+    let host_exe_for_ini = {
+        let resolved_prefix = super::linux::resolve_install_wine_prefix(install);
+        let pfx_str = resolved_prefix
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        resolve_ashita_wine_host_path(host_exe, &ashita_dir, &safe_id, pfx_str.as_deref())
+    };
 
     let patched_ini = patch_ashita_boot_ini(&base_ini_text, &host_exe_for_ini, spec);
     std::fs::write(&ini_path, patched_ini)?;
@@ -242,12 +247,17 @@ fn resolve_ashita_wine_host_path(
     direct
 }
 
+fn retail_ashita_language(target: &ServerTarget) -> Option<u8> {
+    match target {
+        ServerTarget::Retail { region: Region::Jp } => Some(1),
+        ServerTarget::Retail { region: Region::Us } => Some(2),
+        ServerTarget::Retail { region: Region::Eu } => Some(3),
+        _ => None,
+    }
+}
+
 fn default_ashita_ini(spec: &LaunchSpec) -> String {
-    let lang = match spec.target {
-        ServerTarget::Retail { region: Region::Jp } => 1,
-        ServerTarget::Retail { region: Region::Eu } => 3,
-        _ => 2,
-    };
+    let lang = retail_ashita_language(&spec.target).unwrap_or(2);
     let w = spec.virtual_config.dwords.get("0001").copied().unwrap_or(1920);
     let h = spec.virtual_config.dwords.get("0002").copied().unwrap_or(1080);
     let mode = spec.virtual_config.dwords.get("0034").copied().unwrap_or(3);
@@ -276,12 +286,22 @@ pub(super) fn desired_ashita_registry_map(
 }
 
 pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &LaunchSpec) -> String {
+    let base = base.trim_start_matches('\u{FEFF}');
     let safe_host = crate::util::sanitize_ini_single_line(host_exe_str);
     let safe_display_name = crate::util::sanitize_ini_single_line(&spec.display_name);
     let effective_window_pos = if is_linux_wayland_session() {
         None
     } else {
         spec.virtual_config.window_pos
+    };
+    let desired_lang = if spec
+        .ashita_ini
+        .as_deref()
+        .is_none_or(|name| name.trim().is_empty())
+    {
+        retail_ashita_language(&spec.target)
+    } else {
+        None
     };
     let desired_reg = desired_ashita_registry_map(spec);
     let mut written_reg: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
@@ -291,6 +311,8 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
     let mut wrote_autoclose = false;
     let mut wrote_pos_x = false;
     let mut wrote_pos_y = false;
+    let mut wrote_lang_pol = false;
+    let mut wrote_lang_ashita = false;
     let mut saw_ffxi_registry_section = false;
 
     let flush_missing_reg = |out: &mut String,
@@ -302,35 +324,50 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
             }
         }
     };
-    let flush_section = |section: &str,
-                         out: &mut String,
-                         wrote_file: &mut bool,
-                         wrote_autoclose: &mut bool,
-                         wrote_pos_x: &mut bool,
-                         wrote_pos_y: &mut bool,
-                         written_reg: &mut std::collections::HashSet<&'static str>| {
-        if section.eq_ignore_ascii_case("ashita.boot") && !*wrote_file {
+    struct FlushState<'a> {
+        wrote_file: &'a mut bool,
+        wrote_autoclose: &'a mut bool,
+        wrote_pos_x: &'a mut bool,
+        wrote_pos_y: &'a mut bool,
+        wrote_lang_pol: &'a mut bool,
+        wrote_lang_ashita: &'a mut bool,
+        written_reg: &'a mut std::collections::HashSet<&'static str>,
+    }
+    let flush_section = |section: &str, out: &mut String, st: &mut FlushState<'_>| {
+        if section.eq_ignore_ascii_case("ashita.boot") && !*st.wrote_file {
             out.push_str(&format!("file = {safe_host}\n"));
-            *wrote_file = true;
+            *st.wrote_file = true;
         }
-        if section.eq_ignore_ascii_case("ashita.launcher") && !*wrote_autoclose {
+        if section.eq_ignore_ascii_case("ashita.launcher") && !*st.wrote_autoclose {
             out.push_str("autoclose = 1\n");
-            *wrote_autoclose = true;
+            *st.wrote_autoclose = true;
+        }
+        if section.eq_ignore_ascii_case("ashita.language")
+            && let Some(lang) = desired_lang
+        {
+            if !*st.wrote_lang_pol {
+                out.push_str(&format!("playonline = {lang}\n"));
+                *st.wrote_lang_pol = true;
+            }
+            if !*st.wrote_lang_ashita {
+                out.push_str(&format!("ashita = {lang}\n"));
+                *st.wrote_lang_ashita = true;
+            }
         }
         if section.eq_ignore_ascii_case("ashita.window.startpos")
             && let Some((wx, wy)) = effective_window_pos
         {
-            if !*wrote_pos_x {
+            if !*st.wrote_pos_x {
                 out.push_str(&format!("x = {wx}\n"));
-                *wrote_pos_x = true;
+                *st.wrote_pos_x = true;
             }
-            if !*wrote_pos_y {
+            if !*st.wrote_pos_y {
                 out.push_str(&format!("y = {wy}\n"));
-                *wrote_pos_y = true;
+                *st.wrote_pos_y = true;
             }
         }
         if section.eq_ignore_ascii_case("ffxi.registry") {
-            flush_missing_reg(out, &desired_reg, written_reg);
+            flush_missing_reg(out, &desired_reg, st.written_reg);
         }
     };
 
@@ -340,11 +377,15 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
             flush_section(
                 &section,
                 &mut out,
-                &mut wrote_file,
-                &mut wrote_autoclose,
-                &mut wrote_pos_x,
-                &mut wrote_pos_y,
-                &mut written_reg,
+                &mut FlushState {
+                    wrote_file: &mut wrote_file,
+                    wrote_autoclose: &mut wrote_autoclose,
+                    wrote_pos_x: &mut wrote_pos_x,
+                    wrote_pos_y: &mut wrote_pos_y,
+                    wrote_lang_pol: &mut wrote_lang_pol,
+                    wrote_lang_ashita: &mut wrote_lang_ashita,
+                    written_reg: &mut written_reg,
+                },
             );
             section = trimmed[1..trimmed.len() - 1].trim().to_string();
             if section.eq_ignore_ascii_case("ffxi.registry") {
@@ -371,6 +412,20 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
                 out.push_str("autoclose = 1\n");
                 wrote_autoclose = true;
                 continue;
+            }
+            if section.eq_ignore_ascii_case("ashita.language")
+                && let Some(lang) = desired_lang
+            {
+                if key.eq_ignore_ascii_case("playonline") {
+                    out.push_str(&format!("playonline = {lang}\n"));
+                    wrote_lang_pol = true;
+                    continue;
+                }
+                if key.eq_ignore_ascii_case("ashita") {
+                    out.push_str(&format!("ashita = {lang}\n"));
+                    wrote_lang_ashita = true;
+                    continue;
+                }
             }
             if section.eq_ignore_ascii_case("ashita.window.startpos") {
                 if key.eq_ignore_ascii_case("x") {
@@ -403,11 +458,15 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
     flush_section(
         &section,
         &mut out,
-        &mut wrote_file,
-        &mut wrote_autoclose,
-        &mut wrote_pos_x,
-        &mut wrote_pos_y,
-        &mut written_reg,
+        &mut FlushState {
+            wrote_file: &mut wrote_file,
+            wrote_autoclose: &mut wrote_autoclose,
+            wrote_pos_x: &mut wrote_pos_x,
+            wrote_pos_y: &mut wrote_pos_y,
+            wrote_lang_pol: &mut wrote_lang_pol,
+            wrote_lang_ashita: &mut wrote_lang_ashita,
+            written_reg: &mut written_reg,
+        },
     );
 
     if !wrote_file {
@@ -418,6 +477,13 @@ pub(super) fn patch_ashita_boot_ini(base: &str, host_exe_str: &str, spec: &Launc
     if !wrote_autoclose {
         out.push_str(&format!(
             "\n[ashita.launcher]\nautoclose = 1\nname = Crystal Launcher ({safe_display_name})\n"
+        ));
+    }
+    if let Some(lang) = desired_lang
+        && (!wrote_lang_pol || !wrote_lang_ashita)
+    {
+        out.push_str(&format!(
+            "\n[ashita.language]\nplayonline = {lang}\nashita = {lang}\n"
         ));
     }
     if let Some((wx, wy)) = effective_window_pos

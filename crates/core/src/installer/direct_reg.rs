@@ -260,35 +260,48 @@ pub fn build_repair_registration_plan(install: &Installation) -> RegistrationPla
         install.ffxi_dir.replace('/', "\\"),
     );
     #[cfg(not(target_os = "windows"))]
-    let (pol_win, ffxi_win) = (
-        crate::runner::linux_path_to_wine(&install.pol_dir, install.wine_prefix.as_deref()),
-        crate::runner::linux_path_to_wine(&install.ffxi_dir, install.wine_prefix.as_deref()),
-    );
+    let (pol_win, ffxi_win) = {
+        let resolved_pfx = crate::runner::resolve_install_wine_prefix(install)
+            .map(|p| p.to_string_lossy().into_owned());
+        let pfx = resolved_pfx.as_deref();
+        (
+            crate::runner::linux_path_to_wine(&install.pol_dir, pfx),
+            crate::runner::linux_path_to_wine(&install.ffxi_dir, pfx),
+        )
+    };
     let pol_noslash = pol_win.trim_end_matches('\\').to_string();
     let pol_slash = format!("{pol_noslash}\\");
     let ffxi_slash = format!("{}\\", ffxi_win.trim_end_matches('\\'));
 
-    // Authoritative `App.PolAppCom` CLSIDs verified against retail `pol.exe` VA `0x4BC918`.
-    let (polcore_clsid, app_clsid, pol_dll_suffix, ffxi_vendor) = match install.region {
-        Region::Jp => (
-            "{07974581-0DF6-4EF0-BD05-604B3ADA9BE9}",
-            "{1BD94C71-26E5-42C3-8A8A-8D4F004A309E}",
-            "",
-            "SQUARE",
-        ),
-        Region::Us => (
-            "{3501F5DD-7894-42DF-866A-A2B6527D8049}",
-            "{40555AAE-53AD-4ABC-AE65-8441755E7D69}",
-            "",
-            "SquareEnix",
-        ),
-        Region::Eu => (
-            "{E5966FB3-C97B-42EB-84BF-37F95EE54A9F}",
-            "{2A670579-4385-4592-925B-50434026C86C}",
-            "EU",
-            "SquareEnix",
-        ),
-    };
+    // Authoritative `App.PolAppCom` & `PolContents.PolContentsCom` CLSIDs verified against
+    // retail `pol.exe` VA `0x4BC918` and `PolContents.dll` RGS resources 101/102/103.
+    let (polcore_clsid, app_clsid, pol_contents_clsid, pol_contents_dll, pol_dll_suffix, ffxi_vendor) =
+        match install.region {
+            Region::Jp => (
+                "{07974581-0DF6-4EF0-BD05-604B3ADA9BE9}",
+                "{1BD94C71-26E5-42C3-8A8A-8D4F004A309E}",
+                "{B61D1955-FDFF-44B0-BB43-E096F752FDD6}",
+                "PolContents.dll",
+                "",
+                "SQUARE",
+            ),
+            Region::Us => (
+                "{3501F5DD-7894-42DF-866A-A2B6527D8049}",
+                "{40555AAE-53AD-4ABC-AE65-8441755E7D69}",
+                "{3FC1EF9A-F346-413C-BB47-ED6F9A4BD52F}",
+                "polcontentsINT.dll",
+                "",
+                "SquareEnix",
+            ),
+            Region::Eu => (
+                "{E5966FB3-C97B-42EB-84BF-37F95EE54A9F}",
+                "{2A670579-4385-4592-925B-50434026C86C}",
+                "{62021866-976B-49A3-A18B-7A44869008A2}",
+                "PolContents.dll",
+                "EU",
+                "SquareEnix",
+            ),
+        };
 
     let ffxi_cfg_key = format!("{reg_root}\\{ffxi_vendor}\\FinalFantasyXI");
     let mut reg_entries: Vec<RegEntry> = [
@@ -308,45 +321,58 @@ pub fn build_repair_registration_plan(install: &Installation) -> RegistrationPla
     .collect();
 
     // Core COM classes required by FFXi.dll / FFXiMain.dll / stock pol.exe / Windower / Ashita.
-    let com_classes: [(&str, &str, &str, String); 6] = [
+    let com_classes: [(&str, &str, &str, &str, String); 7] = [
         (
             polcore_clsid,
             "POLCore.POLCoreCom.1",
+            "POLCore.POLCoreCom",
             "POLCoreCom Class",
             format!("{pol_slash}viewer\\com\\polcore{pol_dll_suffix}.dll"),
         ),
         (
             app_clsid,
             "App.PolAppCom.1",
+            "App.PolAppCom",
             "PolAppCom Class",
             format!("{pol_slash}viewer\\com\\app{pol_dll_suffix}.dll"),
         ),
         (
+            pol_contents_clsid,
+            "PolContents.PolContentsCom.1",
+            "PolContents.PolContentsCom",
+            "PolContentsCom Class",
+            format!("{pol_slash}viewer\\contents\\{pol_contents_dll}"),
+        ),
+        (
             "{989D790D-6236-11D4-80E9-00105A81E890}",
             "FFXi.FFXiEntry.1",
+            "FFXi.FFXiEntry",
             "FFXiEntry Class",
             format!("{ffxi_slash}FFXi.dll"),
         ),
         (
             "{0DF0E951-D03C-4A94-90EF-40AE60668F5F}",
             "FFXi.FxFileManager.1",
+            "FFXi.FxFileManager",
             "FxFileManager Class",
             format!("{ffxi_slash}FFXi.dll"),
         ),
         (
             "{1027DC46-750D-4B1F-8834-1D25B8BEBAB8}",
             "FFXiMain.GameMain.1",
+            "FFXiMain.GameMain",
             "GameMain Class",
             format!("{ffxi_slash}FFXiMain.dll"),
         ),
         (
             "{E636B693-A5A7-4161-9F02-D769178DE989}",
             "FFXiVersions.FFXiVersion.1",
+            "FFXiVersions.FFXiVersion",
             "FFXiVersion Class",
             format!("{ffxi_slash}FFXiVersions.dll"),
         ),
     ];
-    for (clsid, prog_id, desc, dll_path) in com_classes {
+    for (clsid, prog_id, vi_prog_id, desc, dll_path) in com_classes {
         let base = format!("CLSID\\{clsid}");
         push_hkcr_sz(&mut reg_entries, base.clone(), "", desc.into());
         push_hkcr_sz(&mut reg_entries, format!("{base}\\InprocServer32"), "", dll_path);
@@ -357,7 +383,17 @@ pub fn build_repair_registration_plan(install: &Installation) -> RegistrationPla
             "Apartment".into(),
         );
         push_hkcr_sz(&mut reg_entries, format!("{base}\\ProgID"), "", prog_id.into());
+        push_hkcr_sz(
+            &mut reg_entries,
+            format!("{base}\\VersionIndependentProgID"),
+            "",
+            vi_prog_id.into(),
+        );
+        push_hkcr_sz(&mut reg_entries, prog_id.into(), "", desc.into());
         push_hkcr_sz(&mut reg_entries, format!("{prog_id}\\CLSID"), "", clsid.into());
+        push_hkcr_sz(&mut reg_entries, vi_prog_id.into(), "", desc.into());
+        push_hkcr_sz(&mut reg_entries, format!("{vi_prog_id}\\CLSID"), "", clsid.into());
+        push_hkcr_sz(&mut reg_entries, format!("{vi_prog_id}\\CurVer"), "", prog_id.into());
     }
 
     // Core FFXI TypeLibs.
@@ -445,7 +481,7 @@ pub(crate) fn parse_msi_reg_value(raw: &str) -> RegValueKind {
 
 // ─── Elevated Registration Allowlist Validator ────────────────────────────────
 
-fn is_valid_braced_guid(s: &str) -> bool {
+pub(super) fn is_valid_braced_guid(s: &str) -> bool {
     let b = s.as_bytes();
     if b.len() != 38 || b[0] != b'{' || b[37] != b'}' {
         return false;
@@ -520,18 +556,32 @@ fn is_path_under_roots(raw: &str, roots: &[&str], required_exts: Option<&[&str]>
     true
 }
 
-fn is_blocked_prog_id_prefix(prog: &str) -> bool {
-    const BLOCKED: &[&str] = &[
-        "wscript", "scripting", "shell", "excel", "word", "powerpoint", "outlook", "access",
-        "internetexplorer", "htmlfile", "msxml", "msxml2", "adodb", "cdo", "mapi",
-        "windowsinstaller", "schedule", "mmc", "wbemscripting", "sapi", "scard", "complus",
-        "comadmin", "mshta", "xmlhttp", "winhttp", "microsoft", "windows", "system", "cmdfile",
-        "batfile", "exefile", "comfile", "vbsfile", "jsfile", "ps1file", "htafile", "msi",
-        "regfile", "scrfile", "piffile", "lnkfile", "inffile", "directory", "drive", "folder",
-        "http", "https", "mailto", "file", "ftp",
-    ];
-    let head = prog.split('.').next().unwrap_or("");
-    BLOCKED.iter().any(|b| head.eq_ignore_ascii_case(b))
+fn is_allowed_playonline_prog_id(prog: &str) -> bool {
+    let mut segs = prog.split('.');
+    let Some(head) = segs.next() else {
+        return false;
+    };
+    let Some(second) = segs.next() else {
+        return false;
+    };
+    if head.is_empty() || second.is_empty() {
+        return false;
+    }
+    let head_low = head.to_ascii_lowercase();
+    let second_low = second.to_ascii_lowercase();
+    if matches!(head_low.as_str(), "app" | "appeu") {
+        return second_low.starts_with("pol");
+    }
+    head_low == "pol"
+        || head_low.starts_with("polcore")
+        || head_low.starts_with("polviewer")
+        || head_low.starts_with("polcontents")
+        || head_low.starts_with("polapp")
+        || head_low.starts_with("polmovie")
+        || head_low.starts_with("ffxi")
+        || head_low.starts_with("playonline")
+        || head_low.starts_with("squareenix")
+        || head_low.starts_with("tetramaster")
 }
 
 fn has_forbidden_com_subkey(subkeys: &[&str], extra_forbidden: &[&str]) -> bool {
@@ -545,14 +595,15 @@ fn has_forbidden_com_subkey(subkeys: &[&str], extra_forbidden: &[&str]) -> bool 
     })
 }
 
-fn is_valid_prog_id(prog: &str) -> bool {
+pub(super) fn is_valid_prog_id(prog: &str) -> bool {
     prog.contains('.')
         && !prog.starts_with('.')
         && !prog.ends_with('.')
-        && !is_blocked_prog_id_prefix(prog)
+        && !prog.contains("..")
         && prog
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        && is_allowed_playonline_prog_id(prog)
 }
 
 fn is_allowed_hkcr_key(key: &str) -> bool {
@@ -729,6 +780,21 @@ pub(crate) fn validate_registration_plan_for_apply(
                             "rejected disallowed InprocServer32 value '{}' in '{}'",
                             entry.name, entry.key
                         )));
+                    }
+                } else if parts.len() == 3
+                    && (parts[2].eq_ignore_ascii_case("ProgID")
+                        || parts[2].eq_ignore_ascii_case("VersionIndependentProgID"))
+                    && entry.name.is_empty()
+                {
+                    match &entry.value {
+                        RegValueKind::KeyOnly => {}
+                        RegValueKind::Sz(target) if is_valid_prog_id(target) => {}
+                        _ => {
+                            return Err(InstallerError::Setup(format!(
+                                "rejected non-PlayOnline CLSID ProgID value in '{}'",
+                                entry.key
+                            )));
+                        }
                     }
                 }
             } else if parts[0].eq_ignore_ascii_case("TypeLib") && entry.name.is_empty() {

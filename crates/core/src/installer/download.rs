@@ -166,6 +166,7 @@ pub fn run_download_official_installer(
             if sha_ok {
                 initial_done_bytes = initial_done_bytes.saturating_add(m.len());
                 initial_parts_done += 1;
+                let _ = std::fs::remove_file(&staging_path);
                 let _ = std::fs::remove_file(&state_path);
                 part_sources.push(PartProgressSource::Done);
                 continue;
@@ -181,25 +182,35 @@ pub fn run_download_official_installer(
             let existing_staging_len = std::fs::metadata(&staging_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let chunks = if existing_staging_len == size
-                && let Some(saved) =
-                    ChunkState::load_matching(&state_path, size, RANGE_CHUNK_BYTES)
+            let (chunks, truncate_staging) = if existing_staging_len == size
+                && let Some(saved) = ChunkState::load_matching(
+                    &state_path,
+                    size,
+                    RANGE_CHUNK_BYTES,
+                    part.sha256.as_deref(),
+                )
             {
-                saved
+                (saved, false)
             } else {
-                let mut fresh = ChunkState::new(size, RANGE_CHUNK_BYTES);
+                let mut fresh = ChunkState::new(size, RANGE_CHUNK_BYTES, part.sha256.as_deref());
                 // Only adopt an untracked prefix if strictly smaller than `size` (a `== size`
-                // preallocated file without a `.crystal-state` bitmap may be zero-filled).
-                if !state_path.exists() && existing_staging_len > 0 && existing_staging_len < size {
+                // preallocated file without a `.crystal-state` bitmap may be zero-filled)
+                // and only when no manifest SHA-256 is required.
+                let adopted_prefix = !state_path.exists()
+                    && part.sha256.is_none()
+                    && existing_staging_len > 0
+                    && existing_staging_len < size;
+                if adopted_prefix {
                     let full_prefix = (existing_staging_len / RANGE_CHUNK_BYTES) as usize;
                     for slot in fresh.done.iter_mut().take(full_prefix) {
                         *slot = true;
                     }
                 }
-                fresh
+                (fresh, !adopted_prefix)
             };
 
-            let file = init_ranged_staging_file(&staging_path, &state_path, &chunks, false)?;
+            let file =
+                init_ranged_staging_file(&staging_path, &state_path, &chunks, truncate_staging)?;
 
             let (file, chunks) = if chunks.is_complete() {
                 drop(file);
@@ -220,7 +231,7 @@ pub fn run_download_official_installer(
                 }
                 let _ = std::fs::remove_file(&staging_path);
                 let _ = std::fs::remove_file(&state_path);
-                let fresh = ChunkState::new(size, RANGE_CHUNK_BYTES);
+                let fresh = ChunkState::new(size, RANGE_CHUNK_BYTES, part.sha256.as_deref());
                 let fresh_file =
                     init_ranged_staging_file(&staging_path, &state_path, &fresh, true)?;
                 (fresh_file, fresh)
@@ -659,7 +670,7 @@ mod download_tests {
     fn ranged_staging_persists_state_before_preallocating_staging_file() {
         let tmp = TestDir::new("ranged-state-order");
         let state_path = tmp.join("FFXIFullSetup_US.part2.rar.crystal-state");
-        let chunks = ChunkState::new(RANGE_CHUNK_BYTES * 2, RANGE_CHUNK_BYTES);
+        let chunks = ChunkState::new(RANGE_CHUNK_BYTES * 2, RANGE_CHUNK_BYTES, None);
 
         // Force `OpenOptions::open` on `staging_path` to fail by making `staging_path` a directory:
         // `.crystal-state` must already be persisted before `.crystal-part` is opened/preallocated.
@@ -667,7 +678,7 @@ mod download_tests {
         std::fs::create_dir(&bad_staging).unwrap();
         assert!(init_ranged_staging_file(&bad_staging, &state_path, &chunks, false).is_err());
         assert!(
-            ChunkState::load_matching(&state_path, RANGE_CHUNK_BYTES * 2, RANGE_CHUNK_BYTES)
+            ChunkState::load_matching(&state_path, RANGE_CHUNK_BYTES * 2, RANGE_CHUNK_BYTES, None)
                 .is_some(),
             ".crystal-state must be saved before preallocating .crystal-part"
         );

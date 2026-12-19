@@ -362,7 +362,15 @@ impl Engine {
         verb: &str,
     ) -> Option<Option<PathBuf>> {
         match self.resolve_wrapper_host(inst) {
-            Ok(host) => Some(host),
+            Ok(host) => {
+                if inst.wrapper == GraphicsWrapper::XIris {
+                    self.sync_xiris_fps_limits_if_installed(
+                        self.config.settings.eco_policy.foreground_fps_cap,
+                        acc.eco.target_fps(),
+                    );
+                }
+                Some(host)
+            }
             Err(err) => {
                 let name = if inst.wrapper == GraphicsWrapper::XIris {
                     "XIris"
@@ -487,7 +495,15 @@ impl Engine {
         let park_limit = to_park.len();
 
         let wrapper_host = match self.resolve_wrapper_host(&inst) {
-            Ok(host) => host,
+            Ok(host) => {
+                if inst.wrapper == GraphicsWrapper::XIris {
+                    self.sync_xiris_fps_limits_if_installed(
+                        self.config.settings.eco_policy.foreground_fps_cap,
+                        None,
+                    );
+                }
+                host
+            }
             Err(err) => {
                 self.logs.info(
                     "graphics",
@@ -512,6 +528,7 @@ impl Engine {
             let sess = self.sessions.entry(acc.id.clone()).or_default();
             sess.parked = true;
             sess.host_wrapper = inst.wrapper;
+            sess.host_low_va_compat = false;
             sess.shutdown_requested = false;
             if let Err(err) = self
                 .supervisor

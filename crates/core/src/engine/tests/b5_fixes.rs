@@ -48,6 +48,8 @@ fn make_hook_item(kind: HookItemKind, name: &str) -> HookManagedItem {
         installed: true,
         enabled: true,
         via_init_txt: false,
+        autoload_order: None,
+        init_txt_order: None,
         version: String::new(),
         author: String::new(),
         description: String::new(),
@@ -697,7 +699,8 @@ fn p2_ah_clear_github_batch_policy_eco_cycle_and_windower_profile_rename() {
     engine.hook_mgr.sync_transient_flags();
     assert!(!engine.snapshot().hook_manager.github_batch_busy);
 
-    // 4. `SaveWindowerProfile { rename_from }` saves new profile, deletes old, rebinds accounts.
+    // 4. `SaveWindowerProfile { rename_from }` renames in place, preserves non-summary tags,
+    // refreshes `cached_windower_profile_displays`, and rebinds accounts.
     let old_prof = WindowerProfileSummary {
         name: "MainProfile".into(),
         ..Default::default()
@@ -706,10 +709,13 @@ fn p2_ah_clear_github_batch_policy_eco_cycle_and_windower_profile_rename() {
         profile: old_prof,
         rename_from: None,
     });
+    crate::hook_manager::sync_windower_profile_display(&wdir, "MainProfile", 2560, 1440, 3)
+        .unwrap();
     engine.config.accounts[0].windower_profile = Some("MainProfile".into());
     engine.dispatch(EngineAction::SaveWindowerProfile {
         profile: WindowerProfileSummary {
             name: "RenamedProfile".into(),
+            ui_scale: 1.5,
             ..Default::default()
         },
         rename_from: Some("MainProfile".into()),
@@ -721,9 +727,28 @@ fn p2_ah_clear_github_batch_policy_eco_cycle_and_windower_profile_rename() {
     let xml = std::fs::read_to_string(wdir.join("settings.xml")).unwrap();
     assert!(xml.contains("name=\"RenamedProfile\""));
     assert!(!xml.contains("name=\"MainProfile\""));
+    assert!(xml.contains("<width>2560</width>"));
+    assert!(xml.contains("<height>1440</height>"));
+    assert!(engine
+        .cached_windower_profile_displays
+        .iter()
+        .any(|d| d.name == "RenamedProfile" && d.width == Some(2560) && d.height == Some(1440)));
+    assert!(!engine
+        .cached_windower_profile_displays
+        .iter()
+        .any(|d| d.name == "MainProfile"));
     assert!(engine
         .snapshot()
         .hook_manager
         .status_notice
         .is_some_and(|(ok, msg)| ok && msg.contains("Saved Windower profile 'RenamedProfile'")));
+
+    // Deleting the profile also clears it from `cached_windower_profile_displays`.
+    engine.dispatch(EngineAction::DeleteWindowerProfile {
+        name: "RenamedProfile".into(),
+    });
+    assert!(!engine
+        .cached_windower_profile_displays
+        .iter()
+        .any(|d| d.name == "RenamedProfile"));
 }

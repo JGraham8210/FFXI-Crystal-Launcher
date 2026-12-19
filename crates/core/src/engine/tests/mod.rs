@@ -13,6 +13,7 @@ mod private_lsb;
 mod runtime;
 mod sweep_r2;
 mod totp_pacing;
+mod wave1_fixes;
 
 use super::*;
 use crate::config::{AccountProfile, Installation};
@@ -600,8 +601,10 @@ fn social_actions_respect_validation_privacy_and_persistence() {
     let s3 = engine.snapshot();
     assert_eq!(s3.accounts[0].resolution, (1920, 1080));
     assert_eq!(s3.accounts[0].window_mode, 3);
-    assert_eq!(s3.accounts[0].virtual_dwords.get("0000"), Some(&6));
-    assert_eq!(s3.accounts[0].virtual_dwords.get("0044"), Some(&1));
+    assert_eq!(s3.accounts[0].effective_dwords.get("0000"), Some(&6));
+    assert_eq!(s3.accounts[0].effective_dwords.get("0044"), Some(&1));
+    assert_eq!(s3.accounts[0].virtual_dwords.get("0000"), None);
+    assert_eq!(s3.accounts[0].virtual_dwords.get("0044"), None);
     assert_eq!(s3.accounts[0].virtual_dwords.get("0037"), None);
 }
 

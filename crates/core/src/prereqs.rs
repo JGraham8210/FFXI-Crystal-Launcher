@@ -131,15 +131,10 @@ pub fn is_trusted_final_microsoft_url(url: &str) -> bool {
     parse_https_host(url).is_some_and(|host| host_matches_domain(&host, "microsoft.com"))
 }
 
-/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so arbitrary Windows paths
-/// containing spaces or shell metacharacters never break `cmd.exe` quoting.
+/// Standard RFC 4648 Base64 encoder used to safely pass arbitrary paths/scripts into PowerShell.
 #[cfg(any(windows, test))]
-pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
+pub(crate) fn encode_base64(bytes: &[u8]) -> String {
     const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut bytes = Vec::with_capacity(script.len() * 2);
-    for unit in script.encode_utf16() {
-        bytes.extend_from_slice(&unit.to_le_bytes());
-    }
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
         let b0 = chunk[0] as u32;
@@ -162,18 +157,37 @@ pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
     out
 }
 
+/// Build a PowerShell expression that decodes a Base64-encoded UTF-8 string literal, completely
+/// eliminating ASCII quote and Unicode smart-quote (`U+2018..U+201B`) syntax injection.
+#[cfg(any(windows, test))]
+pub(crate) fn ps_b64_utf8_literal(raw: &str) -> String {
+    let b64 = encode_base64(raw.as_bytes());
+    format!("[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{b64}'))")
+}
+
+/// Encode a PowerShell script as UTF-16LE Base64 for `-EncodedCommand` so arbitrary Windows paths
+/// containing spaces or shell metacharacters never break `cmd.exe` quoting.
+#[cfg(any(windows, test))]
+pub(crate) fn encode_powershell_encoded_command(script: &str) -> String {
+    let mut bytes = Vec::with_capacity(script.len() * 2);
+    for unit in script.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    encode_base64(&bytes)
+}
+
 /// Build the single-elevation PowerShell script that unpacks the verified `directx_Jun2010_redist.exe`
 /// into an Administrators/SYSTEM-only staging directory, verifies `DXSETUP.exe`'s Microsoft-chained
 /// Authenticode signature via `verifier_exe --verify-ms-authenticode`, runs `DXSETUP.exe /silent`,
 /// cleans up, and forwards `DXSETUP.exe`'s exit code.
 #[cfg(any(windows, test))]
 pub(crate) fn build_elevated_dx9_ps_script(redist_exe: &Path, verifier_exe: &Path) -> String {
-    let escaped_redist = redist_exe.display().to_string().replace('\'', "''");
-    let escaped_verifier = verifier_exe.display().to_string().replace('\'', "''");
+    let redist_expr = ps_b64_utf8_literal(&redist_exe.to_string_lossy());
+    let verifier_expr = ps_b64_utf8_literal(&verifier_exe.to_string_lossy());
     format!(
         "$ErrorActionPreference = 'Stop'\n\
-         $redist = '{escaped_redist}'\n\
-         $verifier = '{escaped_verifier}'\n\
+         $redist = {redist_expr}\n\
+         $verifier = {verifier_expr}\n\
          $unpack = Join-Path $env:SystemRoot ('Temp\\CrystalDX9-' + [guid]::NewGuid().ToString('N'))\n\
          New-Item -ItemType Directory -Path $unpack -Force | Out-Null\n\
          try {{\n\
@@ -227,11 +241,12 @@ pub(crate) fn normalize_win32_final_path(raw: &str) -> Option<std::path::PathBuf
 
 /// Escape `!` inside double-quoted `cmd.exe /v:on` arguments so delayed expansion preserves
 /// literal exclamation marks in paths while expanding `!ERRORLEVEL!` / `!EC!`.
+/// Rejects `"`, `%` (blocking `%VAR%` expansion inside quotes), and control characters.
 #[cfg(any(windows, test))]
 fn escape_cmd_delayed_path(path: &Path) -> Result<String, String> {
     let raw = path.display().to_string();
-    if raw.contains(['"', '\r', '\n', '\0']) {
-        return Err("Installer path contains invalid Windows path characters.".into());
+    if raw.is_empty() || raw.contains(['"', '%']) || raw.chars().any(char::is_control) {
+        return Err("Installer path contains invalid or unsafe Windows shell characters.".into());
     }
     Ok(raw.replace('!', "^!"))
 }
@@ -743,14 +758,47 @@ mod tests {
         assert_eq!(DIRECTX9_REDIST_SHA256.len(), 64);
         assert!(DIRECTX9_REDIST_SHA256.bytes().all(|b| b.is_ascii_hexdigit()));
 
+        let redist_path = r"C:\Users\Alice’s PC; calc.exe\Temp\directx_Jun2010_redist.exe";
+        let verifier_path = r"C:\Program Files\Alice's ‘Crystal’\crystal.exe";
         let script = build_elevated_dx9_ps_script(
-            Path::new(r"C:\Users\Alice's PC\Temp\directx_Jun2010_redist.exe"),
-            Path::new(r"C:\Program Files\Alice's Crystal\crystal.exe"),
+            Path::new(redist_path),
+            Path::new(verifier_path),
         );
-        assert!(script.contains(r"C:\Users\Alice''s PC\Temp\directx_Jun2010_redist.exe"));
-        assert!(script.contains(r"C:\Program Files\Alice''s Crystal\crystal.exe"));
+        assert!(
+            !script.contains('\u{2019}') && !script.contains('\u{2018}') && !script.contains("calc.exe"),
+            "PowerShell script must not embed raw path characters or Unicode smart quotes"
+        );
+        let expected_redist_b64 = encode_base64(redist_path.as_bytes());
+        let expected_verifier_b64 = encode_base64(verifier_path.as_bytes());
+        assert!(script.contains(&format!(
+            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{expected_redist_b64}'))"
+        )));
+        assert!(script.contains(&format!(
+            "[System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{expected_verifier_b64}'))"
+        )));
+        assert_eq!(
+            String::from_utf8(crate::import::decode_base64(&expected_redist_b64).unwrap()).unwrap(),
+            redist_path
+        );
         assert!(script.contains("--verify-ms-authenticode"));
         assert!(script.contains("DXSETUP.exe"));
+
+        // `escape_cmd_delayed_path` / `build_elevated_dx9_cmd_args` must reject `%VAR%` and control chars.
+        assert!(
+            build_elevated_dx9_cmd_args(
+                Path::new(r"C:\Users\%TEMP%\directx_Jun2010_redist.exe"),
+                Path::new(r"C:\Windows\Temp\CrystalDX9-1234"),
+                Path::new(r"C:\Windows\System32\icacls.exe"),
+                Path::new(r"C:\Crystal\crystal.exe"),
+            )
+            .is_err()
+        );
+        assert!(
+            escape_cmd_delayed_path(Path::new("C:\\Users\\Alice\x07\\directx.exe")).is_err()
+        );
+        assert!(
+            escape_cmd_delayed_path(Path::new("C:\\Users\\Alice\t\\directx.exe")).is_err()
+        );
 
         assert_eq!(
             normalize_win32_final_path("\\\\?\\C:\\Users\\Alice\\Temp\\vc_redist.x86.exe\0"),

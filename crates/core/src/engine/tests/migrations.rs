@@ -656,7 +656,7 @@ fn heal_windows_legacy_dxvk_migrates_early_1_3_0_without_user_deleting_files() {
     assert!(!auto_install);
     assert_eq!(cfg.installations[0].wrapper, GraphicsWrapper::DgVoodoo2);
     assert_eq!(cfg.accounts[1].eco, EcoMode::Full);
-    assert!(!cfg.accounts[1].block_unfocused_pad);
+    assert!(cfg.accounts[1].block_unfocused_pad);
     assert!(graphics::dgvoodoo_installed(&graphics::dgvoodoo_dir(&root)));
 
     cfg.accounts[1].eco = EcoMode::default_zero_gpu();

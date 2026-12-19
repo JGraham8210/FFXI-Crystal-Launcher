@@ -426,12 +426,16 @@ impl Engine {
         ) {
             Ok(targets) => {
                 if let Some(ref wdir) = windower_dir {
-                    if let Err(err) = hook_manager::toggle_windower_autoload(
-                        wdir,
-                        HookItemKind::Addon,
-                        "xiris",
-                        true,
-                    ) {
+                    let skip_autoload = self.config.settings.windower_prefer_init_txt
+                        || hook_manager::windower_init_loads_item(wdir, HookItemKind::Addon, "xiris");
+                    if !skip_autoload
+                        && let Err(err) = hook_manager::toggle_windower_autoload(
+                            wdir,
+                            HookItemKind::Addon,
+                            "xiris",
+                            true,
+                        )
+                    {
                         self.logs.warn(
                             "graphics",
                             format!("Could not enable Windower autoload for XIris addon: {err}"),

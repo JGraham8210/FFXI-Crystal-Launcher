@@ -32,6 +32,7 @@ mod http_fxpk_stream;
 mod lzms;
 pub(crate) mod lzx;
 pub(crate) mod msi_cfb;
+mod msi_codepage;
 mod tar;
 #[cfg(test)]
 mod direct_tests;
@@ -498,6 +499,8 @@ pub fn probe_local_installer(
     let mut leg_percents = vec![0u8; 5];
 
     let legacy_prefix = format!("ffxifullsetup_{}", fxpk_tar::region_path_seg(region));
+    let mut dir_files: Vec<(String, PathBuf, u64)> = Vec::new();
+    let mut completed_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let p = entry.path();
@@ -506,62 +509,74 @@ pub fn probe_local_installer(
             }
             let lower = entry.file_name().to_string_lossy().to_ascii_lowercase();
             let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-
-            if let Some(pnum) = fxpk_tar::parse_fxpk_part_number(region, &lower) {
-                saw_any_fxpk = true;
-                let idx = pnum - 1;
-                if idx >= fxpk_percents.len() {
-                    fxpk_percents.resize(idx + 1, 0);
-                }
-                if lower.ends_with(".crystal-part") {
-                    fxpk_partial += 1;
-                    let state = ChunkState::load_any(&state_path_for_staging(&p));
-                    let partial_bytes = state.as_ref().map(ChunkState::completed_bytes).unwrap_or(len);
-                    fxpk_bytes = fxpk_bytes.saturating_add(partial_bytes);
-                    let pct = state
-                        .map(|s| {
-                            ((s.completed_bytes().saturating_mul(100)) / s.total_size.max(1))
-                                .min(99) as u8
-                        })
-                        .unwrap_or(1);
-                    fxpk_percents[idx] = fxpk_percents[idx].max(pct);
-                } else {
-                    fxpk_downloaded += 1;
-                    fxpk_bytes = fxpk_bytes.saturating_add(len);
-                    if pnum == 1 {
-                        fxpk_has_p01 = true;
-                    }
-                    fxpk_percents[idx] = 100;
-                }
-                continue;
+            if !lower.ends_with(".crystal-part") && !lower.ends_with(".crystal-state") && len > 0 {
+                completed_files.insert(lower.clone());
             }
+            dir_files.push((lower, p, len));
+        }
+    }
 
-            let leg_idx = (1..=5).find(|n| lower.contains(&format!("part{n}"))).map(|n| n - 1);
-            if lower.ends_with(".crystal-part") && lower.starts_with(&legacy_prefix) {
-                leg_partial += 1;
+    for (lower, p, len) in dir_files {
+        if let Some(base_lower) = lower.strip_suffix(".crystal-part")
+            && completed_files.contains(base_lower)
+        {
+            continue;
+        }
+
+        if let Some(pnum) = fxpk_tar::parse_fxpk_part_number(region, &lower) {
+            saw_any_fxpk = true;
+            let idx = pnum - 1;
+            if idx >= fxpk_percents.len() {
+                fxpk_percents.resize(idx + 1, 0);
+            }
+            if lower.ends_with(".crystal-part") {
+                fxpk_partial += 1;
                 let state = ChunkState::load_any(&state_path_for_staging(&p));
                 let partial_bytes = state.as_ref().map(ChunkState::completed_bytes).unwrap_or(len);
-                leg_bytes = leg_bytes.saturating_add(partial_bytes);
-                if let Some(i) = leg_idx {
-                    let pct = state
-                        .map(|s| {
-                            ((s.completed_bytes().saturating_mul(100)) / s.total_size.max(1))
-                                .min(99) as u8
-                        })
-                        .unwrap_or(1);
-                    leg_percents[i] = leg_percents[i].max(pct);
+                fxpk_bytes = fxpk_bytes.saturating_add(partial_bytes);
+                let pct = state
+                    .map(|s| {
+                        ((s.completed_bytes().saturating_mul(100)) / s.total_size.max(1)).min(99)
+                            as u8
+                    })
+                    .unwrap_or(1);
+                fxpk_percents[idx] = fxpk_percents[idx].max(pct);
+            } else {
+                fxpk_downloaded += 1;
+                fxpk_bytes = fxpk_bytes.saturating_add(len);
+                if pnum == 1 {
+                    fxpk_has_p01 = true;
                 }
-            } else if lower.starts_with(&legacy_prefix)
-                && (lower.ends_with(".exe") || lower.ends_with(".rar"))
-            {
-                leg_downloaded += 1;
-                leg_bytes = leg_bytes.saturating_add(len);
-                if lower.contains("part1") && lower.ends_with(".exe") {
-                    leg_has_part1 = true;
-                }
-                if let Some(i) = leg_idx {
-                    leg_percents[i] = 100;
-                }
+                fxpk_percents[idx] = 100;
+            }
+            continue;
+        }
+
+        let leg_idx = (1..=5).find(|n| lower.contains(&format!("part{n}"))).map(|n| n - 1);
+        if lower.ends_with(".crystal-part") && lower.starts_with(&legacy_prefix) {
+            leg_partial += 1;
+            let state = ChunkState::load_any(&state_path_for_staging(&p));
+            let partial_bytes = state.as_ref().map(ChunkState::completed_bytes).unwrap_or(len);
+            leg_bytes = leg_bytes.saturating_add(partial_bytes);
+            if let Some(i) = leg_idx {
+                let pct = state
+                    .map(|s| {
+                        ((s.completed_bytes().saturating_mul(100)) / s.total_size.max(1)).min(99)
+                            as u8
+                    })
+                    .unwrap_or(1);
+                leg_percents[i] = leg_percents[i].max(pct);
+            }
+        } else if lower.starts_with(&legacy_prefix)
+            && (lower.ends_with(".exe") || lower.ends_with(".rar"))
+        {
+            leg_downloaded += 1;
+            leg_bytes = leg_bytes.saturating_add(len);
+            if lower.contains("part1") && lower.ends_with(".exe") {
+                leg_has_part1 = true;
+            }
+            if let Some(i) = leg_idx {
+                leg_percents[i] = 100;
             }
         }
     }

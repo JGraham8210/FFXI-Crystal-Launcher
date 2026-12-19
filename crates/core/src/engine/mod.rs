@@ -15,6 +15,7 @@ mod layout;
 mod poll;
 mod poll_host;
 mod private_launch;
+mod settings_sync;
 mod snapshot;
 mod social_extras;
 mod standby;
@@ -26,9 +27,9 @@ mod updates_tools;
 mod tests;
 
 pub use types::{
-    ffxiah_server_id, AccountLamp, AccountSelectionFilter, AccountView, AppSnapshot,
-    CrashedAccountView, EngineAction, LastUpdateResult, LsbOpStatus, NewsFilter, PadPreset,
-    FFXIAH_SERVERS,
+    ffxiah_server_id, AccountLamp, AccountOverrideDiagnostics, AccountSelectionFilter, AccountView,
+    AppSnapshot, CopySettingsScope, CrashedAccountView, EngineAction, LastUpdateResult,
+    LsbOpStatus, NewsFilter, PadPreset, FFXIAH_SERVERS,
 };
 
 use import_merge::{
@@ -53,6 +54,7 @@ use crate::discovery::{
 };
 use crate::game_settings::{self, GameSettingsBackup};
 use crate::graphics::{self, DgVoodooProgress, XIrisAddonStatus, XIrisUpdateState};
+use crate::hook_manager::WindowerProfileDisplay;
 use crate::hotkeys::{FiredHotkey, HotkeyManager};
 #[cfg(windows)]
 use crate::import::crystal_v1_data_dir;
@@ -226,6 +228,9 @@ pub struct Engine {
     cached_forest_detected: bool,
     cached_install_exists: HashMap<String, bool>,
     cached_install_has_patch_ver: HashMap<String, bool>,
+    cached_windower_profile_displays: Vec<WindowerProfileDisplay>,
+    cached_dgvoodoo_forced_resolution: Option<String>,
+    last_hotkey_tracked_games: Vec<(String, u32)>,
     pending_layout_save_due: Option<Instant>,
     lsb_state: private_launch::LsbEngineState,
     hook_mgr: hook_manager_ops::HookManagerEngineState,
@@ -675,13 +680,18 @@ impl Engine {
             cached_forest_detected: false,
             cached_install_exists: HashMap::new(),
             cached_install_has_patch_ver: HashMap::new(),
+            cached_windower_profile_displays: Vec::new(),
+            cached_dgvoodoo_forced_resolution: None,
+            last_hotkey_tracked_games: Vec::new(),
             pending_layout_save_due: None,
             lsb_state,
             hook_mgr,
         };
+        engine.drain_hotkey_errors();
         engine.refresh_install_metadata();
         engine.refresh_fs_probe_cache();
         engine.reattach_live_sessions();
+        engine.sync_hotkey_tracked_games();
         engine.spawn_news_fetch();
         if engine.config.settings.warm_standby {
             engine.spawn_startup_prefetch_all();

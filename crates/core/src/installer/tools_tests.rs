@@ -216,3 +216,57 @@ use super::*;
             .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()));
         assert_eq!(warm_verb.as_deref(), Some("runinprefix"));
     }
+
+    #[test]
+    fn commit_staged_tool_binary_replaces_readonly_and_cleans_staging_on_error() {
+        let tmp = TestDir::new("windower-commit");
+        let final_exe = tmp.join("Windower.exe");
+        let staging = tmp.join(".crystal-windower.part");
+
+        // Replaces an existing read-only Windower.exe atomically.
+        std::fs::write(&final_exe, b"old-windower").unwrap();
+        let mut perms = std::fs::metadata(&final_exe).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&final_exe, perms).unwrap();
+        std::fs::write(&staging, b"new-windower").unwrap();
+        commit_staged_tool_binary(&staging, &final_exe).unwrap();
+        assert_eq!(std::fs::read(&final_exe).unwrap(), b"new-windower");
+        assert!(!staging.exists());
+
+        // On rename failure (target is a directory), existing target is never deleted and staging is cleaned up.
+        let dir_target = tmp.join("existing-dir");
+        std::fs::create_dir(&dir_target).unwrap();
+        let staging2 = tmp.join(".crystal-windower2.part");
+        std::fs::write(&staging2, b"candidate").unwrap();
+        assert!(commit_staged_tool_binary(&staging2, &dir_target).is_err());
+        assert!(dir_target.is_dir(), "existing target must not be deleted prematurely");
+        assert!(!staging2.exists(), "staging .part file must be removed on error");
+    }
+
+    #[test]
+    fn expand_archive_powershell_script_encodes_unicode_smart_quotes_safely() {
+        let zip = std::path::Path::new(r"C:\Users\Alice’s Archive; calc.exe\ashita.zip");
+        let dst = std::path::Path::new(r"C:\Games\‘Ashita’\out");
+        let script = build_expand_archive_ps_script(zip, dst);
+        assert!(
+            !script.contains('\u{2019}')
+                && !script.contains('\u{2018}')
+                && !script.contains("calc.exe"),
+            "Expand-Archive PowerShell script must never interpolate raw path characters"
+        );
+        let zip_b64 = crate::prereqs::encode_base64(zip.to_string_lossy().as_bytes());
+        let dst_b64 = crate::prereqs::encode_base64(dst.to_string_lossy().as_bytes());
+        assert!(script.contains(&format!("FromBase64String('{zip_b64}')")));
+        assert!(script.contains(&format!("FromBase64String('{dst_b64}')")));
+        assert!(script.contains("Expand-Archive -Force -LiteralPath $zip -DestinationPath $dst"));
+
+        let encoded = crate::prereqs::encode_powershell_encoded_command(&script);
+        let raw = crate::import::decode_base64(&encoded).unwrap();
+        let utf16: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
+            .collect();
+        assert_eq!(String::from_utf16(&utf16).unwrap(), script);
+    }

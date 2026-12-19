@@ -134,7 +134,7 @@ echo "Installed Crystal Launcher into $DEST"
 EOF
 chmod 0755 "$STAGE/install.sh"
 
-tar -C "$ROOT/dist" -czf "$ARCHIVE" "$(basename "$STAGE")"
+tar --owner=0 --group=0 --numeric-owner -C "$ROOT/dist" -czf "$ARCHIVE" "$(basename "$STAGE")"
 HASH="$(sha256sum "$ARCHIVE" | awk '{ print $1 }')"
 echo "$HASH  $(basename "$ARCHIVE")" > "$ROOT/dist/SHA256SUMS-Linux-x86_64.txt"
 SIZE="$(stat -c%s "$ARCHIVE")"

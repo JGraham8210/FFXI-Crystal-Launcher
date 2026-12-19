@@ -21,7 +21,7 @@ use super::tar::TarSink;
 use super::{InstallerError, IO_BUF_BYTES};
 use crate::updater::{run_polp_direct_work, DirectManifestSnapshot};
 use crate::util::{format_bytes, reject_if_symlink};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -35,8 +35,8 @@ const MAX_INMEM_MSI_BYTES: u64 = 512 * 1024 * 1024;
 enum ActiveTarEntry {
     Ignore,
     MsiBuffer { is_pol: bool, buf: Vec<u8> },
-    StreamCab(Box<StreamingCabFeeder>),
-    SpillCab { path: PathBuf, writer: BufWriter<File> },
+    StreamCab { name: String, feeder: Box<StreamingCabFeeder> },
+    SpillCab { name: String, path: PathBuf, writer: BufWriter<File> },
     DirectXFile { writer: BufWriter<File> },
 }
 
@@ -54,12 +54,50 @@ struct DirectInstallTarSink<'a> {
     abort: Arc<AtomicBool>,
     active: ActiveTarEntry,
     ffxi_targets: Option<Arc<HashMap<String, CabExtractTarget>>>,
-    deferred_ffxi_cabs: Vec<PathBuf>,
+    expected_ffxi_cabs: HashSet<String>,
+    seen_ffxi_cabs: HashSet<String>,
+    deferred_ffxi_cabs: Vec<(String, PathBuf)>,
     pol_pkg: Option<ParsedMsiPackage>,
     ffxi_pkg: Option<ParsedMsiPackage>,
     pol_indices_out: Vec<usize>,
     ffxi_indices_out: Vec<usize>,
     dx_dir_out: Option<PathBuf>,
+}
+
+/// Extract normalized lowercase filenames of all external (non-`#`-embedded) cabinets declared
+/// in an MSI package's `Media` table.
+pub(super) fn external_media_cab_names(pkg: &ParsedMsiPackage) -> HashSet<String> {
+    pkg.media
+        .iter()
+        .filter_map(|m| {
+            let cab = m.cabinet.trim();
+            if cab.is_empty() || cab.starts_with('#') {
+                return None;
+            }
+            let base = cab.rsplit(['\\', '/']).next().unwrap_or(cab).trim();
+            (!base.is_empty()).then(|| base.to_ascii_lowercase())
+        })
+        .collect()
+}
+
+/// Verify that every external cabinet declared in `ffxi_pkg.media` actually arrived during
+/// streaming before `patch.ver` is stamped.
+pub(super) fn verify_all_declared_cabs_arrived(
+    ffxi_pkg: &ParsedMsiPackage,
+    seen_cabs: &HashSet<String>,
+) -> Result<(), InstallerError> {
+    let mut missing: Vec<String> = external_media_cab_names(ffxi_pkg)
+        .into_iter()
+        .filter(|cab| !seen_cabs.contains(cab))
+        .collect();
+    if !missing.is_empty() {
+        missing.sort();
+        return Err(InstallerError::Extract(format!(
+            "official archive missing declared FFXI cabinet(s): {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 impl DirectInstallTarSink<'_> {
@@ -188,20 +226,26 @@ impl TarSink for DirectInstallTarSink<'_> {
             return Ok(());
         }
 
-        if fname.starts_with("data") && fname.ends_with(".cab") {
+        if fname.ends_with(".cab") && is_safe_single_filename(&fname) {
             if let Some(ref targets) = self.ffxi_targets {
-                let feeder = StreamingCabFeeder::new(
-                    Arc::clone(&self.cab_pool),
-                    fname,
-                    false,
-                    Arc::clone(targets),
-                );
-                self.active = ActiveTarEntry::StreamCab(Box::new(feeder));
-            } else if is_safe_single_filename(&fname) {
+                if self.expected_ffxi_cabs.contains(&fname) {
+                    let feeder = StreamingCabFeeder::new(
+                        Arc::clone(&self.cab_pool),
+                        fname.clone(),
+                        false,
+                        Arc::clone(targets),
+                    );
+                    self.active = ActiveTarEntry::StreamCab {
+                        name: fname,
+                        feeder: Box::new(feeder),
+                    };
+                }
+            } else {
                 let path = self.ensure_stage_dir()?.join(&fname);
                 reject_if_symlink(&path).map_err(|e| InstallerError::Extract(e.to_string()))?;
                 let file = File::create(&path)?;
                 self.active = ActiveTarEntry::SpillCab {
+                    name: fname,
                     path,
                     writer: BufWriter::with_capacity(IO_BUF_BYTES, file),
                 };
@@ -224,7 +268,7 @@ impl TarSink for DirectInstallTarSink<'_> {
                 buf.extend_from_slice(data);
                 Ok(())
             }
-            ActiveTarEntry::StreamCab(cab) => cab.feed(data),
+            ActiveTarEntry::StreamCab { feeder, .. } => feeder.feed(data),
             ActiveTarEntry::SpillCab { writer, .. } | ActiveTarEntry::DirectXFile { writer } => {
                 writer.write_all(data)?;
                 Ok(())
@@ -240,13 +284,22 @@ impl TarSink for DirectInstallTarSink<'_> {
                 writer.flush()?;
                 Ok(())
             }
-            ActiveTarEntry::SpillCab { path, mut writer } => {
+            ActiveTarEntry::SpillCab {
+                name,
+                path,
+                mut writer,
+            } => {
                 writer.flush()?;
                 drop(writer);
-                self.deferred_ffxi_cabs.push(path);
+                self.deferred_ffxi_cabs.retain(|(n, _)| n != &name);
+                self.deferred_ffxi_cabs.push((name, path));
                 Ok(())
             }
-            ActiveTarEntry::StreamCab(cab) => cab.finish(),
+            ActiveTarEntry::StreamCab { name, feeder } => {
+                feeder.finish()?;
+                self.seen_ffxi_cabs.insert(name);
+                Ok(())
+            }
             ActiveTarEntry::MsiBuffer { is_pol: true, buf } => {
                 let mut db = MsiDatabase::from_bytes(buf)?;
                 let pkg = db.parse_package()?;
@@ -287,8 +340,13 @@ impl TarSink for DirectInstallTarSink<'_> {
                 }
                 self.ffxi_indices_out = indices;
                 drop(db);
+                let expected_cabs = external_media_cab_names(&pkg);
                 let targets_arc = Arc::new(targets);
-                for cab in std::mem::take(&mut self.deferred_ffxi_cabs) {
+                for (cab_name, cab) in std::mem::take(&mut self.deferred_ffxi_cabs) {
+                    if !expected_cabs.contains(&cab_name) {
+                        let _ = fs::remove_file(&cab);
+                        continue;
+                    }
                     let res = feed_cab_file_to_pool(
                         &cab,
                         &self.cab_pool,
@@ -298,7 +356,9 @@ impl TarSink for DirectInstallTarSink<'_> {
                     );
                     let _ = fs::remove_file(&cab);
                     res?;
+                    self.seen_ffxi_cabs.insert(cab_name);
                 }
+                self.expected_ffxi_cabs = expected_cabs;
                 self.ffxi_targets = Some(targets_arc);
                 self.ffxi_pkg = Some(pkg);
                 Ok(())
@@ -457,6 +517,8 @@ where
         abort: Arc::clone(&shared_abort),
         active: ActiveTarEntry::Ignore,
         ffxi_targets: None,
+        expected_ffxi_cabs: HashSet::new(),
+        seen_ffxi_cabs: HashSet::new(),
         deferred_ffxi_cabs: Vec::new(),
         pol_pkg: None,
         ffxi_pkg: None,
@@ -619,6 +681,12 @@ where
         }
         InstallerError::Extract("FINAL_FANTASY_XI.msi missing from official archive".into())
     })?;
+    if let Err(err) = verify_all_declared_cabs_arrived(&ffxi_pkg, &sink.seen_ffxi_cabs) {
+        if stage_created {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        return Err(err);
+    }
     let stage_dir_cleanup = if sink.dx_dir_out.is_some() {
         Some(stage_dir)
     } else {

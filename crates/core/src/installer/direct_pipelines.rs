@@ -4,12 +4,13 @@ use super::cab_lzx::ExtractedFileStamp;
 use super::cab_stream::{feed_cab_file_to_pool, CabWorkerPool, StreamingCabFeeder};
 use super::direct_cli::{write_progress_step, DirectInstallSpec};
 use super::direct_install::{
-    plan_msi_vs_polp, precreate_confined_target_dirs, DirectExtractOutput,
+    plan_msi_vs_polp, plan_win_dirs_for_spec, precreate_confined_target_dirs, DirectExtractOutput,
 };
-use super::msi_cfb::MsiDatabase;
+use super::direct_reg::{build_registration_plan_from_msis, validate_registration_plan_for_apply};
+use super::msi_cfb::{MsiDatabase, ParsedMsiPackage};
 use super::InstallerError;
 use crate::updater::{run_polp_direct_work, DirectManifestSnapshot, UpdaterError};
-use crate::util::{format_bytes, reject_if_symlink};
+use crate::util::{format_bytes, reject_ancestor_symlinks};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -99,6 +100,26 @@ pub(super) fn is_safe_single_filename(name: &str) -> bool {
         && name != "."
 }
 
+/// Pre-flight validate parsed local MSI packages against the strict PlayOnline/FFXI registry
+/// & ProgID allowlist BEFORE creating target directories or extracting any CAB files.
+pub(super) fn validate_extracted_msis_registration(
+    spec: &DirectInstallSpec,
+    pol_pkg: &ParsedMsiPackage,
+    ffxi_pkg: &ParsedMsiPackage,
+) -> Result<(), InstallerError> {
+    let (pol_win_dir, ffxi_win_dir) = plan_win_dirs_for_spec(spec);
+    let candidate_plan = build_registration_plan_from_msis(
+        spec.region,
+        pol_pkg,
+        ffxi_pkg,
+        &pol_win_dir,
+        &ffxi_win_dir,
+        Vec::new(),
+        None,
+    );
+    validate_registration_plan_for_apply(&candidate_plan)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "internal helper coordinating pre-extracted MSIs with concurrent POLP updates"
@@ -116,10 +137,13 @@ pub(super) fn install_from_extracted_msis<F>(
 where
     F: FnMut(u8, &str, &str, u64, u64) + Send,
 {
+    reject_ancestor_symlinks(pol_msi_path).map_err(|e| InstallerError::Extract(e.to_string()))?;
+    reject_ancestor_symlinks(ffxi_msi_path).map_err(|e| InstallerError::Extract(e.to_string()))?;
     let mut pol_db = MsiDatabase::open(pol_msi_path)?;
     let pol_pkg = pol_db.parse_package()?;
     let mut ffxi_db = MsiDatabase::open(ffxi_msi_path)?;
     let ffxi_pkg = ffxi_db.parse_package()?;
+    validate_extracted_msis_registration(spec, &pol_pkg, &ffxi_pkg)?;
 
     let (pol_targets, pol_indices) = plan_msi_vs_polp(&pol_pkg, &spec.pol_dir, pol_snap)?;
     let (ffxi_targets, ffxi_indices) = plan_msi_vs_polp(&ffxi_pkg, &spec.ffxi_dir, ffxi_snap)?;
@@ -155,7 +179,7 @@ where
                 ffxi_msi_dir,
                 std::ffi::OsStr::new(&m.cabinet),
             );
-            reject_if_symlink(&p).map_err(|e| InstallerError::Extract(e.to_string()))?;
+            reject_ancestor_symlinks(&p).map_err(|e| InstallerError::Extract(e.to_string()))?;
             if !p.is_file() {
                 return Err(InstallerError::Extract(format!(
                     "missing required installer cabinet '{}'",

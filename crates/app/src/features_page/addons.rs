@@ -1,6 +1,18 @@
-use super::addons_github::render_github_install_panel;
+use super::addons_github::{append_github_toolbar_actions, render_github_install_panel};
+pub use super::addons_order::AddonsFilter;
+use super::addons_order::{
+    compute_active_order_meta, count_active_hook_items, filter_and_sort_items,
+    render_edit_init_txt_btn, render_exec_rank_badge, render_readonly_script_pill,
+    render_reorder_controls, render_windower_duplicate_badge, render_windower_overlap_banner,
+    render_windower_prefer_init_row, resolve_item_order_state, via_script_badge_label,
+    windower_init_count_badge, ActiveOrderMeta,
+};
 use super::addons_profiles::render_windower_profiles_panel;
 use super::FeaturesTab;
+use crate::runtime::validate_safe_browser_url;
+use crate::sanitize::{
+    display_ashita_ini_name, display_ashita_script_name, is_stock_ashita_script,
+};
 use crate::settings_page::SettingsTab;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
@@ -17,36 +29,7 @@ use crystal_core::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AddonsFilter { #[default] All, Enabled, Installed, Catalog, Plugins, Addons, PolPlugins }
-
-impl AddonsFilter {
-    const WINDOWER_ALL: [Self; 6] = [Self::All, Self::Enabled, Self::Installed, Self::Catalog, Self::Plugins, Self::Addons];
-    const ASHITA_ALL: [Self; 5] = [Self::All, Self::Enabled, Self::Plugins, Self::Addons, Self::PolPlugins];
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::All => "All", Self::Enabled => "Enabled", Self::Installed => "Installed", Self::Catalog => "Catalog",
-            Self::Plugins => "Plugins", Self::Addons => "Addons", Self::PolPlugins => "POL Plugins",
-        }
-    }
-
-    const fn valid_for(self, tool: HookManagerTool) -> bool {
-        match tool {
-            HookManagerTool::Windower4 => !matches!(self, Self::PolPlugins),
-            HookManagerTool::Ashita4 => !matches!(self, Self::Installed | Self::Catalog),
-        }
-    }
-
-    fn matches(self, item: &HookManagedItem) -> bool {
-        match self {
-            Self::All => true, Self::Enabled => item.enabled, Self::Installed => item.installed,
-            Self::Catalog => !item.installed, Self::Plugins => item.kind == HookItemKind::Plugin,
-            Self::Addons => item.kind == HookItemKind::Addon, Self::PolPlugins => item.kind == HookItemKind::PolPlugin,
-        }
-    }
-}
+use std::collections::HashMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddonsInputField { Search, ProfileName, GithubUrl }
@@ -124,24 +107,6 @@ impl CrystalApp {
     }
 }
 
-use crate::runtime::validate_safe_browser_url;
-
-fn item_matches_query(item: &HookManagedItem, q_lower: &str) -> bool {
-    q_lower.is_empty()
-        || item.name.to_ascii_lowercase().contains(q_lower)
-        || item.description.to_ascii_lowercase().contains(q_lower)
-        || item.author.to_ascii_lowercase().contains(q_lower)
-        || item.kind.label().to_ascii_lowercase().contains(q_lower)
-}
-
-fn filter_and_sort_items<'a>(items: &'a [HookManagedItem], filter: AddonsFilter, query: &str) -> Vec<&'a HookManagedItem> {
-    let q_lower = query.trim().to_ascii_lowercase();
-    let mut visible: Vec<&HookManagedItem> = items.iter().filter(|it| filter.matches(it) && item_matches_query(it, &q_lower)).collect();
-    let rank = |it: &HookManagedItem| -> u8 { if it.enabled { 0 } else if it.installed { 1 } else { 2 } };
-    visible.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase())).then_with(|| a.name.cmp(&b.name)));
-    visible
-}
-
 fn toolbar_icon_btn(
     id: &'static str,
     icon_path: &'static str,
@@ -157,6 +122,9 @@ fn toolbar_icon_btn(
 struct ItemRowCtx<'a> {
     tool: HookManagerTool,
     any_windower_addon_enabled: bool,
+    has_non_init_windower_addon: bool,
+    allow_reorder: bool,
+    order_meta: &'a HashMap<(HookItemKind, String), ActiveOrderMeta>,
     any_install_busy: bool,
     busy_item: Option<&'a (HookManagerTool, HookItemKind, String)>,
     confirm_uninstall: Option<&'a (HookItemKind, String)>,
@@ -172,8 +140,8 @@ pub(super) fn render_addons_pane(
     let hm = &snap.hook_manager;
     let active_tool = ui.resolved_tool(hm);
     let active_filter = if ui.filter.valid_for(active_tool) { ui.filter } else { AddonsFilter::All };
-    let w_enabled = hm.windower_items.iter().filter(|i| i.enabled).count();
-    let a_enabled = hm.ashita_items.iter().filter(|i| i.enabled).count();
+    let w_enabled = count_active_hook_items(&hm.windower_items);
+    let a_enabled = count_active_hook_items(&hm.ashita_items);
     let active_detected = match active_tool {
         HookManagerTool::Windower4 => hm.windower_detected,
         HookManagerTool::Ashita4 => hm.ashita_detected,
@@ -246,10 +214,14 @@ pub(super) fn render_addons_pane(
         HookManagerTool::Windower4 => &AddonsFilter::WINDOWER_ALL,
         HookManagerTool::Ashita4 => &AddonsFilter::ASHITA_ALL,
     };
-    let visible = filter_and_sort_items(raw_items, active_filter, &ui.search_query);
+    let visible = filter_and_sort_items(active_tool, raw_items, active_filter, &ui.search_query);
+    let order_meta = compute_active_order_meta(active_tool, raw_items);
     let row_ctx = ItemRowCtx {
         tool: active_tool,
         any_windower_addon_enabled: hm.windower_items.iter().any(|i| i.kind == HookItemKind::Addon && i.enabled),
+        has_non_init_windower_addon: hm.windower_items.iter().any(|i| i.kind == HookItemKind::Addon && i.enabled && !i.via_init_txt),
+        allow_reorder: ui.search_query.is_empty(),
+        order_meta: &order_meta,
         any_install_busy: hm.busy_item.is_some() || hm.github_check_busy || hm.github_batch_busy,
         busy_item: hm.busy_item.as_ref(),
         confirm_uninstall: ui.confirm_uninstall.as_ref(),
@@ -316,65 +288,6 @@ pub(super) fn render_addons_pane(
     })
 }
 
-fn append_github_toolbar_actions(
-    row: Div,
-    id_suffix: &str,
-    hm: &HookManagerInventory,
-    ui: &AddonsUiState,
-    theme: SkylineTheme,
-    cx: &mut Context<CrystalApp>,
-) -> Div {
-    let gh_busy = hm.github_check_busy || hm.github_batch_busy || hm.busy_item.is_some();
-    let upd_count = hm.github_updates_available;
-    row.child(
-        pill_toggle(
-            SharedString::from(format!("addons-github-toggle-{id_suffix}")),
-            t("+ GitHub"),
-            ui.github_open,
-            theme,
-            cx.listener(|this, _, _, cx| {
-                this.addons_ui.github_open = !this.addons_ui.github_open;
-                this.addons_ui.active_input =
-                    this.addons_ui.github_open.then_some(AddonsInputField::GithubUrl);
-                cx.notify();
-            }),
-        )
-        .whitespace_nowrap(),
-    )
-    .when(hm.github_tracked_count > 0, |r| {
-        r.child(
-            action_btn(
-                SharedString::from(format!("addons-gh-check-{id_suffix}")),
-                if hm.github_check_busy { t("Checking…") } else { t("Check GitHub") },
-                false,
-                theme,
-                cx.listener(move |this, _, _, cx| {
-                    if gh_busy { return; }
-                    this.addons_ui.dismissed_notice = None;
-                    this.dispatch(EngineAction::CheckGithubAddonUpdates, cx);
-                }),
-            )
-            .whitespace_nowrap()
-            .when(gh_busy, |b| b.opacity(0.6).cursor_default()),
-        )
-        .when(upd_count > 0 && !gh_busy, |r2| {
-            r2.child(
-                action_btn(
-                    SharedString::from(format!("addons-gh-upd-all-{id_suffix}")),
-                    fmt::github_update_all_count(upd_count),
-                    true,
-                    theme,
-                    cx.listener(|this, _, _, cx| {
-                        this.addons_ui.dismissed_notice = None;
-                        this.dispatch(EngineAction::UpdateAllGithubAddons, cx);
-                    }),
-                )
-                .whitespace_nowrap(),
-            )
-        })
-    })
-}
-
 fn render_windower_context(
     root: Div,
     snap: &AppSnapshot,
@@ -386,7 +299,9 @@ fn render_windower_context(
     let hm = &snap.hook_manager;
     let w_installed = hm.windower_items.iter().filter(|i| i.installed).count();
     let cat_busy = hm.windower_catalog_busy;
+    let prefer_init = snap.windower_prefer_init_txt;
     let right = append_github_toolbar_actions(hstack(8.0).flex_wrap(), "w", hm, ui, theme, cx)
+        .child(render_edit_init_txt_btn(theme, cx))
         .child(
             pill_toggle("addons-profiles-toggle", t("Profile settings"), ui.profiles_open, theme, cx.listener(|this, _, _, cx| {
                 let snap = this.engine.snapshot();
@@ -411,12 +326,24 @@ fn render_windower_context(
             .when(cat_busy, |b| b.opacity(0.65).cursor_default()),
         );
     root.child(
-        card(12.0, 10.0, theme).child(
-            hbetween(10.0)
-                .flex_wrap()
-                .child(txt(12.5, theme.sub, fmt::hook_counts_summary(w_enabled, w_installed, hm.windower_items.len())).whitespace_nowrap())
-                .child(right),
-        ),
+        card(12.0, 10.0, theme)
+            .child(
+                hbetween(10.0)
+                    .flex_wrap()
+                    .child(
+                        hstack(8.0)
+                            .flex_wrap()
+                            .child(txt(12.5, theme.sub, fmt::hook_counts_summary(w_enabled, w_installed, hm.windower_items.len())).whitespace_nowrap())
+                            .when(hm.windower_init_txt_count > 0, |r| {
+                                r.child(pill_badge(windower_init_count_badge(hm.windower_init_txt_count), theme.ice, false))
+                            }),
+                    )
+                    .child(right),
+            )
+            .child(render_windower_prefer_init_row(prefer_init, theme, cx))
+            .when(hm.windower_overlap_count > 0, |c| {
+                c.child(render_windower_overlap_banner(hm.windower_overlap_count, theme, cx))
+            }),
     )
     .when(!hm.windower_catalog_loaded && !cat_busy, |col| {
         col.child(
@@ -433,6 +360,18 @@ fn render_windower_context(
     .when(ui.profiles_open, |col| col.child(render_windower_profiles_panel(snap, ui, theme, cx)))
 }
 
+fn format_ashita_script_badge(script_name: &str, privacy_mode: bool) -> Option<String> {
+    let disp = display_ashita_script_name(script_name, privacy_mode);
+    if disp.trim().is_empty() {
+        return None;
+    }
+    if privacy_mode && !is_stock_ashita_script(&disp) {
+        Some(disp)
+    } else {
+        Some(fmt::hook_script_badge(&disp))
+    }
+}
+
 fn render_ashita_context(
     root: Div,
     snap: &AppSnapshot,
@@ -441,9 +380,14 @@ fn render_ashita_context(
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
+    let privacy_on = snap.settings.privacy_mode;
     let hm = &snap.hook_manager;
-    let sel_ini = if hm.ashita_selected_ini.is_empty() { t("Default").to_string() } else { sanitize_ui_text(&hm.ashita_selected_ini, 64, false) };
-    let script_disp = sanitize_ui_text(&hm.ashita_script_name, 64, false);
+    let sel_ini = if hm.ashita_selected_ini.trim().is_empty() {
+        t("Default").to_string()
+    } else {
+        display_ashita_ini_name(&hm.ashita_selected_ini, privacy_on)
+    };
+    let script_badge = format_ashita_script_badge(&hm.ashita_script_name, privacy_on);
     root.child(
         card(12.0, 10.0, theme)
             .child(
@@ -461,8 +405,8 @@ fn render_ashita_context(
                                 }))
                                 .min_w(px(176.0)).max_w(px(260.0)),
                             )
-                            .when(!script_disp.is_empty(), |r| {
-                                r.child(pill_badge(fmt::hook_script_badge(&script_disp), theme.ice, !is_japanese()))
+                            .when_some(script_badge, |r, badge| {
+                                r.child(pill_badge(badge, theme.ice, !is_japanese()))
                             }),
                     )
                     .child(append_github_toolbar_actions(
@@ -480,11 +424,17 @@ fn render_ashita_context(
                 c.child(inline_menu(theme).children(hm.ashita_boot_inis.iter().enumerate().map(|(i, ini)| {
                     let active = ini.eq_ignore_ascii_case(&hm.ashita_selected_ini);
                     let ini_val = ini.clone();
-                    menu_check_item(SharedString::from(format!("addons-ashita-ini-opt-{i}")), sanitize_ui_text(ini, 64, false), active, theme, cx.listener(move |this, _, _, cx| {
-                        this.addons_ui.ashita_ini_menu_open = false;
-                        this.addons_ui.dismissed_notice = None;
-                        this.dispatch(EngineAction::SelectAshitaBootIni { ini_name: ini_val.clone() }, cx);
-                    }))
+                    menu_check_item(
+                        SharedString::from(format!("addons-ashita-ini-opt-{i}")),
+                        display_ashita_ini_name(ini, privacy_on),
+                        active,
+                        theme,
+                        cx.listener(move |this, _, _, cx| {
+                            this.addons_ui.ashita_ini_menu_open = false;
+                            this.addons_ui.dismissed_notice = None;
+                            this.dispatch(EngineAction::SelectAshitaBootIni { ini_name: ini_val.clone() }, cx);
+                        }),
+                    )
                 })))
             }),
     )
@@ -534,11 +484,14 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
         HookItemKind::Addon => (t("Addon"), theme.ok),
         HookItemKind::PolPlugin => (t("POL Plugin"), theme.gold),
     };
-    let luacore_locked = tool == HookManagerTool::Windower4
-        && kind == HookItemKind::Plugin
-        && item.name.eq_ignore_ascii_case("LuaCore")
-        && item.enabled
-        && ctx.any_windower_addon_enabled;
+    let order_state = resolve_item_order_state(
+        tool,
+        item,
+        ctx.any_windower_addon_enabled,
+        ctx.has_non_init_windower_addon,
+        ctx.allow_reorder,
+        ctx.order_meta,
+    );
     let can_uninstall = item.installed
         && item.source != HookItemSource::Required
         && match tool {
@@ -571,6 +524,9 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                         .child(
                             hstack(6.0)
                                 .flex_wrap()
+                                .when_some(order_state.exec_rank, |r, rank| {
+                                    r.child(render_exec_rank_badge(rank, theme))
+                                })
                                 .child(pill_badge(kind_lbl, kind_tone, !is_japanese()))
                                 .child(bold_txt(13.0, theme.ink, clean_name.clone()).whitespace_nowrap())
                                 .when(!ver_label.is_empty(), |r| {
@@ -584,14 +540,16 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                 .when(item.source == HookItemSource::Required, |r| r.child(pill_badge(t("Required"), theme.gold, !is_japanese())))
                                 .when(gh.is_some(), |r| r.child(pill_badge("GitHub", theme.ice, !is_japanese())))
                                 .when(gh.is_none() && item.source == HookItemSource::Custom, |r| r.child(pill_badge(t("Custom"), theme.sub, !is_japanese())))
-                                .when(item.via_init_txt, |r| r.child(pill_badge(t("via init.txt"), theme.ice, !is_japanese()))),
+                                .when(item.via_init_txt, |r| {
+                                    r.child(pill_badge(via_script_badge_label(tool, item.init_txt_order), theme.ice, !is_japanese()))
+                                }),
                         )
                         .when(!clean_desc.is_empty(), |col| col.child(txt(11.5, theme.sub, clean_desc)))
                         .when_some(gh_cap_warn, |col, g| {
                             let labels: Vec<&str> = g.new_capabilities_warning.iter().map(|c| t(c.label())).collect();
                             col.child(txt(11.0, theme.warn, fmt::github_paused_caps_warning(&labels.join(", "))))
                         })
-                        .when(luacore_locked, |col| {
+                        .when(order_state.luacore_locked, |col| {
                             col.child(txt(11.0, theme.gold, phrase(
                                 "Required while any Windower addon is enabled.",
                                 "Windower の Lua アドオンが有効な間は必須のため無効化できません。",
@@ -669,8 +627,16 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                     cx.notify();
                                 })))
                             })
-                            .child(if luacore_locked {
-                                div().id(SharedString::from(format!("addons-tog-lock-{row_idx}"))).opacity(0.55).cursor_default().child(toggle_switch(true, theme))
+                            .when_some(order_state.reorder_bounds, |row, bounds| {
+                                row.child(render_reorder_controls(row_idx, tool, item, bounds, theme, cx))
+                            })
+                            .when(order_state.is_windower_duplicate, |row| {
+                                row.child(render_windower_duplicate_badge(theme))
+                            })
+                            .child(if order_state.init_txt_only {
+                                render_readonly_script_pill(tool, theme).into_any_element()
+                            } else if order_state.luacore_locked {
+                                div().id(SharedString::from(format!("addons-tog-lock-{row_idx}"))).opacity(0.55).cursor_default().child(toggle_switch(true, theme)).into_any_element()
                             } else {
                                 div().id(SharedString::from(format!("addons-tog-{row_idx}"))).cursor_pointer().on_click(cx.listener(move |this, _, _, cx| {
                                     this.addons_ui.confirm_uninstall = None;
@@ -682,9 +648,13 @@ fn render_item_row(row_idx: usize, item: &HookManagedItem, ctx: &ItemRowCtx<'_>,
                                     this.dispatch(act, cx);
                                 }))
                                 .child(toggle_switch(enabled_now, theme))
+                                .into_any_element()
                             })
                         })
                         .when(!item.installed, |r| {
+                            let r = r.when_some(order_state.reorder_bounds, |row, bounds| {
+                                row.child(render_reorder_controls(row_idx, tool, item, bounds, theme, cx))
+                            });
                             if this_busy {
                                 r.child(
                                     bold_txt(12.0, theme.ice_hi, t("Installing…"))
@@ -742,8 +712,9 @@ mod tests {
     fn mk_item(name: &str, kind: HookItemKind, installed: bool, enabled: bool) -> HookManagedItem {
         HookManagedItem {
             id: name.to_ascii_lowercase(), name: name.into(), kind, source: HookItemSource::Official,
-            installed, enabled, via_init_txt: false, version: String::new(), author: String::new(),
-            description: String::new(), has_data_dir: false, url: None, github: None,
+            installed, enabled, via_init_txt: false, autoload_order: None, init_txt_order: None,
+            version: String::new(), author: String::new(), description: String::new(),
+            has_data_dir: false, url: None, github: None,
         }
     }
 
@@ -764,8 +735,34 @@ mod tests {
             mk_item("config", HookItemKind::Plugin, true, true),
             mk_item("AutoRA", HookItemKind::Addon, true, false),
         ];
-        let sorted: Vec<&str> = filter_and_sort_items(&items, AddonsFilter::All, "").into_iter().map(|i| i.name.as_str()).collect();
+        let sorted: Vec<&str> =
+            filter_and_sort_items(HookManagerTool::Windower4, &items, AddonsFilter::All, "")
+                .into_iter()
+                .map(|i| i.name.as_str())
+                .collect();
         assert_eq!(sorted, vec!["config", "GearSwap", "AutoRA", "beta", "Alpha", "Zebra"]);
-        assert_eq!(filter_and_sort_items(&items, AddonsFilter::Catalog, "alp").len(), 1);
+        assert_eq!(
+            filter_and_sort_items(HookManagerTool::Windower4, &items, AddonsFilter::Catalog, "alp")
+                .len(),
+            1
+        );
+    }
+
+    #[core::prelude::v1::test]
+    fn ashita_script_badge_keeps_stock_readable_and_masks_custom_in_privacy_mode() {
+        assert_eq!(format_ashita_script_badge("", false), None);
+        assert_eq!(format_ashita_script_badge("", true), None);
+        assert_eq!(
+            format_ashita_script_badge("default.txt", true).as_deref(),
+            Some("Script: scripts/default.txt")
+        );
+        assert_eq!(
+            format_ashita_script_badge("mychar.txt", false).as_deref(),
+            Some("Script: scripts/mychar.txt")
+        );
+        assert_eq!(
+            format_ashita_script_badge("mychar.txt", true).as_deref(),
+            Some("Custom script (hidden)")
+        );
     }
 }

@@ -1,7 +1,10 @@
+use super::controls::build_profile_dropdown_options;
 use super::draft::{
     format_totp_preview_code, pol_password_exceeds_limit, AccountSheetDraft, SheetField,
 };
 use super::private_controls::{format_tofu_fingerprint, resolve_lsb_op_for_account};
+use crate::sanitize::{display_ashita_ini_name, display_profile_name};
+use crate::widgets::format_input_display;
 use crystal_core::{AccountLamp, AccountView, LsbOpStatus};
 use crystal_ipc::{AssetPoolSize, EcoMode, HookLayer, Region, ServerTarget, Telemetry};
 use std::collections::BTreeMap;
@@ -152,6 +155,8 @@ fn sample_account(raw_name: &str, pol_id: &str, target: ServerTarget) -> Account
         window_size: None,
         sound_enabled: true,
         virtual_dwords: BTreeMap::new(),
+        effective_dwords: BTreeMap::new(),
+        overrides: crystal_core::AccountOverrideDiagnostics::default(),
         pad_flags: [false; 6],
         padsin: [0; 32],
         playtime_secs: 0,
@@ -518,4 +523,74 @@ fn sheet_show_toggles_noop_in_privacy_and_gate_pol_pass_focus_on_saved_creds() {
     assert!(draft.show_pol_id);
     assert!(draft.toggle_show_totp(false));
     assert!(draft.show_totp);
+}
+
+#[core::prelude::v1::test]
+fn sheet_privacy_mode_masks_focused_name_and_custom_profile_dropdown_labels() {
+    // Focused Display Name remains bullet-masked when secret=true (Privacy Mode ON).
+    assert_eq!(format_input_display("MainChar", "placeholder", true, true), "••••••••|");
+    assert_eq!(format_input_display("MainChar", "placeholder", true, false), "••••••••");
+    assert_eq!(format_input_display("MainChar", "placeholder", false, true), "MainChar|");
+
+    // Windower profile dropdown keeps stock "Default" readable while masking custom names & missing current.
+    let w_items = vec!["Default".to_string(), "SecretChar".to_string()];
+    let w_masked = build_profile_dropdown_options(
+        "Default (Windower's default profile)",
+        &w_items,
+        Some("DeletedAlt"),
+        true,
+        display_profile_name,
+    );
+    assert_eq!(
+        w_masked,
+        vec![
+            (None, "Default (Windower's default profile)".to_string()),
+            (Some("Default".to_string()), "Default".to_string()),
+            (Some("SecretChar".to_string()), "Profile (hidden)".to_string()),
+            (Some("DeletedAlt".to_string()), "Profile (hidden)".to_string()),
+        ]
+    );
+
+    // Ashita boot config dropdown keeps stock INIs readable and masks custom server/char INIs.
+    let a_items = vec![
+        "default.ini".to_string(),
+        "example-retail.ini".to_string(),
+        "horizon-main.ini".to_string(),
+    ];
+    let a_masked = build_profile_dropdown_options(
+        "Auto (default boot config)",
+        &a_items,
+        Some("custom-alt.ini"),
+        true,
+        display_ashita_ini_name,
+    );
+    assert_eq!(
+        a_masked,
+        vec![
+            (None, "Auto (default boot config)".to_string()),
+            (Some("default.ini".to_string()), "default.ini".to_string()),
+            (
+                Some("example-retail.ini".to_string()),
+                "example-retail.ini".to_string(),
+            ),
+            (
+                Some("horizon-main.ini".to_string()),
+                "Custom config (hidden)".to_string(),
+            ),
+            (
+                Some("custom-alt.ini".to_string()),
+                "Custom config (hidden)".to_string(),
+            ),
+        ]
+    );
+
+    // Outside Privacy Mode, real labels are preserved.
+    let a_plain = build_profile_dropdown_options(
+        "Auto (default boot config)",
+        &a_items,
+        None,
+        false,
+        display_ashita_ini_name,
+    );
+    assert_eq!(a_plain[3], (Some("horizon-main.ini".to_string()), "horizon-main.ini".to_string()));
 }

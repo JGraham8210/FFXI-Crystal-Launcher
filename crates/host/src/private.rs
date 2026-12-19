@@ -65,7 +65,95 @@ mod runtime {
     pub const CHAR_SLOT_TABLE_COUNT: usize = 16;
     pub const IXFF_0X20_ENTRY_BYTES: usize = 140;
 
+    /// Magic prefix for the 20-byte loopback `LsbLobbyProxy` authentication preface
+    /// (`b"CRVP" || token[0..16]`).
+    pub const VIEW_PROXY_PREFACE_MAGIC: &[u8; 4] = b"CRVP";
+    pub const VIEW_PROXY_TOKEN_BYTES: usize = 16;
+    pub const VIEW_PROXY_PREFACE_BYTES: usize = 20;
+
+    /// Exact WinSock2 `SOCKADDR_IN` size in bytes (`sin_family` + `sin_port` + `sin_addr` + `sin_zero`).
+    pub const SOCKADDR_IN_BYTES: usize = 16;
+
     pub use crystal_ipc::md5_digest as md5;
+
+    /// Signed-safe bounds check for Winsock `namelen`/`tolen`/`*fromlen` (`i32`) against
+    /// `sizeof(SOCKADDR_IN)`, rejecting negative values that would wrap under `as usize`.
+    #[inline]
+    pub const fn is_valid_sockaddr_in_len(len: i32) -> bool {
+        len >= SOCKADDR_IN_BYTES as i32
+    }
+
+    /// Decode a 32-character ASCII hex `view_proxy_token` into 16 raw authentication bytes.
+    pub fn decode_view_proxy_token_hex(hex: &str) -> Option<[u8; VIEW_PROXY_TOKEN_BYTES]> {
+        let bytes = hex.as_bytes();
+        if bytes.len() != VIEW_PROXY_TOKEN_BYTES * 2 {
+            return None;
+        }
+        let mut out = [0u8; VIEW_PROXY_TOKEN_BYTES];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = crystal_ipc::hex_nibble(bytes[i * 2])?;
+            let lo = crystal_ipc::hex_nibble(bytes[i * 2 + 1])?;
+            *slot = (hi << 4) | lo;
+        }
+        Some(out)
+    }
+
+    /// Build the 20-byte binary `LsbLobbyProxy` authentication preface (`b"CRVP" || token[0..16]`).
+    pub fn build_view_proxy_preface(
+        token: &[u8; VIEW_PROXY_TOKEN_BYTES],
+    ) -> [u8; VIEW_PROXY_PREFACE_BYTES] {
+        let mut out = [0u8; VIEW_PROXY_PREFACE_BYTES];
+        out[..4].copy_from_slice(VIEW_PROXY_PREFACE_MAGIC);
+        out[4..VIEW_PROXY_PREFACE_BYTES].copy_from_slice(token);
+        out
+    }
+
+    /// Outcome of one `send()` attempt while transmitting the `LsbLobbyProxy` `CRVP` preface.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum PrefaceSendStep {
+        Sent(usize),
+        WouldBlock,
+        Fatal(i32),
+    }
+
+    /// Drive transmission of a 20-byte `CRVP` preface from `offset`, retrying `WouldBlock` via
+    /// `wait_writable` until all 20 bytes are sent or a fatal error / timeout occurs.
+    pub fn drive_view_proxy_preface_send<FSend, FWait>(
+        preface: &[u8; VIEW_PROXY_PREFACE_BYTES],
+        offset: &mut usize,
+        max_attempts: usize,
+        mut try_send: FSend,
+        mut wait_writable: FWait,
+    ) -> Result<(), i32>
+    where
+        FSend: FnMut(&[u8]) -> PrefaceSendStep,
+        FWait: FnMut() -> Result<bool, i32>,
+    {
+        const WSAECONNRESET: i32 = 10054;
+        const WSAETIMEDOUT: i32 = 10060;
+        let mut attempts = 0usize;
+        while *offset < preface.len() {
+            match try_send(&preface[*offset..]) {
+                PrefaceSendStep::Sent(0) => return Err(WSAECONNRESET),
+                PrefaceSendStep::Sent(n) => {
+                    *offset = (*offset).saturating_add(n).min(preface.len());
+                    attempts = 0;
+                }
+                PrefaceSendStep::WouldBlock => {
+                    attempts += 1;
+                    if attempts > max_attempts {
+                        return Err(WSAETIMEDOUT);
+                    }
+                    match wait_writable() {
+                        Ok(true) | Ok(false) => {}
+                        Err(code) => return Err(code),
+                    }
+                }
+                PrefaceSendStep::Fatal(code) => return Err(code),
+            }
+        }
+        Ok(())
+    }
 
     /// Disposition for `WS2_32!gethostbyname` during a private-server session.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,6 +284,7 @@ mod runtime {
     /// Active private-server runtime state backing `polcore` `fn_table` overrides and `WS2_32` hooks.
     pub struct PrivateRuntimeState {
         pub slot1003_key: [u8; 16],
+        pub view_proxy_token: Mutex<Option<[u8; VIEW_PROXY_TOKEN_BYTES]>>,
         pub resolved_server_ip: [u8; 4],
         pub local_view_port: u16,
         pub hairpin: bool,
@@ -204,8 +293,13 @@ mod runtime {
 
     impl PrivateRuntimeState {
         pub fn from_session_spec(spec: &PrivateSessionSpec) -> Self {
+            let view_proxy_token = spec
+                .view_proxy_token
+                .as_deref()
+                .and_then(decode_view_proxy_token_hex);
             Self {
                 slot1003_key: md5(&spec.session_hash),
+                view_proxy_token: Mutex::new(view_proxy_token),
                 resolved_server_ip: spec.resolved_server_ip,
                 local_view_port: spec.local_view_port,
                 hairpin: spec.hairpin,
@@ -215,6 +309,24 @@ mod runtime {
 
         pub fn copy_slot1003_key(&self) -> [u8; 16] {
             self.slot1003_key
+        }
+
+        pub fn copy_view_proxy_preface(&self) -> Option<[u8; VIEW_PROXY_PREFACE_BYTES]> {
+            let guard = self
+                .view_proxy_token
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().map(build_view_proxy_preface)
+        }
+
+        #[cfg(any(test, all(windows, target_arch = "x86")))]
+        pub fn scrub_view_proxy_token_nonblocking(&self) {
+            if let Ok(mut guard) = self.view_proxy_token.try_lock() {
+                if let Some(ref mut tok) = *guard {
+                    zeroize_byte_slice(tok);
+                }
+                *guard = None;
+            }
         }
 
         pub fn copy_char_slot(&self, idx: usize, dst: &mut [u8; CHAR_SLOT_RECORD_BYTES]) {
@@ -238,8 +350,14 @@ mod runtime {
 
     impl fmt::Debug for PrivateRuntimeState {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            let has_token = self
+                .view_proxy_token
+                .lock()
+                .ok()
+                .is_some_and(|g| g.is_some());
             f.debug_struct("PrivateRuntimeState")
                 .field("slot1003_key", &"<redacted>")
+                .field("view_proxy_token", &has_token.then_some("<redacted>"))
                 .field("resolved_server_ip", &self.resolved_server_ip)
                 .field("local_view_port", &self.local_view_port)
                 .field("hairpin", &self.hairpin)
@@ -250,6 +368,12 @@ mod runtime {
     impl Drop for PrivateRuntimeState {
         fn drop(&mut self) {
             zeroize_byte_slice(&mut self.slot1003_key);
+            if let Ok(mut tok) = self.view_proxy_token.lock() {
+                if let Some(ref mut bytes) = *tok {
+                    zeroize_byte_slice(bytes);
+                }
+                *tok = None;
+            }
             let mut guard = self.char_slots.lock().unwrap_or_else(|e| e.into_inner());
             for slot in guard.iter_mut() {
                 zeroize_byte_slice(slot);
@@ -369,7 +493,7 @@ mod tests {
 
         let spec = PrivateSessionSpec {
             account_id: 1001, session_hash: [0x42; 16], resolved_server_ip: [192, 168, 1, 50],
-            local_view_port: 54999, hairpin: true,
+            local_view_port: 54999, hairpin: true, view_proxy_token: None,
         };
         let state = PrivateRuntimeState::from_session_spec(&spec);
         assert_eq!(state.copy_slot1003_key(), md5(&[0x42; 16]));
@@ -412,6 +536,7 @@ mod tests {
             resolved_server_ip: [127, 0, 0, 1],
             local_view_port: 54001,
             hairpin: false,
+            view_proxy_token: Some("00112233445566778899aabbccddeeff".into()),
         };
         let mut slot = std::mem::MaybeUninit::new(PrivateRuntimeState::from_session_spec(&spec));
         let post_drop_key: [u8; 16] = unsafe {
@@ -421,5 +546,125 @@ mod tests {
             std::ptr::read_volatile(&raw const (*ptr).slot1003_key)
         };
         assert_eq!(post_drop_key, [0u8; 16]);
+    }
+
+    #[test]
+    fn view_proxy_preface_decodes_hex_frames_crvp_and_handles_partial_wouldblock_writes() {
+        let token_hex = "0123456789abcdefdeadbeefcafebabe";
+        let expected_bytes: [u8; 16] = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF,
+            0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE, 0xBA, 0xBE,
+        ];
+        assert_eq!(decode_view_proxy_token_hex(token_hex), Some(expected_bytes));
+        assert_eq!(
+            decode_view_proxy_token_hex(&token_hex.to_ascii_uppercase()),
+            Some(expected_bytes)
+        );
+        assert_eq!(decode_view_proxy_token_hex("short"), None);
+        assert_eq!(decode_view_proxy_token_hex("0123456789abcdefdeadbeefcafebabg"), None);
+        assert_eq!(decode_view_proxy_token_hex("0123456789abcdefdeadbeefcafebabe00"), None);
+
+        let preface = build_view_proxy_preface(&expected_bytes);
+        assert_eq!(&preface[..4], b"CRVP");
+        assert_eq!(&preface[4..20], &expected_bytes);
+
+        let spec = PrivateSessionSpec {
+            account_id: 1,
+            session_hash: [0x11; 16],
+            resolved_server_ip: [127, 0, 0, 1],
+            local_view_port: 54099,
+            hairpin: false,
+            view_proxy_token: Some(token_hex.into()),
+        };
+        let state = PrivateRuntimeState::from_session_spec(&spec);
+        assert_eq!(state.copy_view_proxy_preface(), Some(preface));
+        let dbg = format!("{state:?}");
+        assert!(dbg.contains("<redacted>") && !dbg.contains("deadbeef"));
+
+        // Partial writes interleaved with WSAEWOULDBLOCK must emit exact 20-byte preface once.
+        let mut wire = Vec::new();
+        let mut offset = 0usize;
+        let mut step = 0usize;
+        let mut waits = 0usize;
+        let res = drive_view_proxy_preface_send(
+            &preface,
+            &mut offset,
+            8,
+            |rem| {
+                step += 1;
+                match step {
+                    1 => PrefaceSendStep::WouldBlock,
+                    2 => {
+                        let take = rem.len().min(7);
+                        wire.extend_from_slice(&rem[..take]);
+                        PrefaceSendStep::Sent(take)
+                    }
+                    3 => PrefaceSendStep::WouldBlock,
+                    _ => {
+                        wire.extend_from_slice(rem);
+                        PrefaceSendStep::Sent(rem.len())
+                    }
+                }
+            },
+            || {
+                waits += 1;
+                Ok(true)
+            },
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(offset, VIEW_PROXY_PREFACE_BYTES);
+        assert_eq!(waits, 2);
+        assert_eq!(wire.as_slice(), &preface);
+
+        // Exceeding retry limit returns WSAETIMEDOUT (10060).
+        let mut offset2 = 0usize;
+        let timeout_res = drive_view_proxy_preface_send(
+            &preface,
+            &mut offset2,
+            3,
+            |_| PrefaceSendStep::WouldBlock,
+            || Ok(false),
+        );
+        assert_eq!(timeout_res, Err(10060));
+
+        // Peer close (Sent(0)) maps to WSAECONNRESET (10054) and fatal send errors propagate verbatim.
+        let mut offset3 = 0usize;
+        assert_eq!(
+            drive_view_proxy_preface_send(
+                &preface,
+                &mut offset3,
+                3,
+                |_| PrefaceSendStep::Sent(0),
+                || Ok(true),
+            ),
+            Err(10054)
+        );
+        let mut offset4 = 0usize;
+        assert_eq!(
+            drive_view_proxy_preface_send(
+                &preface,
+                &mut offset4,
+                3,
+                |_| PrefaceSendStep::Fatal(10053),
+                || Ok(true),
+            ),
+            Err(10053)
+        );
+
+        // Non-blocking crash scrub wipes token cleanly.
+        state.scrub_view_proxy_token_nonblocking();
+        assert_eq!(state.copy_view_proxy_preface(), None);
+    }
+
+    #[test]
+    fn sockaddr_in_len_rejects_negative_and_truncated_lengths() {
+        assert!(!is_valid_sockaddr_in_len(i32::MIN));
+        assert!(!is_valid_sockaddr_in_len(-16));
+        assert!(!is_valid_sockaddr_in_len(-1));
+        assert!(!is_valid_sockaddr_in_len(0));
+        assert!(!is_valid_sockaddr_in_len(15));
+        assert!(is_valid_sockaddr_in_len(16));
+        assert!(is_valid_sockaddr_in_len(28));
+        assert!(is_valid_sockaddr_in_len(i32::MAX));
     }
 }

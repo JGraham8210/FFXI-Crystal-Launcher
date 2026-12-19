@@ -82,6 +82,7 @@ impl Engine {
             return;
         };
         let ashita_ini = self.hook_mgr.cached.ashita_selected_ini.clone();
+        let prefer_init_txt = self.config.settings.windower_prefer_init_txt;
         let (tool, kind, name) = (req.tool, req.kind, req.name.clone());
         self.hook_mgr.busy_item = Some((tool, kind, name.clone()));
         self.hook_mgr.status_notice = None;
@@ -90,7 +91,12 @@ impl Engine {
         if let Err(err) = std::thread::Builder::new()
             .name("crystal-gh-install".into())
             .spawn(move || {
-                let result = hook_manager::install_github_item(&tool_dir, &ashita_ini, &req);
+                let result = hook_manager::install_github_item_with_opts(
+                    &tool_dir,
+                    &ashita_ini,
+                    &req,
+                    prefer_init_txt,
+                );
                 let _ = tx.send(HookManagerWorkerMsg::GithubInstallDone { tool, kind, name, result });
             })
         {

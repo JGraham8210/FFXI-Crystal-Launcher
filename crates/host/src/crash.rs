@@ -17,17 +17,35 @@
 #[cfg(any(test, windows))]
 use std::path::Path;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-#[cfg(windows)]
-use std::sync::atomic::AtomicUsize;
 #[cfg(windows)]
 use std::sync::OnceLock;
 
 /// Rolling maximum number of minidump files retained in the configured crash directory.
 #[cfg(any(test, windows))]
 pub const MAX_ROLLING_MINIDUMPS: usize = 5;
+
+/// Standard minimal minidump (`MiniDumpNormal`).
+#[cfg(any(test, windows))]
+pub(crate) const MINIDUMP_NORMAL: u32 = 0x0000_0000;
+/// Minidump with thread metadata (`MiniDumpWithThreadInfo` = `0x1000` ONLY — strictly excludes
+/// `MiniDumpWithIndirectlyReferencedMemory` = `0x40` so heap/pointer-reachable secrets are not swept).
+#[cfg(any(test, windows))]
+pub(crate) const MINIDUMP_THREAD_INFO: u32 = 0x0000_1000;
+
+const MAX_PRE_DUMP_SCRUBBERS: usize = 8;
+static PRE_DUMP_SCRUBBERS: [AtomicUsize; MAX_PRE_DUMP_SCRUBBERS] = [
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+    AtomicUsize::new(0),
+];
 
 static MINIDUMPS_ENABLED: AtomicBool = AtomicBool::new(false);
 static SHUTDOWN_TEARDOWN: AtomicBool = AtomicBool::new(false);
@@ -355,6 +373,45 @@ pub fn configure_minidumps(enabled: bool, crash_dir: Option<&str>) {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn is_minidumps_enabled() -> bool {
+    MINIDUMPS_ENABLED.load(Ordering::Acquire)
+}
+
+/// Register a non-blocking, zero-allocation secret scrubber invoked immediately before
+/// `MiniDumpWriteDump` captures process memory.
+pub fn register_pre_dump_scrubber(scrubber: fn()) {
+    let addr = scrubber as *const () as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &PRE_DUMP_SCRUBBERS {
+        let cur = slot.load(Ordering::Acquire);
+        if cur == addr {
+            return;
+        }
+        if cur == 0
+            && slot
+                .compare_exchange(0, addr, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+/// Invoke all registered secret scrubbers before writing a minidump.
+#[cfg(any(test, windows))]
+pub(crate) fn run_pre_dump_scrubbers() {
+    for slot in &PRE_DUMP_SCRUBBERS {
+        let addr = slot.load(Ordering::Acquire);
+        if addr != 0 {
+            let f: fn() = unsafe { std::mem::transmute(addr) };
+            f();
+        }
     }
 }
 
@@ -903,12 +960,12 @@ unsafe fn decode_msvc_cpp_exception(
 unsafe fn maybe_write_minidump(
     info: *const windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
 ) -> Option<String> {
-    use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc};
+    use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc, OwnerOnlySecurity};
     use std::ffi::c_void;
     use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, SetEndOfFile, SetFilePointer, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
-        FILE_BEGIN,
+        CreateFileW, SetEndOfFile, SetFilePointer, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, FILE_BEGIN,
+        FILE_FLAG_OPEN_REPARSE_POINT,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
@@ -917,6 +974,9 @@ unsafe fn maybe_write_minidump(
     if !MINIDUMPS_ENABLED.load(Ordering::Acquire) {
         return None;
     }
+    // Scrub in-process secret tokens strictly BEFORE `MiniDumpWriteDump` captures memory.
+    run_pre_dump_scrubbers();
+
     let crash_dir = CRASH_DIR.try_lock().ok()?.clone()?;
     std::fs::create_dir_all(&crash_dir).ok()?;
 
@@ -938,19 +998,17 @@ unsafe fn maybe_write_minidump(
         HANDLE, u32, HANDLE, u32, *const MinidumpExceptionInformation, *const c_void, *const c_void,
     ) -> i32;
 
-    const MINIDUMP_NORMAL: u32 = 0x0000_0000;
-    const MINIDUMP_RICH: u32 = 0x0000_0040 | 0x0000_1000; // IndirectlyReferencedMemory | ThreadInfo
-
     unsafe {
         let p_write = resolve_system_proc(c"dbghelp.dll", c"MiniDumpWriteDump")?;
         let write_dump: FnMiniDumpWriteDump = std::mem::transmute(p_write);
+        let owner_sec = OwnerOnlySecurity::current_user()?;
         let file = CreateFileW(
             wide_path.as_ptr(),
             GENERIC_WRITE,
             0,
-            std::ptr::null(),
-            CREATE_ALWAYS,
-            FILE_ATTRIBUTE_NORMAL,
+            owner_sec.as_ptr(),
+            CREATE_NEW,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
             std::ptr::null_mut(),
         );
         if file.is_null() || file == INVALID_HANDLE_VALUE {
@@ -964,7 +1022,7 @@ unsafe fn maybe_write_minidump(
         };
         let proc = GetCurrentProcess();
         let mut ok = false;
-        for (attempt, flags) in [MINIDUMP_RICH, MINIDUMP_NORMAL].into_iter().enumerate() {
+        for (attempt, flags) in [MINIDUMP_THREAD_INFO, MINIDUMP_NORMAL].into_iter().enumerate() {
             if attempt > 0 {
                 // Rewind and truncate before MINIDUMP_NORMAL retry.
                 let _ = SetFilePointer(file, 0, std::ptr::null_mut(), FILE_BEGIN);
@@ -1312,5 +1370,25 @@ mod tests {
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn minidump_flags_exclude_indirectly_referenced_memory_and_pre_dump_scrubbers_run() {
+        const MINI_DUMP_WITH_INDIRECTLY_REFERENCED_MEMORY: u32 = 0x0000_0040;
+        assert_eq!(MINIDUMP_THREAD_INFO, 0x0000_1000);
+        assert_eq!(MINIDUMP_THREAD_INFO & MINI_DUMP_WITH_INDIRECTLY_REFERENCED_MEMORY, 0);
+        assert_eq!(MINIDUMP_NORMAL, 0);
+
+        static SCRUB_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn test_scrubber() {
+            SCRUB_CALLS.fetch_add(1, Ordering::SeqCst);
+        }
+
+        // Duplicate registration must deduplicate cleanly.
+        register_pre_dump_scrubber(test_scrubber);
+        register_pre_dump_scrubber(test_scrubber);
+        let before = SCRUB_CALLS.load(Ordering::SeqCst);
+        run_pre_dump_scrubbers();
+        assert_eq!(SCRUB_CALLS.load(Ordering::SeqCst), before + 1);
     }
 }

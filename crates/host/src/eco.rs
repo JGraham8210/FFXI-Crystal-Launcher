@@ -11,8 +11,9 @@ const MODE_ZERO_GPU: u8 = 2;
 const MODE_GHOST: u8 = 3;
 
 const NATIVE_FPS_OFF: u8 = 0;
-const NATIVE_FPS_SAFE_CS: u8 = 1;
-const NATIVE_FPS_ALL: u8 = 2;
+const NATIVE_FPS_30: u8 = 1;
+const NATIVE_FPS_SAFE_CS: u8 = 2;
+const NATIVE_FPS_ALL: u8 = 3;
 
 const EXT_FOCUS_UNSET: u8 = 0;
 const EXT_FOCUS_FALSE: u8 = 1;
@@ -32,14 +33,15 @@ pub const NATIVE_30_FRAME_BUDGET: Duration = Duration::from_micros(34_050);
 fn encode_native_fps(mode: NativeFpsMode) -> u8 {
     match mode {
         NativeFpsMode::Off => NATIVE_FPS_OFF,
+        NativeFpsMode::Fps30 => NATIVE_FPS_30,
         NativeFpsMode::Fps60SafeCutscenes => NATIVE_FPS_SAFE_CS,
         NativeFpsMode::Fps60All => NATIVE_FPS_ALL,
     }
 }
 
-#[cfg(any(test, all(windows, target_arch = "x86")))]
 fn decode_native_fps(raw: u8) -> NativeFpsMode {
     match raw {
+        NATIVE_FPS_30 => NativeFpsMode::Fps30,
         NATIVE_FPS_SAFE_CS => NativeFpsMode::Fps60SafeCutscenes,
         NATIVE_FPS_ALL => NativeFpsMode::Fps60All,
         _ => NativeFpsMode::Off,
@@ -259,12 +261,37 @@ impl EcoController {
     #[inline]
     pub fn in_cutscene(&self) -> bool { self.in_cutscene.load(Ordering::Acquire) }
 
-    /// Update native 60 FPS (`FrameRateDivisor`) and zero-spin pacer mode live.
-    /// Defaults to `NativeFpsMode::Off` so stock timing or addon FPS plugins remain untouched.
-    pub fn set_native_fps(&self, mode: NativeFpsMode) { self.native_fps.store(encode_native_fps(mode), Ordering::Release); }
-    #[cfg(any(test, all(windows, target_arch = "x86")))]
+    /// Human-readable active Eco mode summary for D3D8 diagnostics.
+    pub fn mode_summary(&self) -> String {
+        let fps = self.target_fps.load(Ordering::Acquire);
+        match self.mode.load(Ordering::Acquire) {
+            MODE_ECO => format!("Eco({fps})"),
+            MODE_ZERO_GPU => format!("0-GPU({fps})"),
+            MODE_GHOST => format!("Ghost({fps})"),
+            _ => "Full".into(),
+        }
+    }
+
+    /// Configured foreground FPS ceiling (`None` when uncapped).
     #[inline]
-    pub fn native_fps(&self) -> NativeFpsMode { decode_native_fps(self.native_fps.load(Ordering::Acquire)) }
+    pub fn foreground_fps_cap(&self) -> Option<u16> {
+        let raw = self.foreground_fps_cap.load(Ordering::Acquire);
+        (raw > 0).then_some(raw)
+    }
+
+    /// Update native game-tick (`FrameRateDivisor`) and zero-spin pacer mode live, immediately
+    /// waking any sleeping frame pacer so changes take effect on the next frame.
+    /// Defaults to `NativeFpsMode::Off` so stock timing or addon FPS plugins remain untouched.
+    pub fn set_native_fps(&self, mode: NativeFpsMode) {
+        self.native_fps
+            .store(encode_native_fps(mode), Ordering::Release);
+        self.wake_pacer();
+    }
+
+    #[inline]
+    pub fn native_fps(&self) -> NativeFpsMode {
+        decode_native_fps(self.native_fps.load(Ordering::Acquire))
+    }
 
     /// Desired `FFXiMain` `FrameRateDivisor` (`1` = 60 FPS, `2` = 30 FPS), or `None` when
     /// `NativeFpsMode::Off` (meaning Crystal must leave the divisor untouched).
@@ -273,6 +300,7 @@ impl EcoController {
     pub fn native_fps_target_divisor(&self) -> Option<u32> {
         match self.native_fps() {
             NativeFpsMode::Off => None,
+            NativeFpsMode::Fps30 => Some(2),
             NativeFpsMode::Fps60SafeCutscenes => Some(if self.in_cutscene() { 2 } else { 1 }),
             NativeFpsMode::Fps60All => Some(1),
         }
@@ -280,9 +308,13 @@ impl EcoController {
 
     /// Minimum zero-spin inter-frame duration required for `FFXiMain`'s 1 ms `timeGetTime()` loop
     /// to pass iteration 0 without spinning (`17.05 ms` for `divisor=1`, `34.05 ms` for `divisor=2`).
+    /// Returns `None` under XIris passthrough so Crystal never fights `xiris/d3d8.dll`.
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn native_fps_frame_budget(&self) -> Option<Duration> {
+        if self.passthrough_only.load(Ordering::Acquire) {
+            return None;
+        }
         match self.native_fps_target_divisor()? {
             1 => Some(NATIVE_60_FRAME_BUDGET),
             _ => Some(NATIVE_30_FRAME_BUDGET),
@@ -448,7 +480,11 @@ impl EcoController {
         let zone_cap = (zone_raw > 0).then_some(zone_raw);
         let in_zone = self.in_zone_load.load(Ordering::Acquire);
         let in_cs = self.in_cutscene.load(Ordering::Acquire);
-        let safe_cs_30 = in_cs && self.native_fps() == NativeFpsMode::Fps60SafeCutscenes;
+        let cs_30_cap = in_cs
+            && matches!(
+                self.native_fps(),
+                NativeFpsMode::Fps60SafeCutscenes | NativeFpsMode::Fps30
+            );
         let cs_boost = in_cs && self.uncap_cutscenes.load(Ordering::Acquire);
 
         // 1. Zone loading safety cap: protects against high-FPS zone disconnects when focused
@@ -466,10 +502,15 @@ impl EcoController {
             return FrameDecision::new(false, false, fg_cap, st);
         }
 
-        // 4. Unfocused Eco FPS mode: draw every frame at `bg_fps` (or boost during cutscenes).
+        // 4. Unfocused Eco FPS mode: draw every frame at `bg_fps` (or safely cap cutscenes to
+        //    `fg_cap.or(Some(60))`, or `30` when `Fps60SafeCutscenes`/`Fps30` is active).
         if mode == MODE_ECO {
             self.next_peek_draw_ms.store(0, Ordering::Relaxed);
-            let eco_cs_cap = if safe_cs_30 { Some(fg_cap.map_or(30, |c| c.min(30))) } else { fg_cap };
+            let eco_cs_cap = if cs_30_cap {
+                Some(fg_cap.map_or(30, |c| c.min(30)))
+            } else {
+                fg_cap.or(Some(60))
+            };
             return FrameDecision::new(
                 false,
                 false,
@@ -479,8 +520,8 @@ impl EcoController {
         }
 
         // Unfocused cutscene boost safely lifts background FPS to 60 (or 30 in cutscene-safe native
-        // 60 FPS, or lower fg_cap) instead of spinning uncapped while `Present` is skipped.
-        let cs_ceiling = if safe_cs_30 { 30 } else { 60 };
+        // 60 FPS / native 30 FPS, or lower fg_cap) instead of spinning uncapped while `Present` is skipped.
+        let cs_ceiling = if cs_30_cap { 30 } else { 60 };
         let unfocused_cs_cap = Some(fg_cap.map_or(cs_ceiling, |c| c.min(cs_ceiling)));
         let bg_or_cs_cap = if cs_boost { unfocused_cs_cap } else { Some(bg_fps) };
 
@@ -911,6 +952,52 @@ mod tests {
         eco.set_native_fps(NativeFpsMode::Fps60All);
         assert_eq!(eco.native_fps_target_divisor(), Some(1));
         assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_60_FRAME_BUDGET));
+
+        // Fps30 enforces divisor=2 (30 FPS) everywhere.
+        eco.set_game_context(false, false);
+        eco.set_native_fps(NativeFpsMode::Fps30);
+        assert_eq!(eco.native_fps(), NativeFpsMode::Fps30);
+        assert!(!eco.is_full_mode());
+        assert_eq!(eco.native_fps_target_divisor(), Some(2));
+        assert_eq!(eco.native_fps_frame_budget(), Some(NATIVE_30_FRAME_BUDGET));
+
+        // XIris passthrough disables native_fps_frame_budget so Crystal never fights xiris/d3d8.dll.
+        eco.set_passthrough_only(true);
+        assert_eq!(eco.native_fps_frame_budget(), None);
+        assert_eq!(eco.effective_frame_budget(None), None);
+    }
+
+    #[test]
+    fn eco_fps_cutscene_auto_uncap_never_returns_uncapped_none() {
+        let eco = EcoController::new();
+        eco.set_mode(EcoMode::EcoFps { target_fps: 15 });
+        eco.set_policy(EcoPolicy {
+            foreground_fps_cap: None,
+            uncap_cutscenes: true,
+            ..EcoPolicy::default()
+        });
+        eco.set_focused(false);
+        eco.set_game_context(true, false);
+
+        // With `fg_cap = None` and `NativeFpsMode::Off`, EcoFps cutscene boost caps at 60 FPS (not None!).
+        let d_off = eco.decide_next_frame_at(100);
+        assert_eq!(d_off.state, EcoRuntimeState::CutsceneBoost);
+        assert_eq!(d_off.fps_cap, Some(60));
+
+        // With `NativeFpsMode::Fps30`, EcoFps cutscene boost caps at 30 FPS.
+        eco.set_native_fps(NativeFpsMode::Fps30);
+        let d_30 = eco.decide_next_frame_at(200);
+        assert_eq!(d_30.fps_cap, Some(30));
+
+        // With explicit `fg_cap = Some(144)` and `NativeFpsMode::Off`, honors 144 FPS cap.
+        eco.set_native_fps(NativeFpsMode::Off);
+        eco.set_policy(EcoPolicy {
+            foreground_fps_cap: Some(144),
+            uncap_cutscenes: true,
+            ..EcoPolicy::default()
+        });
+        let d_fg = eco.decide_next_frame_at(300);
+        assert_eq!(d_fg.fps_cap, Some(144));
     }
 
     #[test]
@@ -988,5 +1075,22 @@ mod tests {
             "pacer should wake immediately on summon instead of sleeping 200ms (elapsed={elapsed:?})"
         );
         assert_eq!(next_anchor, woke, "early wake must reset anchor to woke time");
+
+        // Changing NativeFpsMode must also wake a sleeping pacer immediately.
+        let _ = eco.sleep_interruptible(Instant::now());
+        let sleeper2 = eco.clone();
+        let t1 = Instant::now();
+        let handle2 = std::thread::spawn(move || {
+            let now = Instant::now();
+            sleeper2.pace_frame_deadline_with_cap(now, now, Some(5))
+        });
+        std::thread::sleep(Duration::from_millis(15));
+        eco.set_native_fps(NativeFpsMode::Fps30);
+        let (woke2, next_anchor2) = handle2.join().expect("pacer2 join");
+        assert!(
+            t1.elapsed() < Duration::from_millis(150),
+            "set_native_fps must wake sleeping pacer immediately"
+        );
+        assert_eq!(next_anchor2, woke2);
     }
 }

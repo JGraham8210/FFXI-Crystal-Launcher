@@ -8,19 +8,22 @@ mod github_tests;
 #[cfg(test)]
 mod tests;
 mod windower;
+mod windower_scripts;
 mod xml;
 
 pub use ashita::*;
 pub use github::*;
 pub use github_inspect::*;
 pub use windower::*;
+pub use windower_scripts::*;
 pub use xml::strip_xml_comments;
 
-use crate::util::is_real_file;
+use crate::util::{canonicalize_with_tail_no_symlink, is_real_file, join_case_insensitive};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const LUA_META_MAX_BYTES: usize = 16 * 1024;
 
@@ -71,12 +74,42 @@ pub struct HookManagedItem {
     pub installed: bool,
     pub enabled: bool,
     pub via_init_txt: bool,
+    /// 1-based load order in Windower `<autoload>` or Ashita main startup script / boot INI (`None` if not enabled there).
+    pub autoload_order: Option<usize>,
+    /// 1-based load order in Windower `scripts/init.txt` (or `<initcommand>`/`exec`) or Ashita `/exec` sub-scripts.
+    pub init_txt_order: Option<usize>,
     pub version: String,
     pub author: String,
     pub description: String,
     pub has_data_dir: bool,
     pub url: Option<String>,
     pub github: Option<HookGithubTracking>,
+}
+
+/// Parsed display-override fields of a Windower 4 `<profile>` for cached conflict diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WindowerProfileDisplay {
+    pub name: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub window_mode: Option<String>,
+    pub ui_scale: f32,
+    pub ui_width: Option<u32>,
+    pub ui_height: Option<u32>,
+}
+
+impl Default for WindowerProfileDisplay {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            width: None,
+            height: None,
+            window_mode: None,
+            ui_scale: 1.0,
+            ui_width: None,
+            ui_height: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,6 +138,8 @@ pub struct HookManagerInventory {
     pub windower_profiles: Vec<WindowerProfileSummary>,
     pub windower_catalog_loaded: bool,
     pub windower_catalog_busy: bool,
+    pub windower_init_txt_count: usize,
+    pub windower_overlap_count: usize,
     pub ashita_detected: bool,
     pub ashita_boot_inis: Vec<String>,
     pub ashita_selected_ini: String,
@@ -128,6 +163,90 @@ pub struct LuaAddonMeta {
     pub version: String,
     pub description: String,
     pub url: Option<String>,
+}
+
+pub(super) fn order_of(list: &[String], id: &str) -> Option<usize> {
+    list.iter().position(|x| x == id).map(|pos| pos + 1)
+}
+
+/// Extract the first whitespace-delimited argument from a script command tail, honoring
+/// single- or double-quoted segments. Unquoted characters in `stop_comments` (e.g. `#`, `;`)
+/// end scanning immediately.
+pub(super) fn first_script_arg(rest: &str, stop_comments: &[char]) -> Option<String> {
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    for ch in rest.trim_start().chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        if stop_comments.contains(&ch) {
+            break;
+        }
+        if ch.is_ascii_whitespace() {
+            if !out.is_empty() {
+                break;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            continue;
+        }
+        out.push(ch);
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Resolve a relative Windower or Ashita `exec` script target strictly confined within
+/// `scripts_dir` / `canon_scripts` (blocking absolute paths, drive letters, `..` traversal,
+/// and symlink escapes, while matching path segments case-insensitively and falling back to
+/// `<target>.txt`).
+pub(super) fn resolve_confined_script(
+    scripts_dir: &Path,
+    canon_scripts: &Path,
+    raw_rel: &str,
+) -> Option<PathBuf> {
+    let trimmed = raw_rel.trim().trim_matches(['"', '\'']).trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.contains([':', '\0'])
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.starts_with('/') {
+        return None;
+    }
+    let try_walk = |rel: &str| -> Option<PathBuf> {
+        let mut cur = scripts_dir.to_path_buf();
+        let mut saw_comp = false;
+        for seg in rel.split('/') {
+            if seg.is_empty() || seg == "." || seg == ".." {
+                return None;
+            }
+            if !matches!(Path::new(seg).components().next(), Some(Component::Normal(_))) {
+                return None;
+            }
+            saw_comp = true;
+            cur = join_case_insensitive(&cur, OsStr::new(seg));
+        }
+        if !saw_comp || !is_real_file(&cur) {
+            return None;
+        }
+        let canon = canonicalize_with_tail_no_symlink(&cur).ok()?;
+        canon.starts_with(canon_scripts).then_some(canon)
+    };
+    try_walk(&norm).or_else(|| {
+        (!norm.to_ascii_lowercase().ends_with(".txt"))
+            .then(|| try_walk(&format!("{norm}.txt")))
+            .flatten()
+    })
 }
 
 pub(crate) fn is_reserved_windows_device_stem(name: &str) -> bool {

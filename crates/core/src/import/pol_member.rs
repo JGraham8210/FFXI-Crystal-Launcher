@@ -404,7 +404,7 @@ pub fn import_from_playonline(
             auto_login_slot: Some(1),
             pre_sign_in: None,
             prevent_idle_priority: true,
-            block_unfocused_pad: false,
+            block_unfocused_pad: true,
             playtime_secs: 0,
             sessions_count: 0,
             last_played: None,
@@ -561,12 +561,16 @@ pub(super) fn parse_login_w(
             String::from_utf8(id_bytes).map_err(|_| fmt_err("Non-UTF8 PlayOnline ID"))?;
         let label_raw = nul_field(&rec[0x38..0x4D], rec[0x4D] as usize)?;
         let label = decode_display_name(&label_raw, &pol_id);
-        let se_raw = nul_field(&rec[0x5358..0x5369], rec[0x5369] as usize)?;
-        let se_id = if se_raw.is_ascii()
-            && !se_raw.iter().any(u8::is_ascii_control)
-            && se_raw.len() <= 16
-        {
-            String::from_utf8(se_raw).unwrap_or_default()
+        let se_id = if rec[0x536A] != 0 && rec[0x5369] != 0 {
+            let se_raw = nul_field(&rec[0x5358..0x5369], rec[0x5369] as usize)?;
+            if se_raw.is_ascii()
+                && !se_raw.iter().any(u8::is_ascii_control)
+                && se_raw.len() <= 16
+            {
+                String::from_utf8(se_raw).unwrap_or_default()
+            } else {
+                String::new()
+            }
         } else {
             String::new()
         };
@@ -869,7 +873,7 @@ pub(super) fn decode_password_key_file(raw: &[u8], path: &str) -> Option<[u8; 8]
     Some(key)
 }
 
-fn resolve_password_keys(login_w_path: &Path, region: Region) -> Vec<[u8; 8]> {
+pub(super) fn resolve_password_keys(login_w_path: &Path, region: Region) -> Vec<[u8; 8]> {
     #[cfg(windows)]
     {
         let _ = login_w_path;
@@ -904,9 +908,10 @@ fn resolve_password_keys(login_w_path: &Path, region: Region) -> Vec<[u8; 8]> {
             return Vec::new();
         };
         let reg_path = join_case_insensitive(&prefix, std::ffi::OsStr::new("system.reg"));
-        let Ok(reg_text) = std::fs::read_to_string(reg_path) else {
+        let Ok(reg_bytes) = std::fs::read(reg_path) else {
             return Vec::new();
         };
+        let reg_text = String::from_utf8_lossy(&reg_bytes);
         let parts: &[&str] = match region {
             Region::Us => &["PlayOnlineUS", "SquareEnix", "PlayOnlineViewer"],
             Region::Eu => &["PlayOnlineEU", "SquareEnix", "PlayOnlineViewer"],

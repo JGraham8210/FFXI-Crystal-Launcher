@@ -258,6 +258,62 @@ pub fn redact_sensitive_text(raw: &str, snap: &crystal_core::AppSnapshot) -> Str
     redact_sensitive_accounts(raw, snap.settings.privacy_mode, &snap.accounts)
 }
 
+fn is_stock_windower_profile(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default")
+}
+
+fn is_stock_ashita_ini(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("default.ini")
+        || trimmed.eq_ignore_ascii_case("example-retail.ini")
+        || trimmed.eq_ignore_ascii_case("example-private.ini")
+        || trimmed.eq_ignore_ascii_case("example-privateserver.ini")
+}
+
+/// Returns `true` when an Ashita v4 startup script filename is empty or the stock `"default.txt"`.
+pub(crate) fn is_stock_ashita_script(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("default.txt")
+}
+
+/// Formats a Windower 4 profile name for UI display, stripping BiDi/control chars and masking
+/// custom user-named profiles when `privacy_mode` is enabled while keeping empty/`"Default"` readable.
+pub(crate) fn display_profile_name(name: &str, privacy_mode: bool) -> String {
+    let clean = sanitize_ui_text(name, 64, false);
+    if !privacy_mode || is_stock_windower_profile(&clean) {
+        clean
+    } else {
+        crystal_core::phrase("Profile (hidden)", "プロファイル (非表示)").to_string()
+    }
+}
+
+/// Formats an Ashita v4 boot `.ini` filename for UI display, stripping BiDi/control chars and
+/// masking custom user-named configs when `privacy_mode` is enabled while keeping stock/example names readable.
+pub(crate) fn display_ashita_ini_name(name: &str, privacy_mode: bool) -> String {
+    let clean = sanitize_ui_text(name, 64, false);
+    if !privacy_mode || is_stock_ashita_ini(&clean) {
+        clean
+    } else {
+        crystal_core::phrase("Custom config (hidden)", "カスタム設定 (非表示)").to_string()
+    }
+}
+
+/// Formats an Ashita v4 startup script filename for UI display, stripping BiDi/control chars and
+/// masking custom user-named scripts when `privacy_mode` is enabled while keeping empty/`"default.txt"` readable.
+pub(crate) fn display_ashita_script_name(name: &str, privacy_mode: bool) -> String {
+    let clean = sanitize_ui_text(name, 64, false);
+    if !privacy_mode || is_stock_ashita_script(&clean) {
+        clean
+    } else {
+        crystal_core::phrase("Custom script (hidden)", "カスタムスクリプト (非表示)").to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -345,6 +401,8 @@ mod tests {
             window_size: None,
             sound_enabled: true,
             virtual_dwords: std::collections::BTreeMap::new(),
+            effective_dwords: std::collections::BTreeMap::new(),
+            overrides: crystal_core::AccountOverrideDiagnostics::default(),
             pad_flags: [false; 6],
             padsin: [0; 32],
             playtime_secs: 0,
@@ -441,5 +499,54 @@ mod tests {
             ),
             "Failed •••••••• on <private-host> via <bootloader>"
         );
+    }
+
+    #[core::prelude::v1::test]
+    fn display_hook_names_preserve_stock_and_mask_custom_in_privacy_mode() {
+        // Off: custom names remain visible (while still stripping BiDi controls).
+        assert_eq!(display_profile_name("MainChar", false), "MainChar");
+        assert_eq!(
+            display_profile_name("Main\u{202E}Char", false),
+            "MainChar"
+        );
+        assert_eq!(display_ashita_ini_name("horizon-main.ini", false), "horizon-main.ini");
+        assert_eq!(display_ashita_script_name("main_char.txt", false), "main_char.txt");
+
+        // On: stock/generic names stay readable (case-insensitively).
+        for stock_prof in ["", "Default", "default", "DEFAULT"] {
+            assert_eq!(display_profile_name(stock_prof, true), stock_prof);
+        }
+        for stock_ini in [
+            "",
+            "Default",
+            "default.ini",
+            "DEFAULT.INI",
+            "example-retail.ini",
+            "EXAMPLE-RETAIL.INI",
+            "example-private.ini",
+            "example-privateserver.ini",
+        ] {
+            assert_eq!(display_ashita_ini_name(stock_ini, true), stock_ini);
+        }
+        for stock_script in ["", "Default", "default.txt", "DEFAULT.TXT"] {
+            assert_eq!(display_ashita_script_name(stock_script, true), stock_script);
+        }
+
+        // On: custom character/server profiles, INIs, and scripts are masked.
+        for custom_prof in ["MainChar", "Asura-WHM", "HorizonAlt", "default-alt"] {
+            assert_eq!(display_profile_name(custom_prof, true), "Profile (hidden)");
+        }
+        for custom_ini in ["horizon.ini", "catseyexi-main.ini", "example-myserver.ini", "mychar.ini"] {
+            assert_eq!(
+                display_ashita_ini_name(custom_ini, true),
+                "Custom config (hidden)"
+            );
+        }
+        for custom_script in ["mainchar.txt", "horizon_boot.txt", "alt-default.txt"] {
+            assert_eq!(
+                display_ashita_script_name(custom_script, true),
+                "Custom script (hidden)"
+            );
+        }
     }
 }

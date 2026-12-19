@@ -2,11 +2,14 @@ use super::draft::{
     commit_sheet_draft, format_totp_preview_code, resolve_sheet_idx, AccountSheetDraft,
     SheetDropdown, SheetField,
 };
+use crate::sanitize::{display_ashita_ini_name, display_profile_name};
+use crate::settings_page::scope_bar::effective_asset_pool_override;
+use crate::settings_page::SettingsTab;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, asset_pool_badge, bold_txt, dropdown_trigger, eco_mode_options,
     format_live_telemetry_parts, hbetween, hstack, icon, inline_menu, labeled_checkbox,
-    menu_check_item, mono_txt, redact_sensitive_text, redact_user_path, seg_options,
+    menu_check_item, mono_txt, pill_badge, redact_sensitive_text, redact_user_path, seg_options,
     text_input_box, txt, vstack, TextInput, WindowerLaunchState,
 };
 use crate::{CrystalApp, Page};
@@ -48,8 +51,18 @@ pub(super) fn render_launch_and_status_sections(
         (30, "30"),
         (60, "60"),
     ];
-    let cur_windower_label = acc.windower_profile.clone().unwrap_or_else(|| t("Default (Windower's default profile)").into());
-    let cur_ashita_label = acc.ashita_ini.clone().unwrap_or_else(|| t("Auto (default boot config)").into());
+    let cur_windower_label = acc
+        .windower_profile
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|p| display_profile_name(p, privacy_on))
+        .unwrap_or_else(|| t("Default (Windower's default profile)").into());
+    let cur_ashita_label = acc
+        .ashita_ini
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|ini| display_ashita_ini_name(ini, privacy_on))
+        .unwrap_or_else(|| t("Auto (default boot config)").into());
     let cur_slot_label = fmt::slot_label(acc.auto_login_slot.unwrap_or(1));
     let status_dot = match acc.lamp {
         AccountLamp::Game | AccountLamp::Working => theme.ice,
@@ -103,6 +116,8 @@ pub(super) fn render_launch_and_status_sections(
                                             current: acc.windower_profile.as_deref(),
                                             dd: SheetDropdown::WindowerProfile,
                                             open: draft.open_dropdown == Some(SheetDropdown::WindowerProfile),
+                                            privacy_on,
+                                            format_item: display_profile_name,
                                         },
                                         theme,
                                         |live_idx, val| EngineAction::SetAccountWindowerProfile { idx: live_idx, profile: val },
@@ -113,6 +128,7 @@ pub(super) fn render_launch_and_status_sections(
                                             .id("sheet-manage-windower-addons")
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.82))
+                                            .active(|s| s.opacity(0.70))
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.open_addons_manager(Some(HookManagerTool::Windower4), None, cx);
                                             }))
@@ -166,6 +182,8 @@ pub(super) fn render_launch_and_status_sections(
                                             current: acc.ashita_ini.as_deref(),
                                             dd: SheetDropdown::AshitaIni,
                                             open: draft.open_dropdown == Some(SheetDropdown::AshitaIni),
+                                            privacy_on,
+                                            format_item: display_ashita_ini_name,
                                         },
                                         theme,
                                         |live_idx, val| EngineAction::SetAccountAshitaIni { idx: live_idx, ini: val },
@@ -176,6 +194,7 @@ pub(super) fn render_launch_and_status_sections(
                                             .id("sheet-manage-ashita-addons")
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.82))
+                                            .active(|s| s.opacity(0.70))
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_addons_manager(
                                                     Some(HookManagerTool::Ashita4),
@@ -262,7 +281,14 @@ pub(super) fn render_launch_and_status_sections(
                         .child(render_install_dropdown(&snap.installations, &draft.install_id, privacy_on, draft.open_dropdown == Some(SheetDropdown::Installation), theme, cx))
                         .child(
                             vstack(5.0)
-                                .child(field_label(t("Background power mode"), theme))
+                                .child(
+                                    hbetween(8.0)
+                                        .flex_wrap()
+                                        .child(field_label(t("Background power mode"), theme))
+                                        .when(acc.overrides.xiris_bypasses_crystal_gfx, |row| {
+                                            row.child(pill_badge(t("Bypassed on XIris"), theme.warn, false))
+                                        }),
+                                )
                                 .child(seg_options(
                                     "sheet-eco",
                                     36.0,
@@ -296,28 +322,72 @@ pub(super) fn render_launch_and_status_sections(
                                 }),
                         )
                         .child({
-                            let default_lbl = fmt::default_with_val(snap.settings.asset_pool.short_label());
-                            let pool_opts: [(Option<AssetPoolSize>, String, bool); 4] = [
-                                (None, default_lbl, acc.asset_pool.is_none()),
-                                (Some(AssetPoolSize::Stock), t("Stock").into(), acc.asset_pool == Some(AssetPoolSize::Stock)),
-                                (Some(AssetPoolSize::Mb512), "512 MiB".into(), acc.asset_pool == Some(AssetPoolSize::Mb512)),
-                                (Some(AssetPoolSize::Gb1), "1 GiB".into(), acc.asset_pool == Some(AssetPoolSize::Gb1)),
+                            let global_pool = snap.settings.asset_pool;
+                            let custom_pool = effective_asset_pool_override(acc.asset_pool, global_pool);
+                            let pool_opts: [(Option<AssetPoolSize>, &'static str, bool); 5] = [
+                                (None, t("Default"), custom_pool.is_none()),
+                                (Some(AssetPoolSize::Stock), "192M", custom_pool == Some(AssetPoolSize::Stock)),
+                                (Some(AssetPoolSize::Mb384), "384M", custom_pool == Some(AssetPoolSize::Mb384)),
+                                (Some(AssetPoolSize::Mb512), "512M", custom_pool == Some(AssetPoolSize::Mb512)),
+                                (Some(AssetPoolSize::Gb1), "1G", custom_pool == Some(AssetPoolSize::Gb1)),
                             ];
+                            let pool_help = if custom_pool.is_none() {
+                                format!(
+                                    "Inheriting Global Default ({}). Raises FFXI's 192 MiB limit on next launch.",
+                                    global_pool.short_label()
+                                )
+                            } else {
+                                t("Custom override for this account. Raises FFXI's 192 MiB limit on next launch.").to_string()
+                            };
                             vstack(5.0)
-                                .child(field_label(t("Asset memory pool"), theme))
+                                .child(
+                                    hbetween(8.0)
+                                        .flex_wrap()
+                                        .child(field_label(t("Asset memory pool"), theme))
+                                        .child(
+                                            hstack(4.0)
+                                                .id("sheet-edit-in-graphics")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .hover(move |s| s.bg(theme.fill2))
+                                                .active(|s| s.opacity(0.78))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(live_idx) = resolve_sheet_idx(this) {
+                                                        this.dispatch(EngineAction::SelectAccount(live_idx), cx);
+                                                    }
+                                                    this.close_sheet(cx);
+                                                    this.settings_scope_global = false;
+                                                    this.page = Page::Settings;
+                                                    this.settings_tab = SettingsTab::Graphics;
+                                                    cx.notify();
+                                                }))
+                                                .child(bold_txt(11.5, theme.ice, t("Edit in Graphics")))
+                                                .child(icon("icons/chevron-right.svg", 11.0, 11.0, theme.ice)),
+                                        ),
+                                )
                                 .child(seg_options(
                                     "sheet-pool",
                                     36.0,
                                     pool_opts,
                                     theme,
-                                    |pool, this, cx| {
+                                    move |pool, this, cx| {
                                         if let Some(live_idx) = resolve_sheet_idx(this) {
-                                            this.dispatch(EngineAction::SetAccountAssetPool { idx: live_idx, pool }, cx);
+                                            let effective_override =
+                                                effective_asset_pool_override(pool, global_pool);
+                                            this.dispatch(
+                                                EngineAction::SetAccountAssetPool {
+                                                    idx: live_idx,
+                                                    pool: effective_override,
+                                                },
+                                                cx,
+                                            );
                                         }
                                     },
                                     cx,
                                 ))
-                                .child(txt(11.5, theme.faint, t("Raises FFXI's 192 MiB memory limit on next launch. Special thanks to KruelFantasy and Whitewing Honeybadger.")))
+                                .child(txt(11.5, theme.faint, pool_help))
                         })
                         .child(div().pt(px(8.0)).child(eyebrow(t("STATUS"), theme)))
                         .child(
@@ -436,6 +506,27 @@ struct ProfileDropdownSpec<'a> {
     current: Option<&'a str>,
     dd: SheetDropdown,
     open: bool,
+    privacy_on: bool,
+    format_item: fn(&str, bool) -> String,
+}
+
+pub(super) fn build_profile_dropdown_options(
+    default_opt: &'static str,
+    items: &[String],
+    current: Option<&str>,
+    privacy_on: bool,
+    format_item: fn(&str, bool) -> String,
+) -> Vec<(Option<String>, String)> {
+    let mut opts: Vec<(Option<String>, String)> = vec![(None, default_opt.into())];
+    for it in items {
+        opts.push((Some(it.clone()), format_item(it, privacy_on)));
+    }
+    if let Some(cur) = current
+        && !opts.iter().any(|(v, _)| v.as_deref() == Some(cur))
+    {
+        opts.push((Some(cur.to_string()), format_item(cur, privacy_on)));
+    }
+    opts
 }
 
 fn optional_profile_dropdown(
@@ -444,13 +535,13 @@ fn optional_profile_dropdown(
     make_action: impl Fn(usize, Option<String>) -> EngineAction + Copy + 'static,
     cx: &mut Context<CrystalApp>,
 ) -> Div {
-    let mut opts: Vec<(Option<String>, String)> = vec![(None, p.default_opt.into())];
-    for it in p.items {
-        opts.push((Some(it.clone()), it.clone()));
-    }
-    if let Some(cur) = p.current && !opts.iter().any(|(v, _)| v.as_deref() == Some(cur)) {
-        opts.push((Some(cur.to_string()), cur.to_string()));
-    }
+    let opts = build_profile_dropdown_options(
+        p.default_opt,
+        p.items,
+        p.current,
+        p.privacy_on,
+        p.format_item,
+    );
     vstack(5.0)
         .child(field_label(p.label, theme))
         .child(dropdown_trigger(SharedString::from(format!("sheet-{}-trigger", p.slug)), p.cur_label.to_string(), p.open, 38.0, theme, toggle_sheet_dd(p.dd, cx)))
@@ -509,6 +600,7 @@ fn render_install_dropdown(
                     .rounded(px(6.0))
                     .bg(if active { theme.fill2 } else { hsla(0.0, 0.0, 0.0, 0.0) })
                     .hover(move |s| s.bg(theme.fill2))
+                    .active(|s| s.opacity(0.82))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.sheet_draft.install_id = iid.clone();
@@ -584,6 +676,7 @@ pub(super) fn input_with_btn(
                         .border_color(theme.line)
                         .bg(theme.fill)
                         .hover(move |s| s.bg(theme.fill2))
+                        .active(move |s| s.bg(theme.field).opacity(0.82))
                         .cursor_pointer()
                         .flex()
                         .items_center()
@@ -642,6 +735,7 @@ pub(super) fn render_totp_section(
                             .id("sheet-remove-totp")
                             .flex_shrink_0()
                             .hover(|s| s.opacity(0.85))
+                            .active(|s| s.opacity(0.75))
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 crystal_core::util::zeroize_string(&mut this.sheet_draft.totp_secret);

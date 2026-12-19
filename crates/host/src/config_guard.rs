@@ -392,12 +392,15 @@ unsafe fn raw_ptr_matches_guarded<T: PathUnit>(root: &[T], ptr: *const T) -> boo
         let qm = T::from_ascii(b'?');
         let c0 = *ptr.add(idx);
         if c0 == bs && idx + 3 < 32_768 {
-            let (c1, c2, c3) = (*ptr.add(idx + 1), *ptr.add(idx + 2), *ptr.add(idx + 3));
-            if !c1.is_nul()
-                && !c2.is_nul()
-                && ((c1 == bs && c2 == qm && c3 == bs) || (c1 == qm && c2 == qm && c3 == bs))
-            {
-                idx += 4;
+            let c1 = *ptr.add(idx + 1);
+            if !c1.is_nul() {
+                let c2 = *ptr.add(idx + 2);
+                if !c2.is_nul() {
+                    let c3 = *ptr.add(idx + 3);
+                    if ((c1 == bs && c2 == qm) || (c1 == qm && c2 == qm)) && c3 == bs {
+                        idx += 4;
+                    }
+                }
             }
         }
 
@@ -599,6 +602,35 @@ mod tests {
 
         assert!(!unsafe { fast_matches_guarded_wide(&w_wide, std::ptr::null()) });
         assert!(!unsafe { fast_matches_guarded_ansi(&w_ascii, std::ptr::null()) });
+    }
+
+    #[test]
+    fn zero_alloc_prefix_match_never_reads_past_nul_on_short_backslash_paths() {
+        for raw_root in [r"C:\Games\Windower 4\", r"\\filesrv\share\Windower4\"] {
+            let root = normalize_win_path(raw_root);
+            let root_wide: Vec<u16> = root.encode_utf16().collect();
+            let root_ascii: Vec<u8> = root.as_bytes().to_vec();
+
+            // Exact-length NUL-terminated allocations (no trailing slack bytes) covering 1..=4 char
+            // backslash paths that previously read `ptr.add(idx + 2)` / `ptr.add(idx + 3)` past NUL.
+            for short in ["\\", "\\a", "\\\\", "\\?", "\\\\?", "\\??", "\\\\?\\", "\\??\\"] {
+                let ansi: Box<[u8]> = short
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let wide: Box<[u16]> = short.encode_utf16().chain(std::iter::once(0)).collect();
+                assert!(
+                    !unsafe { fast_matches_guarded_ansi(&root_ascii, ansi.as_ptr()) },
+                    "ansi short path {short:?} unexpectedly matched {raw_root}"
+                );
+                assert!(
+                    !unsafe { fast_matches_guarded_wide(&root_wide, wide.as_ptr()) },
+                    "wide short path {short:?} unexpectedly matched {raw_root}"
+                );
+            }
+        }
     }
 
     #[test]

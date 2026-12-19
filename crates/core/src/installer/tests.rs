@@ -87,7 +87,7 @@ use std::sync::{Arc, Mutex};
         let tmp = TestDir::new("chunk-state");
         let state_path = tmp.join("FFXIFullSetup_US.part1.exe.crystal-state");
         let total = 50_000_000u64;
-        let mut st = ChunkState::new(total, RANGE_CHUNK_BYTES);
+        let mut st = ChunkState::new(total, RANGE_CHUNK_BYTES, None);
         assert_eq!(st.done.len(), 3);
         assert_eq!(st.chunk_range(0), (0, RANGE_CHUNK_BYTES - 1));
         assert_eq!(st.chunk_range(2), (RANGE_CHUNK_BYTES * 2, total - 1));
@@ -96,7 +96,7 @@ use std::sync::{Arc, Mutex};
         st.done[2] = true;
         st.save(&state_path).unwrap();
 
-        let loaded = ChunkState::load_matching(&state_path, total, RANGE_CHUNK_BYTES)
+        let loaded = ChunkState::load_matching(&state_path, total, RANGE_CHUNK_BYTES, None)
             .expect("saved chunk state should reload cleanly");
         assert_eq!(loaded, st);
         assert!(!loaded.is_complete());
@@ -122,7 +122,7 @@ use std::sync::{Arc, Mutex};
                 expected_sha256: None,
                 state: Mutex::new(RangedPartInner {
                     file: None,
-                    chunks: ChunkState::new(RANGE_CHUNK_BYTES * 20, RANGE_CHUNK_BYTES),
+                    chunks: ChunkState::new(RANGE_CHUNK_BYTES * 20, RANGE_CHUNK_BYTES, None),
                     active_handles: 0,
                     finalized: false,
                 }),
@@ -700,7 +700,7 @@ use std::sync::{Arc, Mutex};
             .open(&staging_path)
             .unwrap();
         file.set_len(total_sz).unwrap();
-        let chunks = ChunkState::new(total_sz, chunk_sz);
+        let chunks = ChunkState::new(total_sz, chunk_sz, None);
         chunks.save(&state_path).unwrap();
 
         let tracker = Arc::new(RangedPartTracker {
@@ -742,8 +742,86 @@ use std::sync::{Arc, Mutex};
         assert!(res.is_err());
         assert_eq!(bytes_done.load(Ordering::Relaxed), 0);
         assert_eq!(parts_done.load(Ordering::Relaxed), 0);
-        let saved = ChunkState::load_matching(&state_path, total_sz, chunk_sz).unwrap();
+        let saved = ChunkState::load_matching(&state_path, total_sz, chunk_sz, None).unwrap();
         assert!(!saved.done[0], "failed span must never commit chunk to .crystal-state");
+    }
+
+    #[test]
+    fn chunk_state_sha256_invalidation_content_range_probe_dedup_and_cancellable_wait() {
+        let tmp = TestDir::new("batch4-installer");
+
+        // P2 #19: `.crystal-state` persists optional expected_sha256 and invalidates on mismatch
+        // or missing SHA header when a manifest SHA-256 is required.
+        let sha_v1 = "a".repeat(64);
+        let sha_v2 = "b".repeat(64);
+        let st_path = tmp.join("FFXI_US.p01.crystal-state");
+        let mut st = ChunkState::new(32 * 1024 * 1024, RANGE_CHUNK_BYTES, Some(&sha_v1));
+        st.done[0] = true;
+        st.save(&st_path).unwrap();
+        assert_eq!(
+            ChunkState::load_matching(&st_path, 32 * 1024 * 1024, RANGE_CHUNK_BYTES, Some(&sha_v1)),
+            Some(st.clone())
+        );
+        assert_eq!(
+            ChunkState::load_matching(&st_path, 32 * 1024 * 1024, RANGE_CHUNK_BYTES, Some(&sha_v2)),
+            None,
+            "manifest refresh SHA mismatch must invalidate resume bitmap"
+        );
+        // Legacy 3-field state file (no SHA header) must also invalidate when SHA is now required.
+        let legacy_st = ChunkState::new(32 * 1024 * 1024, RANGE_CHUNK_BYTES, None);
+        legacy_st.save(&st_path).unwrap();
+        assert_eq!(
+            ChunkState::load_matching(&st_path, 32 * 1024 * 1024, RANGE_CHUNK_BYTES, Some(&sha_v1)),
+            None
+        );
+
+        // P2 #22: `probe_local_installer` ignores stale `.crystal-part` when completed part exists.
+        let probe_dir = tmp.join("probe-dedup");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        std::fs::write(probe_dir.join("FFXI_US.p01"), vec![1u8; 4096]).unwrap();
+        std::fs::write(probe_dir.join("FFXI_US.p01.crystal-part"), vec![2u8; 4096]).unwrap();
+        let status = probe_local_installer(
+            Region::Us,
+            Some(&probe_dir.to_string_lossy()),
+            None,
+        );
+        assert_eq!(status.parts_downloaded, 1);
+        assert_eq!(status.partial_files, 0);
+        assert_eq!(status.downloaded_bytes, 4096);
+        assert!(status.has_part1);
+
+        // P2 #17: Content-Range header validator accepts exact ranges and rejects mismatches.
+        assert!(super::transport::validate_content_range_header("bytes 0-99/1000", 0, 99).is_ok());
+        assert!(super::transport::validate_content_range_header("bytes 100-199/*", 100, 199).is_ok());
+        assert!(super::transport::validate_content_range_header("bytes 0-50/1000", 0, 99).is_err());
+        assert!(super::transport::validate_content_range_header("bytes 0-99/99", 0, 99).is_err());
+        assert!(super::transport::validate_content_range_header("items 0-99/1000", 0, 99).is_err());
+
+        // P2 #18: `wait_child_cancellable` kills child promptly on cancel flag and succeeds normally.
+        #[cfg(not(target_os = "windows"))]
+        {
+            let cancel = AtomicBool::new(false);
+            let mut fast = std::process::Command::new("sh")
+                .args(["-c", "exit 0"])
+                .spawn()
+                .unwrap();
+            let st_ok = super::extract::wait_child_cancellable(&mut fast, &cancel).unwrap();
+            assert!(st_ok.success());
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let c2 = Arc::clone(&cancel_flag);
+            let mut slow = std::process::Command::new("sh")
+                .args(["-c", "sleep 30"])
+                .spawn()
+                .unwrap();
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+                c2.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+            let res = super::extract::wait_child_cancellable(&mut slow, &cancel_flag);
+            killer.join().unwrap();
+            assert!(matches!(res, Err(InstallerError::Cancelled)));
+        }
     }
 
     #[test]
@@ -762,4 +840,53 @@ use std::sync::{Arc, Mutex};
         assert_eq!(find_setup_exe_for_region(tmp.path(), Region::Jp), None);
         assert!(super::extract::find_part1_exe(tmp.path(), Region::Us).is_some());
         assert!(super::extract::find_part1_exe(tmp.path(), Region::Eu).is_none());
+    }
+
+    #[test]
+    fn legacy_setup_pre_elevation_requires_signed_exe_itself_and_rejects_ancestor_symlinks() {
+        let make_pe32 = |with_cert_table: bool| -> Vec<u8> {
+            let mut pe = vec![0u8; 512];
+            pe[0..2].copy_from_slice(b"MZ");
+            let pe_off = 0x80usize;
+            pe[0x3C..0x40].copy_from_slice(&(pe_off as u32).to_le_bytes());
+            pe[pe_off..pe_off + 4].copy_from_slice(b"PE\0\0");
+            pe[pe_off + 4..pe_off + 6].copy_from_slice(&0x014Cu16.to_le_bytes()); // i386
+            pe[pe_off + 20..pe_off + 22].copy_from_slice(&224u16.to_le_bytes()); // opt_size
+            let opt_off = pe_off + 24;
+            pe[opt_off..opt_off + 2].copy_from_slice(&0x010Bu16.to_le_bytes()); // PE32
+            pe[opt_off + 92..opt_off + 96].copy_from_slice(&16u32.to_le_bytes()); // num_data_dirs
+            if with_cert_table {
+                let sec_dir = opt_off + 96 + 4 * 8;
+                pe[sec_dir..sec_dir + 4].copy_from_slice(&0x200u32.to_le_bytes());
+                pe[sec_dir + 4..sec_dir + 8].copy_from_slice(&0x100u32.to_le_bytes());
+            }
+            pe
+        };
+
+        let tmp = TestDir::new("setup-pre-elev");
+        let unsigned_setup = tmp.join("FFXISetup.exe");
+        let signed_part1 = tmp.join("FFXIFullSetup_US.part1.exe");
+        std::fs::write(&unsigned_setup, make_pe32(false)).unwrap();
+        std::fs::write(&signed_part1, make_pe32(true)).unwrap();
+
+        // Unsigned FFXISetup.exe MUST be refused even when a signed part1.exe sits alongside it.
+        assert!(super::extract::verify_setup_exe_pre_elevation(&unsigned_setup).is_err());
+
+        // Signed PE32 in a clean directory passes pre-elevation checks.
+        let signed_setup = tmp.join("FFXISetup_signed.exe");
+        std::fs::write(&signed_setup, make_pe32(true)).unwrap();
+        assert!(super::extract::verify_setup_exe_pre_elevation(&signed_setup).is_ok());
+
+        #[cfg(unix)]
+        {
+            let real_dir = tmp.join("real");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            std::fs::write(real_dir.join("FFXISetup.exe"), make_pe32(true)).unwrap();
+            let sym_dir = tmp.join("sym");
+            std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+            assert!(
+                super::extract::verify_setup_exe_pre_elevation(&sym_dir.join("FFXISetup.exe"))
+                    .is_err()
+            );
+        }
     }

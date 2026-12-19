@@ -77,6 +77,7 @@ pub struct GfxRuntimeState {
     ghost_vram_evicted: AtomicBool,
     device_lost_virtualized: AtomicBool,
     pending_foreground: AtomicBool,
+    divisor_externally_zeroed: AtomicBool,
 }
 
 impl GfxRuntimeState {
@@ -119,6 +120,7 @@ impl GfxRuntimeState {
             ghost_vram_evicted: AtomicBool::new(false),
             device_lost_virtualized: AtomicBool::new(false),
             pending_foreground: AtomicBool::new(false),
+            divisor_externally_zeroed: AtomicBool::new(false),
         }
     }
 
@@ -138,6 +140,13 @@ impl GfxRuntimeState {
     }
     pub(crate) fn mark_pending_ram_trim(&self) { self.pending_ram_trim.store(true, Ordering::Release); }
     pub fn take_pending_ram_trim(&self) -> bool { self.pending_ram_trim.swap(false, Ordering::AcqRel) }
+    #[cfg(all(windows, target_arch = "x86"))]
+    pub(crate) fn note_divisor_externally_zeroed(&self) {
+        self.divisor_externally_zeroed.store(true, Ordering::Release);
+    }
+    pub fn take_divisor_externally_zeroed(&self) -> bool {
+        self.divisor_externally_zeroed.swap(false, Ordering::AcqRel)
+    }
     pub(crate) fn set_pending_foreground(&self, pending: bool) { self.pending_foreground.store(pending, Ordering::Release); }
     #[cfg(any(test, all(windows, target_arch = "x86")))]
     pub(crate) fn has_pending_foreground(&self) -> bool { self.pending_foreground.load(Ordering::Acquire) }
@@ -156,7 +165,6 @@ impl GfxRuntimeState {
     }
     pub fn is_passthrough_only(&self) -> bool { self.passthrough_only.load(Ordering::Acquire) }
     pub fn set_native_fps(&self, mode: NativeFpsMode) { self.eco.set_native_fps(mode); }
-    #[cfg(any(test, all(windows, target_arch = "x86")))]
     #[inline]
     pub fn native_fps(&self) -> NativeFpsMode { self.eco.native_fps() }
     #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -241,20 +249,31 @@ impl GfxRuntimeState {
     }
 
     pub fn d3d_hook_summary(&self) -> String {
-        let mod_name = self
+        let outer_mod = self
             .vtable_module_name
             .lock()
             .ok()
             .map(|g| g.clone())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "unknown".into());
-        if self.is_passthrough_only() {
-            format!("vtable={mod_name} (passthrough/XIris)")
-        } else if self.inner_real_hooked.load(Ordering::Acquire) {
-            format!("vtable={mod_name} (inner_d3d8=hooked)")
+        let passthrough = self.is_passthrough_only();
+        let inner_hooked = self.inner_real_hooked.load(Ordering::Acquire);
+        let mode_tag = if passthrough {
+            "passthrough/XIris"
+        } else if inner_hooked {
+            "inner_d3d8=hooked"
         } else {
-            format!("vtable={mod_name} (direct)")
-        }
+            "direct"
+        };
+        let fg_cap = self
+            .eco
+            .foreground_fps_cap()
+            .map_or_else(|| "none".into(), |c| c.to_string());
+        format!(
+            "outer_mod={outer_mod} ({mode_tag}), inner_hooked={inner_hooked}, passthrough={passthrough}, eco={}, fg_cap={fg_cap}, native_fps={}",
+            self.eco.mode_summary(),
+            self.native_fps().short_label(),
+        )
     }
 
     pub fn set_desired_window_pos(&self, pos: Option<(i32, i32)>) {
@@ -344,6 +363,7 @@ impl GfxRuntimeState {
         self.clear_ghost_hidden_tracking();
         self.device_lost_virtualized.store(false, Ordering::Release);
         self.pending_foreground.store(false, Ordering::Release);
+        self.divisor_externally_zeroed.store(false, Ordering::Release);
         self.eco.clear_summon_grace();
         self.eco.set_focused(true);
         self.eco.set_external_focus(None);

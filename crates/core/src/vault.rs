@@ -346,13 +346,17 @@ fn unprotect_bytes_with_entropy(
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn protect_bytes(plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
-    Ok(plaintext.to_vec())
+fn protect_bytes(_plaintext: &[u8]) -> Result<Vec<u8>, VaultError> {
+    Err(VaultError::Crypto(
+        "Vault encryption is unsupported on this OS".into(),
+    ))
 }
 
 #[cfg(all(not(windows), not(target_os = "linux")))]
-fn unprotect_bytes(ciphertext: &[u8]) -> Result<Vec<u8>, VaultError> {
-    Ok(ciphertext.to_vec())
+fn unprotect_bytes(_ciphertext: &[u8]) -> Result<Vec<u8>, VaultError> {
+    Err(VaultError::Crypto(
+        "Vault encryption is unsupported on this OS".into(),
+    ))
 }
 
 /// Linux Secret Service (`org.freedesktop.secrets`) backend using `secret-tool`
@@ -426,10 +430,15 @@ mod linux_keyring {
                     .into(),
             ));
         }
+        // O_NOFOLLOW differs by Linux arch (0o100_000 on arm/aarch64 vs 0o400_000 on x86/riscv).
         // O_NOFOLLOW | O_NONBLOCK prevents symlink swaps and FIFO hangs.
+        #[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+        const O_NOFOLLOW: i32 = 0o100_000;
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o400_000;
         let mut f = fs::OpenOptions::new()
             .read(true)
-            .custom_flags(0o400_000 | 0o4_000)
+            .custom_flags(O_NOFOLLOW | 0o4_000)
             .open(tmp)?;
         let opened = f.metadata()?;
         if (meta.dev(), meta.ino()) != (opened.dev(), opened.ino()) {

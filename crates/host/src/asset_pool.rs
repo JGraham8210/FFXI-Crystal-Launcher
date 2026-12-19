@@ -16,13 +16,11 @@
 //! - Natively verifies the live Class-0 boundary-tag chain after `FFXiMain` initializes so any
 //!   `malloc` fallback to 64 MiB is immediately surfaced in logs and telemetry.
 
+pub use crate::asset_pool_split::PoolVerification;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+use crate::asset_pool_split::{MIB, OTHER_POOLS_BYTES};
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 use crystal_ipc::AssetPoolSize;
-
-#[cfg(any(test, all(windows, target_arch = "x86")))]
-const MIB: u32 = 1024 * 1024;
-/// Combined size of `GnN` Classes 1 (10 MiB), 5 (4 KiB), 4 (16 MiB), and 6 (4 KiB).
-#[cfg(any(test, all(windows, target_arch = "x86")))]
-const OTHER_POOLS_BYTES: u32 = 26 * MIB + 8192;
 /// Offset of `cmp eax, 0x100` (`0x42`) through the end of `lea ecx, [eax + total_base]` (`0x67`).
 #[cfg(any(test, all(windows, target_arch = "x86")))]
 const VERIFY_SPAN_OFFSET: usize = 0x42;
@@ -102,15 +100,6 @@ const WRAPPER_SLOTS: [(usize, usize); 5] = [
     (0xDB, 16), // class 4 (16 MiB default objects)
     (0xEC, 32), // class 6 (4 KiB slab)
 ];
-
-/// Live verification outcome reported once after `FFXiMain` runs `GnN::MemManager::Init`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PoolVerification {
-    pub requested: AssetPoolSize,
-    pub measured_bytes: u32,
-    pub measured_mib: u16,
-    pub verified: bool,
-}
 
 /// Displacement immediate added to `(256 - 128) MiB` (`128 MiB`) to yield `pool.target_mib()`.
 #[cfg(any(test, all(windows, target_arch = "x86")))]
@@ -270,18 +259,37 @@ pub(crate) const fn can_verify_pool_pair(
     head != 0 && tail != 0 && (game_rendered || head != pre_init_pair.0 || tail != pre_init_pair.1)
 }
 
+/// True when all 5 `(head, tail)` class pairs in `globals[0..10]` (Class 0 `[0,1]`, Class 1
+/// `[2,3]`, Class 4 `[4,5]`, Class 5 `[6,7]`, Class 6 `[8,9]`) are populated and safe to verify
+/// without catching a torn read mid-`GnN::MemManager::Init`:
+/// - In split-pool mode, requires `split_init_complete` (`SPLIT_INIT_COMPLETE` released after all
+///   5 wrappers complete in `split_mem_manager_init`).
+/// - In all modes, requires every slot in `globals[0..10]` to be non-zero.
+#[cfg(any(test, all(windows, target_arch = "x86")))]
+pub(crate) fn can_verify_pool_globals(
+    globals: &[u32; 10],
+    pre_init_pair: (u32, u32),
+    game_rendered: bool,
+    split_mode: bool,
+    split_init_complete: bool,
+) -> bool {
+    if split_mode && !split_init_complete {
+        return false;
+    }
+    if globals.contains(&0) {
+        return false;
+    }
+    can_verify_pool_pair(globals[0], globals[1], pre_init_pair, game_rendered || split_mode)
+}
+
 #[cfg(all(windows, target_arch = "x86"))]
 pub(crate) mod win32_pool {
     use super::*;
+    use crate::asset_pool_split::win32::{read_slice, read_val};
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Mutex;
-    use windows_sys::Win32::System::{
-        Diagnostics::Debug::{FlushInstructionCache, ReadProcessMemory},
-        LibraryLoader::GetModuleHandleW,
-        Memory::{VirtualProtect, PAGE_EXECUTE_READWRITE},
-        Threading::GetCurrentProcess,
-    };
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 
     const IMAGE_FILE_LARGE_ADDRESS_AWARE: u16 = 0x0020;
     const IMAGE_SCN_MEM_EXECUTE: u32 = 0x2000_0000;
@@ -303,19 +311,19 @@ pub(crate) mod win32_pool {
     #[derive(Debug, Clone, Copy)]
     struct ActivePoolProbe {
         pool_first_va: usize,
-        pool_end_va: usize,
         pre_init_pair: (u32, u32),
         requested: AssetPoolSize,
+        split_mode: bool,
     }
 
     #[derive(Debug, Clone, Copy)]
     pub(crate) struct PreparedPool {
         pub init_rva: usize,
         pub pool_first_va: usize,
-        pub pool_end_va: usize,
         pub pre_init_pair: (u32, u32),
         pub target: AssetPoolSize,
         pub already_applied: bool,
+        pub split_mode: bool,
     }
 
     pub(crate) fn was_module_patched(base: usize) -> bool {
@@ -347,9 +355,9 @@ pub(crate) mod win32_pool {
         if let Ok(mut guard) = ACTIVE_PROBE.lock() {
             *guard = Some(ActivePoolProbe {
                 pool_first_va: prepared.pool_first_va,
-                pool_end_va: prepared.pool_end_va,
                 pre_init_pair: prepared.pre_init_pair,
                 requested: prepared.target,
+                split_mode: prepared.split_mode,
             });
             PROBE_PENDING.store(true, Ordering::Release);
         }
@@ -362,16 +370,37 @@ pub(crate) mod win32_pool {
         }
         let mut guard = ACTIVE_PROBE.lock().ok()?;
         let probe = (*guard)?;
-        let head = read_val::<u32>(probe.pool_first_va)?;
-        let tail = read_val::<u32>(probe.pool_end_va)?;
-        if !can_verify_pool_pair(head, tail, probe.pre_init_pair, game_rendered) {
+        let split_complete =
+            !probe.split_mode || crate::asset_pool_split::win32::is_split_init_complete();
+        if !split_complete {
             return None;
         }
+        let globals = read_val::<[u32; 10]>(probe.pool_first_va)?;
+        if !can_verify_pool_globals(
+            &globals,
+            probe.pre_init_pair,
+            game_rendered,
+            probe.split_mode,
+            split_complete,
+        ) {
+            return None;
+        }
+        let (head, tail) = (globals[0], globals[1]);
         let head_hdr = read_val::<[u32; 8]>(head as usize)?;
         let tail_hdr = read_val::<[u32; 8]>(tail as usize)?;
         let measured_bytes = measure_live_class0_arena(head, tail, &head_hdr, &tail_hdr)?;
+        if !probe.split_mode {
+            // Confirm the 5th and final wrapper (Class 6, `globals[8..10]`) finished its tail
+            // sentinel write so a Keep-Signed-In relaunch cannot read stale `globals[2..10]`.
+            let c6_tail_hdr = read_val::<[u32; 8]>(globals[9] as usize)?;
+            if c6_tail_hdr[1] != 1 || c6_tail_hdr[2] != 0 {
+                return None;
+            }
+        }
         let measured_mib = arena_bytes_to_mib(measured_bytes);
         let verified = measured_bytes == probe.requested.expected_arena_bytes();
+        let low_va_fallback =
+            probe.split_mode && crate::asset_pool_split::win32::split_used_low_va_fallback();
         *guard = None;
         PROBE_PENDING.store(false, Ordering::Release);
         Some(PoolVerification {
@@ -379,18 +408,49 @@ pub(crate) mod win32_pool {
             measured_bytes,
             measured_mib,
             verified,
+            class0_start_va: head,
+            class0_end_va: tail.saturating_add(16),
+            class1_start_va: globals[2],
+            class4_start_va: globals[4],
+            class4_end_va: globals[5].saturating_add(16),
+            class6_end_va: globals[9].saturating_add(16),
+            split_active: probe.split_mode,
+            low_va_fallback,
         })
     }
 
+    fn write_immediate_patch(
+        patch_addr: usize,
+        from_pool: AssetPoolSize,
+        to_pool: AssetPoolSize,
+    ) -> Result<(), String> {
+        let (before, after) = (build_patch_span(from_pool), build_patch_span(to_pool));
+        if crate::asset_pool_split::win32::write_verified_code(patch_addr, &before, &after) {
+            Ok(())
+        } else {
+            Err("FFXiMain allocator write could not be verified".into())
+        }
+    }
+
     /// Inspect `FFXiMain.dll` mapped at `base`, verify allocator structure and pre-init state, and
-    /// apply (or restore) the requested `AssetPoolSize`.
-    pub(crate) fn prepare(base: usize, target: AssetPoolSize) -> Result<PreparedPool, String> {
+    /// apply (or restore) the requested `AssetPoolSize` (using the split-pool trampoline when
+    /// `target.is_extended() && !low_va_compat`, or the verified 10-byte immediate patch under
+    /// `low_va_compat` / stock restore).
+    pub(crate) fn prepare(
+        base: usize,
+        requested: AssetPoolSize,
+        low_va_compat: bool,
+    ) -> Result<PreparedPool, String> {
         if base == 0 {
             return Err("missing FFXiMain module base".into());
         }
+        let (target, _) =
+            crate::asset_pool_split::effective_pool_for_low_va_compat(requested, low_va_compat);
         if target.is_extended() && !host_is_large_address_aware() {
             return Err("32-bit host is missing LARGEADDRESSAWARE".into());
         }
+        // Restore any previously installed split-pool trampoline before scanning `.text`.
+        crate::asset_pool_split::win32::restore_trampoline_if_installed(base);
 
         let hdr = unsafe { crate::iat::parse_pe32_header(base as *mut c_void) }
             .ok_or_else(|| "invalid FFXiMain PE32 image".to_string())?;
@@ -427,6 +487,7 @@ pub(crate) mod win32_pool {
         // Verify all 5 pool wrapper thunks, contiguous global pointer pairs, and shared `sub_10028740`.
         let mut pool_first_va = 0usize;
         let mut pool_init_rva = 0usize;
+        let mut wrapper_vas = [0usize; 5];
         for (idx, (call_slot, global_off)) in WRAPPER_SLOTS.into_iter().enumerate() {
             let wrapper_rva = decode_rel32_rva(base, init_rva + call_slot)
                 .filter(|&rva| in_section(rva, WRAPPER_TEMPLATE.len(), IMAGE_SCN_MEM_EXECUTE))
@@ -440,6 +501,7 @@ pub(crate) mod win32_pool {
             let end_va = u32::from_le_bytes(wrapper_bytes[9..13].try_into().unwrap()) as usize;
             let target_rva = decode_rel32_rva(base, wrapper_rva + 21)
                 .ok_or_else(|| "invalid FFXiMain pool init target".to_string())?;
+            wrapper_vas[idx] = base + wrapper_rva;
             if idx == 0 {
                 pool_first_va = start_va;
                 pool_init_rva = target_rva;
@@ -481,27 +543,26 @@ pub(crate) mod win32_pool {
             return Err("FFXiMain allocator bytes changed during inspection".into());
         }
 
-        let already_applied = current_pool == target;
-        if !already_applied {
-            let patch_addr = base + init_rva + PATCH_WRITE_OFFSET;
-            let (before_patch, after_patch) = (build_patch_span(current_pool), build_patch_span(target));
-            let (mut old_prot, mut ignored) = (0u32, 0u32);
-            unsafe {
-                if VirtualProtect(patch_addr as *const c_void, PATCH_WRITE_LEN, PAGE_EXECUTE_READWRITE, &mut old_prot) == 0 {
-                    return Err("VirtualProtect failed for FFXiMain allocator".into());
-                }
-                std::ptr::copy_nonoverlapping(after_patch.as_ptr(), patch_addr as *mut u8, PATCH_WRITE_LEN);
-                let verified = read_val::<[u8; PATCH_WRITE_LEN]>(patch_addr) == Some(after_patch);
-                if !verified {
-                    std::ptr::copy_nonoverlapping(before_patch.as_ptr(), patch_addr as *mut u8, PATCH_WRITE_LEN);
-                }
-                let flushed = FlushInstructionCache(GetCurrentProcess(), patch_addr as *const c_void, PATCH_WRITE_LEN) != 0;
-                let restored = VirtualProtect(patch_addr as *const c_void, PATCH_WRITE_LEN, old_prot, &mut ignored) != 0;
-                if !verified || !flushed || !restored {
-                    return Err("FFXiMain allocator write could not be verified".into());
-                }
+        let split_mode = crate::asset_pool_split::is_split_pool_mode(target, low_va_compat);
+        let patch_addr = base + init_rva + PATCH_WRITE_OFFSET;
+        let already_applied = if split_mode {
+            if current_pool != AssetPoolSize::Stock {
+                write_immediate_patch(patch_addr, current_pool, AssetPoolSize::Stock)?;
             }
-        }
+            crate::asset_pool_split::win32::install_trampoline(
+                base,
+                base + init_rva,
+                target,
+                wrapper_vas,
+            )?;
+            false
+        } else {
+            let unchanged = current_pool == target;
+            if !unchanged {
+                write_immediate_patch(patch_addr, current_pool, target)?;
+            }
+            unchanged
+        };
 
         if target.is_extended() {
             LAST_PATCHED_BASE.store(base, Ordering::Release);
@@ -527,33 +588,16 @@ pub(crate) mod win32_pool {
         Ok(PreparedPool {
             init_rva,
             pool_first_va,
-            pool_end_va: pool_first_va + 4,
             pre_init_pair,
             target,
             already_applied,
+            split_mode,
         })
     }
 
     fn decode_rel32_rva(base: usize, operand_rva: usize) -> Option<usize> {
         let disp = read_val::<i32>(base.checked_add(operand_rva)?)?;
         operand_rva.checked_add(4)?.checked_add_signed(disp as isize)
-    }
-
-    fn read_slice<T: Copy>(address: usize, out: &mut [T]) -> bool {
-        let size = std::mem::size_of_val(out);
-        let mut done = 0usize;
-        unsafe {
-            ReadProcessMemory(GetCurrentProcess(), address as *const c_void, out.as_mut_ptr().cast(), size, &mut done) != 0
-                && done == size
-        }
-    }
-
-    fn read_val<T: Copy>(address: usize) -> Option<T> {
-        let mut val = std::mem::MaybeUninit::<T>::uninit();
-        let bytes = unsafe {
-            std::slice::from_raw_parts_mut(val.as_mut_ptr().cast::<u8>(), std::mem::size_of::<T>())
-        };
-        read_slice(address, bytes).then(|| unsafe { val.assume_init() })
     }
 
     fn host_is_large_address_aware() -> bool {
@@ -588,7 +632,12 @@ mod tests {
             Some(AssetPoolSize::Stock)
         );
 
-        for pool in [AssetPoolSize::Mb512, AssetPoolSize::Gb1, AssetPoolSize::Stock] {
+        for pool in [
+            AssetPoolSize::Mb384,
+            AssetPoolSize::Mb512,
+            AssetPoolSize::Gb1,
+            AssetPoolSize::Stock,
+        ] {
             let mut patched = INITIALIZER_TEMPLATE;
             let span = build_patch_span(pool);
             patched[PATCH_WRITE_OFFSET..PATCH_WRITE_OFFSET + PATCH_WRITE_LEN]
@@ -599,6 +648,11 @@ mod tests {
                 &build_verify_span(pool)[..]
             );
         }
+        assert_eq!(main_base_for(AssetPoolSize::Mb384), 256 * MIB);
+        assert_eq!(
+            total_base_for(AssetPoolSize::Mb384),
+            256 * MIB + OTHER_POOLS_BYTES
+        );
     }
 
     #[test]
@@ -648,6 +702,15 @@ mod tests {
         assert_eq!(measured, 1_073_741_696);
         assert_eq!(measured, AssetPoolSize::Gb1.expected_arena_bytes());
         assert_eq!(arena_bytes_to_mib(measured), 1024);
+
+        // 384 MiB check (fits comfortably below 2 GiB under `low_va_compat`)
+        let tail_384 = head + (AssetPoolSize::Mb384.expected_arena_bytes() & 0xFFFF_FFF0) - 16;
+        let head_hdr_384 = [0, 0, tail_384, 0, tail_384, 0, 0, 0];
+        let tail_hdr_384 = [0, 1, 0, head, 0, head, 0, 0];
+        let measured_384 =
+            measure_live_class0_arena(head, tail_384, &head_hdr_384, &tail_hdr_384).unwrap();
+        assert_eq!(measured_384, AssetPoolSize::Mb384.expected_arena_bytes());
+        assert_eq!(arena_bytes_to_mib(measured_384), 384);
 
         // 512 MiB check
         let tail_512 = head + (AssetPoolSize::Mb512.expected_arena_bytes() & 0xFFFF_FFF0) - 16;
@@ -710,5 +773,47 @@ mod tests {
             true
         ));
         assert!(!can_verify_pool_pair(0, 0x7FFF_FF70, (0, 0), true));
+
+        let full_globals = [
+            0x9000_0000, 0xCFFF_FF70, // Class 0
+            0x7E00_0000, 0x7E9F_FF70, // Class 1
+            0x7EA0_1000, 0x7FA0_0F70, // Class 4
+            0x7EA0_0000, 0x7EA0_0F70, // Class 5
+            0x7FA0_1000, 0x7FA0_1F70, // Class 6
+        ];
+        // Split mode waits for `split_init_complete == true` even if all 10 dwords are non-zero.
+        assert!(!can_verify_pool_globals(&full_globals, (0, 0), true, true, false));
+        assert!(can_verify_pool_globals(&full_globals, (0, 0), false, true, true));
+        // Split mode accepts same-VA reuse immediately once `split_init_complete` is signaled.
+        assert!(can_verify_pool_globals(
+            &full_globals,
+            (full_globals[0], full_globals[1]),
+            false,
+            true,
+            true
+        ));
+        // Any zero slot in `globals[0..10]` (torn read mid-Init) is rejected in both modes.
+        for idx in 0..10 {
+            let mut partial = full_globals;
+            partial[idx] = 0;
+            assert!(!can_verify_pool_globals(&partial, (0, 0), true, true, true));
+            assert!(!can_verify_pool_globals(&partial, (0, 0), true, false, false));
+        }
+        // Non-split mode verifies once all 10 dwords are populated and `pre_init_pair` allows it.
+        assert!(can_verify_pool_globals(&full_globals, (0, 0), false, false, false));
+        assert!(!can_verify_pool_globals(
+            &full_globals,
+            (full_globals[0], full_globals[1]),
+            false,
+            false,
+            false
+        ));
+        assert!(can_verify_pool_globals(
+            &full_globals,
+            (full_globals[0], full_globals[1]),
+            true,
+            false,
+            false
+        ));
     }
 }

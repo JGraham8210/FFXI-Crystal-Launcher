@@ -21,6 +21,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
+fn maybe_arm_low_va_compat_guard<FLog>(low_va_compat: bool, emit_log: &mut FLog)
+where
+    FLog: FnMut(LogLevel, &str, String),
+{
+    if !low_va_compat {
+        return;
+    }
+    let stats = crate::asset_pool_split::win32::arm_low_va_compat_guard();
+    if !stats.already_armed {
+        emit_log(
+            LogLevel::Info,
+            "pool",
+            format!(
+                "Armed < 2 GiB VA compatibility guard (reserved {} MiB across {} regions in 0x7FFF0000..0xFFFF0000, 0 RAM commit; all pointers < 0x80000000)",
+                stats.reserved_bytes / (1024 * 1024),
+                stats.regions,
+            ),
+        );
+    }
+}
+
 fn sign_out_and_finish(
     pol_session: &mut PolCoreSession,
     emit_stage: &Arc<dyn Fn(RuntimeStage) + Send + Sync>,
@@ -112,6 +133,10 @@ where
                 }
             }
         };
+
+        maybe_arm_low_va_compat_guard(spec.low_va_compat, &mut callbacks.emit_log);
+        // Keep crash minidumps explicitly disarmed until PlayOnline login finishes and credentials are zeroized.
+        crate::crash::configure_minidumps(false, None);
 
         let region = apply_spec_runtime(
             &spec,
@@ -265,6 +290,9 @@ where
             let _ = spec.retail_auth.take();
         }
 
+        // Credentials have been consumed and zeroized: safe to arm opt-in crash minidumps now.
+        crate::crash::configure_minidumps(spec.crash_minidumps, spec.crash_dir.as_deref());
+
         let mut windower_guard: Option<WindowerMmfGuard> = None;
         let mut hooks_attached = false;
         let mut start_game_now = spec.start_game_immediately || spec.target.is_private();
@@ -301,6 +329,7 @@ where
                             let _ = fresh.retail_auth.take();
                             let _ = fresh.private_session.take();
                             spec = fresh;
+                            maybe_arm_low_va_compat_guard(spec.low_va_compat, &mut callbacks.emit_log);
                             let _ = apply_spec_runtime(
                                 &spec,
                                 gfx,
@@ -308,8 +337,12 @@ where
                                 windower_attached,
                                 &mut callbacks.emit_log,
                             );
+                            crate::crash::configure_minidumps(
+                                spec.crash_minidumps,
+                                spec.crash_dir.as_deref(),
+                            );
                             if let Some(ref guard) = windower_guard {
-                                guard.reapply_display_sync();
+                                guard.reapply_display_sync(spec.block_unfocused_pad);
                             }
                             should_launch = true;
                             break;

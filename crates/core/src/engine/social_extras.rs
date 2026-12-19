@@ -174,40 +174,34 @@ impl Engine {
     pub(super) fn social_add_friend(&mut self, handle: &str) {
         if !self.social_state.is_in_game_locked() && self.social_store.add_friend(handle) {
             self.save_social_store();
-            self.logs.info(
-                "pol",
-                format!("Added '{}' to PlayOnline friend list", handle.trim()),
-            );
+            self.logs.info("pol", "Added PlayOnline friend");
         }
     }
 
     pub(super) fn social_remove_friend(&mut self, friend_id: &str) {
         if !self.social_state.is_in_game_locked()
-            && let Some(removed) = self.social_store.remove_friend(friend_id)
+            && self.social_store.remove_friend(friend_id).is_some()
         {
             self.save_social_store();
-            self.logs
-                .info("pol", format!("Removed '{removed}' from PlayOnline friends"));
+            self.logs.info("pol", "Removed friend");
         }
     }
 
     pub(super) fn social_block_friend(&mut self, friend_id: &str) {
         if !self.social_state.is_in_game_locked()
-            && let Some(handle) = self.social_store.block_friend(friend_id)
+            && self.social_store.block_friend(friend_id).is_some()
         {
             self.save_social_store();
-            self.logs
-                .info("pol", format!("Blocked PlayOnline user '{handle}'"));
+            self.logs.info("pol", "Blocked user");
         }
     }
 
     pub(super) fn social_unblock(&mut self, blocked_id: &str) {
         if !self.social_state.is_in_game_locked()
-            && let Some(handle) = self.social_store.unblock_user(blocked_id)
+            && self.social_store.unblock_user(blocked_id).is_some()
         {
             self.save_social_store();
-            self.logs
-                .info("pol", format!("Unblocked PlayOnline user '{handle}'"));
+            self.logs.info("pol", "Unblocked user");
         }
     }
 
@@ -220,10 +214,7 @@ impl Engine {
                 .is_some()
         {
             self.save_social_store();
-            self.logs.info(
-                "pol",
-                format!("Sent PlayOnline message to '{}'", real_peer.trim()),
-            );
+            self.logs.info("pol", "Sent PlayOnline message");
         }
     }
 

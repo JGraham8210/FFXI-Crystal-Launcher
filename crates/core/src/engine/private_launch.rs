@@ -398,6 +398,7 @@ impl Engine {
                     resolved_server_ip: prepared.outcome.resolved_ipv4.octets(),
                     local_view_port: prepared.proxy.local_view_port(),
                     hairpin: pending.hairpin,
+                    view_proxy_token: Some(prepared.proxy.view_proxy_token()),
                 });
                 if self.config.settings.launch_companions && !self.config.settings.companion_programs.is_empty() {
                     companion::start_companions(&self.config.settings.companion_programs, &self.logs);
@@ -415,6 +416,7 @@ impl Engine {
                     Ok(used_ashita_cli) => {
                         session.bootstrapped_with_ashita = used_ashita_cli;
                         session.host_wrapper = pending.inst.wrapper;
+                        session.host_low_va_compat = self.config.settings.low_va_compat;
                         session.lamp = AccountLamp::Working;
                         session.status_text = "Starting".into();
                         self.suspend_social_for_account(&account_id);

@@ -13,6 +13,10 @@ pub const ENV_IPC_TOKEN: &str = "CRYSTAL_IPC_TOKEN";
 const HANDSHAKE_MAGIC: [u8; 5] = *b"CRYS\x02";
 /// Maximum single frame size (4 MiB) to bound memory allocation.
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Initial serialization buffer capacity for `write_frame`: large enough for normal
+/// credential-bearing frames (`LaunchSpec`, `SubmitDeferredSqexAuth`, `SubmitOtp`) to serialize
+/// in a single allocation without reallocation.
+const INITIAL_FRAME_BUF_CAP: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum WireError {
@@ -30,13 +34,89 @@ pub enum WireError {
     InvalidTokenHex,
 }
 
+/// Volatile-zeroize the entire owned heap allocation of `buf` (including spare capacity)
+/// before clearing its length so dead-store elimination never leaves credential fragments behind.
+fn zeroize_vec_capacity(buf: &mut Vec<u8>) {
+    let cap = buf.capacity();
+    if cap > 0 {
+        let ptr = buf.as_mut_ptr();
+        for i in 0..cap {
+            // SAFETY: `0..cap` lies within `Vec`'s owned heap allocation.
+            unsafe {
+                std::ptr::write_volatile(ptr.add(i), 0u8);
+            }
+        }
+    }
+    buf.clear();
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+    std::hint::black_box(buf);
+}
+
 /// RAII wrapper ensuring transient IPC JSON payload buffers (which may carry `RetailAuthSpec`
-/// or `SubmitOtp`) are volatile-zeroized before heap deallocation on every return path.
+/// or `SubmitOtp`) are volatile-zeroized across their entire capacity on drop and before any growth.
 struct ZeroizingBuf(Vec<u8>);
+
+impl ZeroizingBuf {
+    fn with_capacity(cap: usize) -> Self {
+        Self(Vec::with_capacity(cap))
+    }
+
+    /// Grow without letting `Vec::realloc` copy-and-free an unzeroized slab: allocate fresh
+    /// backing storage, copy active bytes, volatile-zeroize the entire old slab, then swap.
+    fn reserve_zeroizing(&mut self, additional: usize, max_cap: usize) {
+        let needed = self.0.len().saturating_add(additional);
+        if needed <= self.0.capacity() {
+            return;
+        }
+        let new_cap = self
+            .0
+            .capacity()
+            .saturating_mul(2)
+            .max(needed)
+            .min(max_cap)
+            .max(needed);
+        let mut next = Vec::with_capacity(new_cap);
+        next.extend_from_slice(&self.0);
+        zeroize_vec_capacity(&mut self.0);
+        self.0 = next;
+    }
+}
 
 impl Drop for ZeroizingBuf {
     fn drop(&mut self) {
-        zeroize_byte_slice(&mut self.0);
+        zeroize_vec_capacity(&mut self.0);
+    }
+}
+
+/// Bounded `io::Write` sink backed by `ZeroizingBuf` for `serde_json::to_writer`.
+struct FrameSerializeBuf {
+    buf: ZeroizingBuf,
+    max_len: usize,
+    total_len: usize,
+}
+
+impl FrameSerializeBuf {
+    fn new(initial_cap: usize, max_len: usize) -> Self {
+        Self {
+            buf: ZeroizingBuf::with_capacity(initial_cap.min(max_len)),
+            max_len,
+            total_len: 0,
+        }
+    }
+}
+
+impl Write for FrameSerializeBuf {
+    fn write(&mut self, src: &[u8]) -> io::Result<usize> {
+        self.total_len = self.total_len.saturating_add(src.len());
+        if self.total_len <= self.max_len {
+            self.buf.reserve_zeroizing(src.len(), self.max_len);
+            self.buf.0.extend_from_slice(src);
+        }
+        Ok(src.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -187,15 +267,13 @@ impl Sha256 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.h, &block);
-            data = &data[64..];
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            Self::compress(&mut self.h, block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -314,15 +392,13 @@ impl Sha1 {
                 self.buf_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            Self::compress(&mut self.h, &block);
-            data = &data[64..];
+        let (chunks, rem) = data.as_chunks::<64>();
+        for block in chunks {
+            Self::compress(&mut self.h, block);
         }
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !rem.is_empty() {
+            self.buf[..rem.len()].copy_from_slice(rem);
+            self.buf_len = rem.len();
         }
     }
 
@@ -756,16 +832,17 @@ pub fn accept_server_handshake<S: Read + Write>(
     Ok(())
 }
 
-/// Write a single length-prefixed JSON frame (`u32 LE` length + UTF-8 payload), scrubbing the
-/// temporary serialized buffer on drop.
+/// Write a single length-prefixed JSON frame (`u32 LE` length + UTF-8 payload), serializing
+/// directly into a pre-sized zeroizing buffer so intermediate reallocations never leak plaintext.
 pub fn write_frame<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), WireError> {
-    let payload = ZeroizingBuf(serde_json::to_vec(msg)?);
-    if payload.0.len() > MAX_FRAME_BYTES {
-        return Err(WireError::FrameTooLarge(payload.0.len()));
+    let mut frame = FrameSerializeBuf::new(INITIAL_FRAME_BUF_CAP, MAX_FRAME_BYTES);
+    serde_json::to_writer(&mut frame, msg)?;
+    if frame.total_len > MAX_FRAME_BYTES {
+        return Err(WireError::FrameTooLarge(frame.total_len));
     }
-    let len = (payload.0.len() as u32).to_le_bytes();
+    let len = (frame.buf.0.len() as u32).to_le_bytes();
     writer.write_all(&len)?;
-    writer.write_all(&payload.0)?;
+    writer.write_all(&frame.buf.0)?;
     writer.flush()?;
     Ok(())
 }
@@ -794,4 +871,79 @@ pub fn read_frame<R: Read, T: DeserializeOwned>(reader: &mut R) -> Result<Option
     reader.read_exact(&mut payload.0)?;
     let msg = serde_json::from_slice(&payload.0)?;
     Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sha256_and_sha1_zero_copy_chunks_match_fips_180_4_vectors() {
+        let v112 = b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu";
+        let sha256_cases: &[(&[u8], &str)] = &[
+            (b"", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"),
+            (b"abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"),
+            (v112, "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"),
+        ];
+        for &(input, expected) in sha256_cases {
+            let mut single = Sha256::new();
+            single.update(input);
+            assert_eq!(single.finalize_hex(), expected);
+            for step in [1, 7, 13, 63, 64, 65] {
+                let mut streamed = Sha256::new();
+                for chunk in input.chunks(step) {
+                    streamed.update(chunk);
+                }
+                assert_eq!(streamed.finalize_hex(), expected);
+            }
+        }
+
+        let sha1_cases: &[(&[u8], &str)] = &[
+            (b"", "da39a3ee5e6b4b0d3255bfef95601890afd80709"),
+            (b"abc", "a9993e364706816aba3e25717850c26c9cd0d89d"),
+            (v112, "a49b2446a02c645bf419f995b67091253a04a259"),
+        ];
+        for &(input, expected) in sha1_cases {
+            let mut single = Sha1::new();
+            single.update(input);
+            assert_eq!(single.finalize_hex(), expected);
+            for step in [1, 7, 13, 63, 64, 65] {
+                let mut streamed = Sha1::new();
+                for chunk in input.chunks(step) {
+                    streamed.update(chunk);
+                }
+                assert_eq!(streamed.finalize_hex(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn write_frame_uses_zeroizing_growth_scrubs_capacity_and_rejects_oversized() {
+        // 1. Verify spare-capacity scrubbing when a buffer shrinks before zeroization.
+        let mut raw = Vec::with_capacity(64);
+        raw.extend_from_slice(b"SuperSecretPlayOnlinePassword1234567890");
+        raw.truncate(4);
+        let cap = raw.capacity();
+        zeroize_vec_capacity(&mut raw);
+        assert!(raw.is_empty());
+        let slice = unsafe { std::slice::from_raw_parts(raw.as_ptr(), cap) };
+        assert!(slice.iter().all(|&b| b == 0));
+
+        // 2. Roundtrip a large frame (> INITIAL_FRAME_BUF_CAP) exercising reserve_zeroizing.
+        let big_payload = "x".repeat(INITIAL_FRAME_BUF_CAP * 3 + 123);
+        let mut wire_bytes = Vec::new();
+        write_frame(&mut wire_bytes, &big_payload).unwrap();
+        let mut cur = io::Cursor::new(wire_bytes);
+        let decoded: String = read_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(decoded, big_payload);
+
+        // 3. Oversized frame (> MAX_FRAME_BYTES) returns FrameTooLarge without writing bytes.
+        let huge_payload = "z".repeat(MAX_FRAME_BYTES + 16);
+        let mut out = Vec::new();
+        assert!(matches!(
+            write_frame(&mut out, &huge_payload),
+            Err(WireError::FrameTooLarge(n)) if n > MAX_FRAME_BYTES
+        ));
+        assert!(out.is_empty());
+    }
 }

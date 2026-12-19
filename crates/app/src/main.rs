@@ -8,6 +8,7 @@ mod controller_bench;
 mod controller_rig;
 mod downloads_page;
 mod features_page;
+mod feedback;
 mod friends_page;
 mod input;
 mod input_pointer;
@@ -27,17 +28,21 @@ mod theme;
 mod top_bar;
 mod widgets;
 
+pub use feedback::FeedbackTone;
 pub use runtime::{open_folder_in_system, open_url_in_browser};
 pub(crate) use runtime::url_encode;
 
 use assets::{CrystalAssets, PolPortraitSource};
 use crystal_core::discovery::discover_monitors;
 use crystal_core::{
-    ffxi_slot_label, format_ffxi_code_for_family, i18n_fmt as fmt, is_japanese,
-    pad_mask_to_ffxi_code, run_apply_helper_if_requested, t, windows_desktop, Engine,
-    EngineAction, GamepadSnapshot, LogEntry, PrereqComponent,
+    is_japanese, run_apply_helper_if_requested, windows_desktop, Engine, EngineAction,
+    GamepadSnapshot, LogEntry, PrereqComponent,
 };
-use crystal_ipc::{GraphicsWrapper, LogLevel};
+use crystal_ipc::GraphicsWrapper;
+use feedback::{
+    action_needs_account_meta, feedback_for_action, hotkey_capture_suspend_transition,
+    render_feedback_toast, resolve_feedback_after_dispatch, DispatchFeedbackBaseline,
+};
 use features_page::{AddonsUiState, CanvasDrag, CaptureTarget, FeaturesTab};
 use friends_page::FriendsUiState;
 use gpui_kit::prelude::FluentBuilder;
@@ -51,16 +56,15 @@ use poll_loop::spawn_poll_task;
 use rail::{render_account_rail, resolve_active_otp_account, sync_otp_draft, RailUiState};
 use runtime::{
     collect_platform_monitors, compute_initial_window_dims, current_clock_key, discover_host_exe,
-    load_window_icon, parse_data_dir,
+    japanese_font_fallbacks, load_window_icon, parse_data_dir,
 };
-use settings_page::{ControllerFamily, PadBenchState, SettingsDropdown, SettingsTab};
+use settings_page::{PadBenchState, SettingsDropdown, SettingsTab};
 use sheet::{render_account_sheet, AccountSheetDraft};
 use sky::render_sky_backdrop;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use theme::SkylineTheme;
 use top_bar::{render_linux_csd_resize_grips, TopBarLayout};
-use widgets::spawn_path_picker;
 
 /// Pure UI-only navigation tab (never persisted in engine).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,6 +122,8 @@ pub struct CrystalApp {
     pub features_tab: FeaturesTab,
     pub settings_tab: SettingsTab,
     pub settings_dropdown: Option<SettingsDropdown>,
+    pub settings_scope_global: bool,
+    pub settings_copy_menu_open: bool,
     pub prereq_confirm: Option<PrereqComponent>,
     pub confirm_remove_wrapper: Option<GraphicsWrapper>,
     pub confirm_reset_windows: bool,
@@ -166,6 +172,7 @@ pub struct CrystalApp {
     pub otp_target_account_id: Option<String>,
     pub force_quit: bool,
     pub ui_logs: Vec<LogEntry>,
+    pub feedback_toast: Option<(String, FeedbackTone, Instant)>,
     pub(crate) install_dir_probe_cache: Option<(String, String, Instant, bool, bool)>,
     _poll_task: Task<()>,
 }
@@ -197,7 +204,12 @@ impl CrystalApp {
             cx.observe_window_visibility(window, |app, visibility, _window, cx| {
                 let visible = visibility.is_visible();
                 windows_desktop::set_linux_window_visible(visible);
-                if visible && app.pending_redraw {
+                if !visible {
+                    app.prev_pad_nav_mask = 0;
+                    if app.clear_hotkey_capture_silent() {
+                        app.pending_redraw = true;
+                    }
+                } else if app.pending_redraw {
                     app.pending_redraw = false;
                     cx.notify();
                 }
@@ -220,6 +232,9 @@ impl CrystalApp {
             app.window_active = active;
             if !active {
                 app.prev_pad_nav_mask = 0;
+                if app.clear_hotkey_capture_silent() {
+                    cx.notify();
+                }
             } else if app.pending_redraw || (!was_active && app.engine.any_working()) {
                 app.pending_redraw = false;
                 cx.notify();
@@ -236,6 +251,8 @@ impl CrystalApp {
             features_tab: FeaturesTab::default(),
             settings_tab: SettingsTab::default(),
             settings_dropdown: None,
+            settings_scope_global: true,
+            settings_copy_menu_open: false,
             prereq_confirm: None,
             confirm_remove_wrapper: None,
             confirm_reset_windows: false,
@@ -284,89 +301,10 @@ impl CrystalApp {
             otp_target_account_id: None,
             force_quit: false,
             ui_logs: Vec::new(),
+            feedback_toast: None,
             install_dir_probe_cache: None,
             _poll_task,
         }
-    }
-
-    pub fn prompt_import_playonline(&mut self, cx: &mut Context<Self>) {
-        spawn_path_picker(
-            true,
-            false,
-            t("Select PlayOnline Viewer login_w.bin"),
-            cx,
-            |app, path, cx| {
-                app.dispatch(
-                    EngineAction::ImportFromPlayOnline {
-                        path: Some(path),
-                        region: None,
-                    },
-                    cx,
-                );
-            },
-        );
-    }
-
-    pub fn commit_companion_arg_edit(&mut self, cx: &mut Context<Self>) {
-        let Some((path, draft)) = self.companion_arg_edit.take() else {
-            return;
-        };
-        let privacy_mode = self.engine.snapshot().settings.privacy_mode;
-        if let Some(arguments) =
-            crate::system_pane::resolve_companion_arg_commit(privacy_mode, &draft)
-        {
-            self.dispatch(EngineAction::SaveCompanionArguments { path, arguments }, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub fn commit_group_draft(&mut self, cx: &mut Context<Self>) {
-        let name = self.group_name_draft.trim().to_string();
-        self.group_name_draft.clear();
-        self.group_input_active = false;
-        self.rail_menu = RailMenu::None;
-        if !name.is_empty() && name != "••••••••" {
-            self.dispatch(EngineAction::SaveAccountGroup(name), cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub fn commit_group_rename(&mut self, cx: &mut Context<Self>) {
-        let Some((group_id, draft)) = self.group_rename_edit.take() else {
-            return;
-        };
-        let new_name = draft.trim().to_string();
-        if !new_name.is_empty() && new_name != "••••••••" {
-            self.dispatch(
-                EngineAction::RenameAccountGroup { group_id, new_name },
-                cx,
-            );
-        } else {
-            cx.notify();
-        }
-    }
-
-    /// If Settings -> Controller is actively listening for a button remap, bind `bit` to that FFXI
-    /// action slot and return `true` (consuming the click event).
-    pub fn commit_pad_remap_bit(&mut self, bit: u32, cx: &mut Context<Self>) -> bool {
-        let Some(slot) = self.pad_bench.remap_slot else {
-            return false;
-        };
-        let Some(code) = pad_mask_to_ffxi_code(bit) else {
-            self.pad_bench.last_event =
-                t("That button cannot be bound in FFXI — pick another button").into();
-            cx.notify();
-            return true;
-        };
-        self.pad_bench.remap_slot = None;
-        let idx = self.engine.snapshot().selected_account;
-        let is_ps = self.pad_bench.family == ControllerFamily::DualSense;
-        let (btn_lbl, _) = format_ffxi_code_for_family(code, is_ps);
-        self.pad_bench.last_event = fmt::mapped_button(ffxi_slot_label(slot), btn_lbl);
-        self.dispatch(EngineAction::SetAccountPadButton { idx, slot, code }, cx);
-        true
     }
 
     pub fn any_modal_open(&self) -> bool {
@@ -377,10 +315,48 @@ impl CrystalApp {
             || self.portrait_picker_idx.is_some()
     }
 
-    pub fn clear_transient_inputs(&mut self) {
-        self.rail_menu = RailMenu::None;
+    pub fn flash_feedback(
+        &mut self,
+        tone: FeedbackTone,
+        msg: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.feedback_toast = Some((msg.into(), tone, Instant::now()));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_hotkey_capture_silent(&mut self) -> bool {
+        let was = self.hotkey_capture.is_some();
         self.hotkey_capture = None;
         self.pad_capture_peak = 0;
+        if let Some(suspended) = hotkey_capture_suspend_transition(was, false) {
+            self.engine
+                .dispatch(EngineAction::SetHotkeyCaptureSuspended(suspended));
+        }
+        was
+    }
+
+    pub fn set_hotkey_capture(
+        &mut self,
+        target: Option<CaptureTarget>,
+        cx: &mut Context<Self>,
+    ) {
+        let was = self.hotkey_capture.is_some();
+        let now = target.is_some();
+        self.hotkey_capture = target;
+        if !now {
+            self.pad_capture_peak = 0;
+        }
+        if let Some(suspended) = hotkey_capture_suspend_transition(was, now) {
+            self.engine
+                .dispatch(EngineAction::SetHotkeyCaptureSuspended(suspended));
+        }
+        cx.notify();
+    }
+
+    pub fn clear_transient_inputs(&mut self) {
+        self.rail_menu = RailMenu::None;
+        self.clear_hotkey_capture_silent();
         self.companion_arg_edit = None;
         self.group_rename_edit = None;
         self.group_input_active = false;
@@ -391,6 +367,7 @@ impl CrystalApp {
         self.prereq_confirm = None;
         self.backup_confirm_id = None;
         self.settings_dropdown = None;
+        self.settings_copy_menu_open = false;
         self.monitor_menu_open = false;
         self.ah_server_menu_open = false;
         self.look_focused = false;
@@ -404,25 +381,6 @@ impl CrystalApp {
         }
     }
 
-    pub fn push_ui_warn(&mut self, target: &str, message: impl Into<String>) {
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let hh = (secs / 3600) % 24;
-        let mm = (secs / 60) % 60;
-        let ss = secs % 60;
-        if self.ui_logs.len() >= 128 {
-            self.ui_logs.remove(0);
-        }
-        self.ui_logs.push(LogEntry {
-            timestamp: format!("{hh:02}:{mm:02}:{ss:02}"),
-            level: LogLevel::Warn,
-            target: target.to_string(),
-            message: message.into(),
-        });
-    }
-
     /// Single funnel from any UI interaction into the UI-agnostic `Engine`.
     pub fn dispatch(&mut self, action: EngineAction, cx: &mut Context<Self>) {
         let refreshed_monitors = matches!(action, EngineAction::RefreshMonitors);
@@ -431,23 +389,70 @@ impl CrystalApp {
             action,
             EngineAction::DiscoverInstalls | EngineAction::SetCustomGameDir(_)
         );
+        let (candidate_toast, baseline) = if action_needs_account_meta(&action) {
+            let pre = self.engine.snapshot();
+            let src_name = match &action {
+                EngineAction::CopyAccountSettingsFrom { source_idx, .. } => {
+                    pre.accounts.get(*source_idx).map(|a| a.display_name.as_str())
+                }
+                _ => None,
+            };
+            let toast = feedback_for_action(&action, pre.accounts.len(), src_name);
+            let baseline = toast
+                .as_ref()
+                .map(|_| DispatchFeedbackBaseline::capture(&action, &pre));
+            (toast, baseline)
+        } else {
+            let toast = feedback_for_action(&action, 0, None);
+            let baseline = toast.as_ref().map(|_| {
+                let pre = self.engine.snapshot();
+                DispatchFeedbackBaseline::capture(&action, &pre)
+            });
+            (toast, baseline)
+        };
         self.engine.dispatch(action);
         if toggled_privacy {
             self.companion_arg_edit = None;
         }
-        if refreshed_monitors && self.engine.snapshot().monitors.is_empty() {
+        let mut post_snap = baseline.as_ref().map(|_| self.engine.snapshot());
+        if refreshed_monitors
+            && post_snap
+                .get_or_insert_with(|| self.engine.snapshot())
+                .monitors
+                .is_empty()
+        {
             let platform_displays = collect_platform_monitors(cx);
             if !platform_displays.is_empty() {
                 self.engine
                     .dispatch(EngineAction::SyncPlatformDisplays(platform_displays));
+                post_snap = None;
             }
         }
         if refreshed_installs {
             self.install_dir_probe_cache = None;
-            self.pol_portraits
-                .set_dir(self.engine.snapshot().pol_portrait_dir);
+            let portrait_dir = post_snap
+                .get_or_insert_with(|| self.engine.snapshot())
+                .pol_portrait_dir
+                .clone();
+            self.pol_portraits.set_dir(portrait_dir);
         }
-        cx.notify();
+        let toast = match (candidate_toast, baseline) {
+            (Some(candidate), Some(base)) => {
+                let post = post_snap.get_or_insert_with(|| self.engine.snapshot());
+                resolve_feedback_after_dispatch(
+                    candidate,
+                    &base,
+                    &post.logs,
+                    post.hook_manager.status_notice.as_ref(),
+                )
+            }
+            _ => None,
+        };
+        if let Some((tone, msg)) = toast {
+            self.flash_feedback(tone, msg, cx);
+        } else {
+            cx.notify();
+        }
     }
 
     pub fn open_selected_sheet(&mut self, cx: &mut Context<Self>) {
@@ -602,6 +607,8 @@ impl Render for CrystalApp {
                                 features_tab: self.features_tab,
                                 settings_tab: self.settings_tab,
                                 settings_dropdown: self.settings_dropdown,
+                                settings_scope_global: self.settings_scope_global,
+                                settings_copy_menu_open: self.settings_copy_menu_open,
                                 prereq_confirm: self.prereq_confirm,
                                 confirm_remove_wrapper: self.confirm_remove_wrapper,
                                 companion_arg_edit: self.companion_arg_edit.as_ref(),
@@ -675,6 +682,9 @@ impl Render for CrystalApp {
             .when(self.close_confirm_open, |el| {
                 el.child(render_close_confirm_modal(&snap, theme, cx))
             })
+            .when_some(self.feedback_toast.as_ref(), |el, (msg, tone, _)| {
+                el.child(render_feedback_toast(msg, *tone, theme))
+            })
             .when(cfg!(not(target_os = "windows")), |el| {
                 if let Decorations::Client { tiling } = decorations {
                     render_linux_csd_resize_grips(el, tiling)
@@ -685,32 +695,6 @@ impl Render for CrystalApp {
     }
 }
 
-
-fn japanese_font_fallbacks() -> FontFallbacks {
-    static FALLBACKS: std::sync::OnceLock<FontFallbacks> = std::sync::OnceLock::new();
-    FALLBACKS
-        .get_or_init(|| {
-            #[cfg(target_os = "windows")]
-            let fonts = vec![
-                "Yu Gothic UI".into(),
-                "Meiryo".into(),
-                "MS UI Gothic".into(),
-                "Noto Sans CJK JP".into(),
-            ];
-            #[cfg(not(target_os = "windows"))]
-            let fonts = vec![
-                "Noto Sans CJK JP".into(),
-                "Noto Sans JP".into(),
-                "IPAexGothic".into(),
-                "IPAGothic".into(),
-                "VL Gothic".into(),
-                "TakaoPGothic".into(),
-                "Source Han Sans JP".into(),
-            ];
-            FontFallbacks::from_fonts(fonts)
-        })
-        .clone()
-}
 
 fn main() {
     if let Some(code) = run_apply_helper_if_requested() {

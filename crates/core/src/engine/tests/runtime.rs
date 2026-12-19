@@ -120,7 +120,57 @@ fn custom_game_dir_proton_override_totp_clear_cpl_sha_privacy_and_reattach_guard
         endpoint_note: "ok".into(),
     };
     engine.dispatch(EngineAction::SocialAddFriend("Hero".into()));
-    engine.logs.info("test", "Account Main ABCD1234 hero_se Hero");
+    engine.dispatch(EngineAction::SocialAddFriend("TempFriend".into()));
+    let temp_friend_id = engine
+        .social_store
+        .friends
+        .iter()
+        .find(|f| f.handle == "TempFriend")
+        .unwrap()
+        .id
+        .clone();
+    engine.dispatch(EngineAction::SocialBlockFriend(temp_friend_id));
+    let temp_blocked_id = engine
+        .social_store
+        .blocked
+        .iter()
+        .find(|b| b.handle == "TempFriend")
+        .unwrap()
+        .id
+        .clone();
+    engine.dispatch(EngineAction::SocialUnblock(temp_blocked_id));
+    engine.dispatch(EngineAction::SocialAddFriend("RemovedFriend".into()));
+    let rem_friend_id = engine
+        .social_store
+        .friends
+        .iter()
+        .find(|f| f.handle == "RemovedFriend")
+        .unwrap()
+        .id
+        .clone();
+    engine.dispatch(EngineAction::SocialRemoveFriend(rem_friend_id));
+    engine.dispatch(EngineAction::SocialSendMessage {
+        peer_handle: "Hero".into(),
+        subject: "Hi".into(),
+        body: "Secret body".into(),
+    });
+    assert!(
+        !engine.logs.snapshot().iter().any(|e| {
+            e.message.contains("TempFriend")
+                || e.message.contains("RemovedFriend")
+                || e.message.contains("Sent PlayOnline message to 'Hero'")
+                || e.message.contains("Added 'Hero'")
+        }),
+        "social actions must never log raw friend handles"
+    );
+    engine.config.accounts[1].id = "forest-secretchar".into();
+    engine.config.accounts[0].windower_profile = Some("SecretCharProfile".into());
+    engine.config.accounts[0].ashita_ini = Some("SecretServer.ini".into());
+    engine.hook_mgr.cached.ashita_script_name = "secret_startup.txt".into();
+    engine.logs.info(
+        "test",
+        "Account Main ABCD1234 hero_se Hero forest-secretchar Main6Box SecretCharProfile SecretServer.ini secret_startup.txt Default default.ini default.txt",
+    );
     engine.dispatch(EngineAction::TogglePrivacy);
     let priv_snap = engine.snapshot();
     assert_eq!(priv_snap.accounts[0].pol_id, "••••••••");
@@ -132,10 +182,25 @@ fn custom_game_dir_proton_override_totp_clear_cpl_sha_privacy_and_reattach_guard
         PolSocialState::SignedIn { ref pol_id, .. } if pol_id == "••••••••"
     ));
     assert!(!priv_snap.social.friends[0].id.contains("hero"));
-    assert!(!priv_snap
+    assert!(!priv_snap.logs.iter().any(|e| {
+        e.message.contains("ABCD1234")
+            || e.message.contains("hero_se")
+            || e.message.contains("forest-secretchar")
+            || e.message.contains("Main6Box")
+            || e.message.contains("TempFriend")
+            || e.message.contains("RemovedFriend")
+            || e.message.contains("SecretCharProfile")
+            || e.message.contains("SecretServer.ini")
+            || e.message.contains("secret_startup.txt")
+    }));
+    let test_log = priv_snap
         .logs
         .iter()
-        .any(|e| e.message.contains("ABCD1234") || e.message.contains("hero_se")));
+        .find(|e| e.target == "test")
+        .expect("test log present");
+    assert!(test_log.message.contains("Default"));
+    assert!(test_log.message.contains("default.ini"));
+    assert!(test_log.message.contains("default.txt"));
 }
 
 #[test]

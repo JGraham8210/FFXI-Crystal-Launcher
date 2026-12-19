@@ -43,6 +43,55 @@ pub(super) fn apply_dos_mtime(f: &File, dos_time: Option<SystemTime>) -> SystemT
     }
 }
 
+/// Clear any read-only attribute on an existing non-symlink file so CAB overwrite/rename succeeds.
+pub(super) fn make_file_writable(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        return;
+    }
+    let mut perms = meta.permissions();
+    if !perms.readonly() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+    }
+    #[cfg(not(unix))]
+    #[expect(
+        clippy::permissions_set_readonly_false,
+        reason = "Windows read-only FFXI files must be made writable before CAB overwrite/rename"
+    )]
+    {
+        perms.set_readonly(false);
+    }
+    let _ = std::fs::set_permissions(path, perms);
+}
+
+fn create_file_with_retry(dest_path: &Path) -> std::io::Result<File> {
+    make_file_writable(dest_path);
+    let mut attempt = 0u32;
+    loop {
+        match File::create(dest_path) {
+            Ok(f) => return Ok(f),
+            Err(err) => {
+                let transient = err.kind() == std::io::ErrorKind::PermissionDenied
+                    || matches!(err.raw_os_error(), Some(5 | 32));
+                if transient && attempt < 5 {
+                    make_file_writable(dest_path);
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(30 * u64::from(attempt)));
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
+}
+
 /// Hash, verify MD5, write, and timestamp an in-memory CAB file payload on disk.
 pub(super) fn write_buffered_file_and_stamp(
     dest_path: &Path,
@@ -66,7 +115,7 @@ pub(super) fn write_buffered_file_and_stamp(
         signed_sum = signed_sum.wrapping_add(b as i8 as i32);
     }
     reject_if_symlink(dest_path).map_err(|e| InstallerError::Extract(e.to_string()))?;
-    let mut f = File::create(dest_path)?;
+    let mut f = create_file_with_retry(dest_path)?;
     if !buf.is_empty() {
         f.write_all(buf)?;
     }
@@ -427,5 +476,38 @@ impl Drop for AsyncFileWriter {
     fn drop(&mut self) {
         self.abort_queue();
         self.join_writers();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::{rename_with_retry, TestDir};
+
+    #[test]
+    fn cab_write_and_rename_clear_readonly_target() {
+        let dir = TestDir::new("cab-readonly");
+        let target = dir.join("readonly.dat");
+        std::fs::write(&target, b"old-data").unwrap();
+        let mut perms = std::fs::metadata(&target).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&target, perms).unwrap();
+        assert!(std::fs::metadata(&target).unwrap().permissions().readonly());
+
+        // Buffered CAB write overwrites an existing read-only file cleanly.
+        let stamp =
+            write_buffered_file_and_stamp(&target, b"new-payload", None, "readonly.dat".into(), None)
+                .unwrap();
+        assert_eq!(stamp.metrics.len, 11);
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-payload");
+
+        // Re-mark read-only and verify rename_with_retry also replaces it cleanly.
+        let mut perms2 = std::fs::metadata(&target).unwrap().permissions();
+        perms2.set_readonly(true);
+        std::fs::set_permissions(&target, perms2).unwrap();
+        let staged = dir.join("staged.tmp");
+        std::fs::write(&staged, b"renamed-payload").unwrap();
+        rename_with_retry(&staged, &target).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"renamed-payload");
     }
 }

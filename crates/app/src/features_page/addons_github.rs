@@ -3,17 +3,78 @@ use crate::runtime::validate_safe_browser_url;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, alert_banner, bold_txt, card, flat_toggle_row, hairline, hbetween, hstack, icon,
-    icon_btn, mono_txt, pill_badge, redact_sensitive_text, sanitize_ui_text, text_input_box, txt,
-    vstack, TextInput,
+    icon_btn, mono_txt, pill_badge, pill_toggle, redact_sensitive_text, sanitize_ui_text,
+    text_input_box, txt, vstack, TextInput,
 };
 use crate::{open_url_in_browser, CrystalApp};
 use crystal_core::locale::fmt;
 use crystal_core::{
     is_japanese, t, AppSnapshot, CapabilityFlag, EngineAction, GithubCandidate, GithubInspectReport,
-    HookItemKind, HookManagerTool,
+    HookItemKind, HookManagerInventory, HookManagerTool,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+
+pub(super) fn append_github_toolbar_actions(
+    row: Div,
+    id_suffix: &str,
+    hm: &HookManagerInventory,
+    ui: &AddonsUiState,
+    theme: SkylineTheme,
+    cx: &mut Context<CrystalApp>,
+) -> Div {
+    let gh_busy = hm.github_check_busy || hm.github_batch_busy || hm.busy_item.is_some();
+    let upd_count = hm.github_updates_available;
+    row.child(
+        pill_toggle(
+            SharedString::from(format!("addons-github-toggle-{id_suffix}")),
+            t("+ GitHub"),
+            ui.github_open,
+            theme,
+            cx.listener(|this, _, _, cx| {
+                this.addons_ui.github_open = !this.addons_ui.github_open;
+                this.addons_ui.active_input =
+                    this.addons_ui.github_open.then_some(AddonsInputField::GithubUrl);
+                cx.notify();
+            }),
+        )
+        .whitespace_nowrap(),
+    )
+    .when(hm.github_tracked_count > 0, |r| {
+        r.child(
+            action_btn(
+                SharedString::from(format!("addons-gh-check-{id_suffix}")),
+                if hm.github_check_busy { t("Checking…") } else { t("Check GitHub") },
+                false,
+                theme,
+                cx.listener(move |this, _, _, cx| {
+                    if gh_busy {
+                        return;
+                    }
+                    this.addons_ui.dismissed_notice = None;
+                    this.dispatch(EngineAction::CheckGithubAddonUpdates, cx);
+                }),
+            )
+            .whitespace_nowrap()
+            .when(gh_busy, |b| b.opacity(0.6).cursor_default()),
+        )
+        .when(upd_count > 0 && !gh_busy, |r2| {
+            r2.child(
+                action_btn(
+                    SharedString::from(format!("addons-gh-upd-all-{id_suffix}")),
+                    fmt::github_update_all_count(upd_count),
+                    true,
+                    theme,
+                    cx.listener(|this, _, _, cx| {
+                        this.addons_ui.dismissed_notice = None;
+                        this.dispatch(EngineAction::UpdateAllGithubAddons, cx);
+                    }),
+                )
+                .whitespace_nowrap(),
+            )
+        })
+    })
+}
 
 pub(super) fn render_github_install_panel(
     snap: &AppSnapshot,

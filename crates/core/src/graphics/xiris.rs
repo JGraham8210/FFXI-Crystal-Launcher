@@ -2,7 +2,9 @@
 //! Linux/Proton D3D12 shim synchronization, and Windower 4 / Ashita v4 addon sync.
 
 use crate::http::{fetch_https, RequestOpts};
-use crate::util::{is_real_dir, is_real_file, join_case_insensitive};
+use crate::util::{
+    is_real_dir, is_real_file, join_case_insensitive, reject_if_symlink, write_private_atomic,
+};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -594,5 +596,183 @@ pub(super) fn is_allowed_xiris_staged_file(norm_rel: &str) -> bool {
             )
             || (lower.starts_with("material-labels-") && lower.ends_with(".bin"))
     }
+}
+
+/// Synchronize Crystal's explicit foreground FPS cap (`[native] fps_limit`) and/or background
+/// Eco FPS target (`[native] fps_background`) into `<xiris_dir>/xiris.ini`.
+///
+/// - Only writes numeric values when Crystal has an explicit cap (`Some(n)` with `n > 0`).
+/// - Never clobbers user-configured `xiris.ini` values when Crystal caps are `None` (`Off`/`Full`).
+/// - Preserves all other INI sections, keys, comments, and line endings; writes atomically.
+/// - Returns `Ok(true)` if `xiris.ini` was created or modified, `Ok(false)` if untouched.
+pub fn sync_xiris_fps_limits(
+    xiris_dir: &Path,
+    fg_cap: Option<u16>,
+    bg_fps: Option<u8>,
+) -> Result<bool, String> {
+    let fg = fg_cap.filter(|&v| v > 0);
+    let bg = bg_fps.filter(|&v| v > 0);
+    if fg.is_none() && bg.is_none() {
+        return Ok(false);
+    }
+    if !is_real_dir(xiris_dir) {
+        return Err("XIris folder was not found.".into());
+    }
+    let ini_path = join_case_insensitive(xiris_dir, OsStr::new("xiris.ini"));
+    reject_if_symlink(&ini_path)
+        .map_err(|_| "Refused symbolic link for xiris.ini.".to_string())?;
+
+    let existing = if is_real_file(&ini_path) {
+        Some(
+            super::read_text_ini(&ini_path)
+                .map_err(|e| format!("Read xiris.ini failed: {e}"))?,
+        )
+    } else {
+        None
+    };
+
+    let raw = existing.as_deref().unwrap_or("");
+    let has_bom = raw.starts_with('\u{FEFF}');
+    let body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let nl = if body.contains("\r\n") {
+        "\r\n"
+    } else if body.contains('\n') {
+        "\n"
+    } else if cfg!(windows) {
+        "\r\n"
+    } else {
+        "\n"
+    };
+
+    let mut lines: Vec<String> = if body.is_empty() {
+        Vec::new()
+    } else {
+        body.split_inclusive('\n').map(str::to_string).collect()
+    };
+
+    let mut section = String::new();
+    let mut saw_native = false;
+    let mut native_end_idx = lines.len();
+    let mut updated_fg = false;
+    let mut updated_bg = false;
+
+    for (idx, line) in lines.iter_mut().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with([';', '#']) {
+            continue;
+        }
+        if let Some(sec) = trimmed
+            .strip_prefix('[')
+            .and_then(|s| s.split_once(']'))
+            .map(|(n, _)| n.trim())
+        {
+            if section.eq_ignore_ascii_case("native") && native_end_idx == usize::MAX {
+                native_end_idx = idx;
+            }
+            section = sec.to_string();
+            if section.eq_ignore_ascii_case("native") {
+                saw_native = true;
+                native_end_idx = usize::MAX;
+            }
+            continue;
+        }
+        if !section.eq_ignore_ascii_case("native") {
+            continue;
+        }
+        let Some((head, rest)) = line.split_once('=') else {
+            continue;
+        };
+        let key = head.trim();
+        let replacement = if key.eq_ignore_ascii_case("fps_limit") {
+            fg.map(|v| {
+                updated_fg = true;
+                v.to_string()
+            })
+        } else if key.eq_ignore_ascii_case("fps_background") {
+            bg.map(|v| {
+                updated_bg = true;
+                v.to_string()
+            })
+        } else {
+            None
+        };
+        if let Some(val) = replacement {
+            let eol = if rest.ends_with("\r\n") {
+                "\r\n"
+            } else if rest.ends_with('\n') {
+                "\n"
+            } else {
+                ""
+            };
+            let rest_body = &rest[..rest.len() - eol.len()];
+            let pad_len = rest_body.len() - rest_body.trim_start().len();
+            let pad = &rest_body[..pad_len];
+            let comment = rest_body[pad_len..]
+                .find([';', '#'])
+                .map(|c| {
+                    let prefix = &rest_body[pad_len..pad_len + c];
+                    let ws = &prefix[prefix.trim_end().len()..];
+                    format!("{ws}{}", &rest_body[pad_len + c..])
+                })
+                .unwrap_or_default();
+            *line = format!("{head}={pad}{val}{comment}{eol}");
+        }
+    }
+    if native_end_idx == usize::MAX {
+        native_end_idx = lines.len();
+    }
+
+    let mut to_insert: Vec<String> = Vec::new();
+    if let Some(v) = fg
+        && !updated_fg
+    {
+        to_insert.push(format!("fps_limit = {v}{nl}"));
+    }
+    if let Some(v) = bg
+        && !updated_bg
+    {
+        to_insert.push(format!("fps_background = {v}{nl}"));
+    }
+
+    if !to_insert.is_empty() {
+        if saw_native {
+            let mut ins = native_end_idx;
+            while ins > 0 && lines[ins - 1].trim().is_empty() {
+                ins -= 1;
+            }
+            if ins > 0 && !lines[ins - 1].ends_with('\n') {
+                lines[ins - 1].push_str(nl);
+            }
+            for (offset, entry) in to_insert.into_iter().enumerate() {
+                lines.insert(ins + offset, entry);
+            }
+        } else {
+            if let Some(last) = lines.last_mut()
+                && !last.ends_with('\n')
+            {
+                last.push_str(nl);
+            }
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(nl.to_string());
+            }
+            lines.push(format!("[native]{nl}"));
+            lines.extend(to_insert);
+        }
+    }
+
+    let mut updated = if has_bom {
+        String::from('\u{FEFF}')
+    } else {
+        String::new()
+    };
+    for line in &lines {
+        updated.push_str(line);
+    }
+    if existing.as_deref() == Some(updated.as_str()) {
+        return Ok(false);
+    }
+    write_private_atomic(&ini_path, updated.as_bytes())
+        .map_err(|e| format!("Save xiris.ini failed: {e}"))?;
+    Ok(true)
 }
 

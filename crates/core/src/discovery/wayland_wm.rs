@@ -210,6 +210,11 @@ pub(crate) fn parse_hyprland_clients_json(
     };
     let mut out = Vec::new();
     for (idx, c) in arr.into_iter().enumerate() {
+        if c.get("mapped").and_then(|v| v.as_bool()) == Some(false)
+            || c.get("hidden").and_then(|v| v.as_bool()).unwrap_or(false)
+        {
+            continue;
+        }
         let class = c.get("class").and_then(|v| v.as_str()).unwrap_or("");
         let title = c.get("title").and_then(|v| v.as_str()).unwrap_or("");
         if !is_ffxi_wayland_window(class, title, account_names) {
@@ -343,6 +348,33 @@ pub(crate) fn parse_sway_tree_windows(
     out
 }
 
+/// Parse `hyprctl -j activewindow` JSON:
+/// - `None`: IPC / malformed JSON error (caller keeps `focusHistoryID == 0` fallback).
+/// - `Some(None)`: valid empty object `{}` (empty workspace or layer-shell overlay -> no client focused).
+/// - `Some(Some(addr))`: active client address to match.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn parse_hyprland_active_address(raw: &str) -> Option<Option<String>> {
+    let val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let obj = val.as_object()?;
+    let addr = obj
+        .get("address")
+        .and_then(|a| a.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(addr)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn apply_hyprland_active_address(
+    wins: &mut [WaylandWindowTarget],
+    active_addr: Option<&str>,
+) {
+    for w in wins {
+        w.is_focused = active_addr.is_some_and(|addr| w.address.as_deref() == Some(addr));
+    }
+}
+
 /// Query all live FFXI windows (including native `is_focused` state) via direct Wayland
 /// compositor IPC (Niri / Hyprland / Sway). Returns `None` if compositor IPC is unavailable.
 pub fn query_linux_compositor_ffxi_windows(
@@ -362,10 +394,8 @@ pub fn query_linux_compositor_ffxi_windows(
         LinuxCompositor::Hyprland => {
             let raw = linux_ipc::query_hyprland_clients_json()?;
             let mut wins = parse_hyprland_clients_json(&raw, monitors, account_names);
-            if let Some(active_addr) = linux_ipc::query_hyprland_active_address() {
-                for w in &mut wins {
-                    w.is_focused = w.address.as_deref() == Some(active_addr.as_str());
-                }
+            if let Some(active_opt) = linux_ipc::query_hyprland_active_address() {
+                apply_hyprland_active_address(&mut wins, active_opt.as_deref());
             }
             Some(wins)
         }
@@ -449,6 +479,38 @@ pub fn resolve_account_focus_states_with_titles(
     focused
 }
 
+fn is_generic_ffxi_window_title(title: &str) -> bool {
+    let t = title.trim();
+    t.len() < 2
+        || t.eq_ignore_ascii_case("final fantasy xi")
+        || t.eq_ignore_ascii_case("playonline")
+}
+
+fn is_claimed_by_other_known_title(
+    win_title: &str,
+    own_account_lower: &str,
+    own_live_title_lower: Option<&str>,
+    known_titles: &[&str],
+) -> bool {
+    if is_generic_ffxi_window_title(win_title) {
+        return false;
+    }
+    let wt_lower = win_title.trim().to_ascii_lowercase();
+    known_titles.iter().any(|raw| {
+        let other = raw.trim();
+        if is_generic_ffxi_window_title(other) {
+            return false;
+        }
+        let other_lower = other.to_ascii_lowercase();
+        if (!own_account_lower.is_empty() && other_lower == own_account_lower)
+            || own_live_title_lower == Some(other_lower.as_str())
+        {
+            return false;
+        }
+        wt_lower == other_lower || title_matches_needle(win_title, &other_lower)
+    })
+}
+
 /// Match a running account to its Wayland game window (by live/account title match first,
 /// then visible spawn-order `slot_index` — never falling back to `windows[0]` when `slot_index > 0`).
 pub fn match_ffxi_wayland_window_with_title<'a>(
@@ -457,18 +519,28 @@ pub fn match_ffxi_wayland_window_with_title<'a>(
     live_title: Option<&str>,
     slot_index: usize,
 ) -> Option<&'a WaylandWindowTarget> {
-    if let Some(lt) = live_title.map(str::trim).filter(|s| {
-        s.len() >= 2
-            && !s.eq_ignore_ascii_case("final fantasy xi")
-            && !s.eq_ignore_ascii_case("playonline")
-    }) {
-        let lt_low = lt.to_ascii_lowercase();
-        if let Some(hit) = windows
+    match_ffxi_wayland_window_with_known_titles(windows, account_name, live_title, &[], slot_index)
+}
+
+/// Like [`match_ffxi_wayland_window_with_title`], additionally excluding windows whose title
+/// matches another known account or live character title before positional `slot_index` fallback.
+pub fn match_ffxi_wayland_window_with_known_titles<'a>(
+    windows: &'a [WaylandWindowTarget],
+    account_name: &str,
+    live_title: Option<&str>,
+    known_titles: &[&str],
+    slot_index: usize,
+) -> Option<&'a WaylandWindowTarget> {
+    let own_live_lower = live_title
+        .map(str::trim)
+        .filter(|s| !is_generic_ffxi_window_title(s))
+        .map(str::to_ascii_lowercase);
+    if let Some(ref lt_low) = own_live_lower
+        && let Some(hit) = windows
             .iter()
-            .find(|w| w.title.trim().to_ascii_lowercase() == lt_low)
-        {
-            return Some(hit);
-        }
+            .find(|w| w.title.trim().to_ascii_lowercase() == *lt_low)
+    {
+        return Some(hit);
     }
     let needle = account_name.trim().to_ascii_lowercase();
     if needle.len() >= 2
@@ -476,6 +548,30 @@ pub fn match_ffxi_wayland_window_with_title<'a>(
     {
         return Some(hit);
     }
-    windows.get(slot_index)
+
+    if let Some(w) = windows.get(slot_index)
+        && !is_claimed_by_other_known_title(&w.title, &needle, own_live_lower.as_deref(), known_titles)
+    {
+        return Some(w);
+    }
+
+    let unclaimed: Vec<&WaylandWindowTarget> = windows
+        .iter()
+        .filter(|w| {
+            !is_claimed_by_other_known_title(
+                &w.title,
+                &needle,
+                own_live_lower.as_deref(),
+                known_titles,
+            )
+        })
+        .collect();
+    if let Some(w) = unclaimed.get(slot_index).copied() {
+        return Some(w);
+    }
+    let other_claimed = windows.len().saturating_sub(unclaimed.len());
+    slot_index
+        .checked_sub(other_claimed)
+        .and_then(|idx| unclaimed.get(idx).copied())
 }
 

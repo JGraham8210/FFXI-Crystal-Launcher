@@ -102,9 +102,18 @@ impl SignedRelease {
         fs::create_dir_all(updates_dir).map_err(|_| storage_error())?;
         let release_dir = updates_dir.join(format!("v{}-{}", self.version, std::env::consts::OS));
         let destination = release_dir.join(&self.filename);
-        if release_dir.exists() {
-            self.verify_file(&destination)?;
-            return Ok(destination);
+        if let Ok(meta) = fs::symlink_metadata(&release_dir) {
+            if !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && self.verify_file(&destination).is_ok()
+            {
+                return Ok(destination);
+            }
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                fs::remove_dir_all(&release_dir).map_err(|_| storage_error())?;
+            } else {
+                fs::remove_file(&release_dir).map_err(|_| storage_error())?;
+            }
         }
         let scratch =
             ScratchDir::new_in(updates_dir, ".crystal-release").map_err(|_| storage_error())?;

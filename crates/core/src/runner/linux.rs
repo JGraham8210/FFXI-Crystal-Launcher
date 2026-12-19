@@ -129,7 +129,9 @@ pub fn prepare_spec_for_wine_with_monitors(
     install: &Installation,
     monitors: Option<&[crate::discovery::MonitorInfo]>,
 ) {
-    let pfx = install.wine_prefix.as_deref();
+    let resolved_pfx = resolve_install_wine_prefix(install)
+        .map(|p| p.to_string_lossy().into_owned());
+    let pfx = resolved_pfx.as_deref();
     if !spec.virtual_config.ffxi_dir.is_empty() {
         spec.virtual_config.ffxi_dir = linux_path_to_wine(&spec.virtual_config.ffxi_dir, pfx);
     }
@@ -178,7 +180,9 @@ pub fn prepare_spec_for_wine_with_monitors(
 /// Convert Linux host paths inside a `ParkSpec` into Win32 paths for 32-bit `pol.exe` under Wine/Proton.
 #[cfg(any(not(target_os = "windows"), test))]
 pub fn prepare_park_for_wine(spec: &mut ParkSpec, install: &Installation) {
-    let pfx = install.wine_prefix.as_deref();
+    let resolved_pfx = resolve_install_wine_prefix(install)
+        .map(|p| p.to_string_lossy().into_owned());
+    let pfx = resolved_pfx.as_deref();
     if !spec.ffxi_dir.is_empty() {
         spec.ffxi_dir = linux_path_to_wine(&spec.ffxi_dir, pfx);
     }
@@ -472,8 +476,8 @@ pub(crate) fn configure_umu_session_env(cmd: &mut Command, existing_prefix_activ
     );
 }
 
-#[cfg(not(target_os = "windows"))]
-pub(super) fn resolve_install_wine_prefix(install: &Installation) -> Option<PathBuf> {
+#[cfg(any(not(target_os = "windows"), test))]
+pub(crate) fn resolve_install_wine_prefix(install: &Installation) -> Option<PathBuf> {
     install
         .wine_prefix
         .as_deref()

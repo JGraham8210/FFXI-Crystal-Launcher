@@ -11,6 +11,20 @@ use crystal_ipc::{EcoMode, HostCommand};
 use std::time::{Duration, Instant};
 
 
+fn collect_wayland_window_filter_names<'a>(
+    account_names: impl IntoIterator<Item = &'a str>,
+    live_titles: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut names: Vec<String> = account_names.into_iter().map(str::to_string).collect();
+    for title in live_titles {
+        let trimmed = title.trim();
+        if !trimmed.is_empty() && !names.iter().any(|n| n.eq_ignore_ascii_case(trimmed)) {
+            names.push(trimmed.to_string());
+        }
+    }
+    names
+}
+
 impl Engine {
     pub(super) fn visible_live_wayland_slot(&self, target_idx: usize) -> usize {
         self.config
@@ -31,6 +45,18 @@ impl Engine {
         } else {
             self.monitors.clone()
         }
+    }
+
+    /// Collect all configured account labels plus live `Telemetry.window_title` values so
+    /// Wayland compositor queries retain `umu-run` (`steam_app_default`) Windower/Ashita windows
+    /// whose character title differs from the account label.
+    pub(super) fn wayland_window_filter_names(&self) -> Vec<String> {
+        collect_wayland_window_filter_names(
+            self.config.accounts.iter().map(|a| a.name.as_str()),
+            self.sessions
+                .values()
+                .filter_map(|s| s.telemetry.window_title.as_deref()),
+        )
     }
 
     fn push_external_focus(&mut self, acc_id: &str, target: Option<bool>, force: bool) {
@@ -127,7 +153,7 @@ impl Engine {
             WindowControlMode::CompositorIpc(comp) => CompositorFocusReq::Compositor {
                 comp,
                 monitors: self.monitors.clone(),
-                all_names: self.config.accounts.iter().map(|a| a.name.clone()).collect(),
+                all_names: self.wayland_window_filter_names(),
             },
             WindowControlMode::WaylandSizeOnly => CompositorFocusReq::X11Active,
             WindowControlMode::DirectWin32 => return,
@@ -179,14 +205,51 @@ impl Engine {
     }
 
 
+    pub(super) fn drain_hotkey_errors(&mut self) {
+        for err in self.hotkeys.drain_errors() {
+            self.logs.warn("hotkeys", err);
+        }
+    }
+
+    pub(super) fn sync_hotkey_tracked_games(&mut self) {
+        let targets: Vec<(String, u32)> = self
+            .config
+            .accounts
+            .iter()
+            .filter_map(|acc| {
+                let sess = self.sessions.get(&acc.id)?;
+                (sess.is_live_game() && sess.host_pid != 0).then(|| (acc.id.clone(), sess.host_pid))
+            })
+            .collect();
+        if targets != self.last_hotkey_tracked_games {
+            self.last_hotkey_tracked_games = targets.clone();
+            self.hotkeys.set_tracked_game_targets(targets);
+        }
+    }
+
     pub(super) fn current_focused_running_index(&self, running: &[usize]) -> Option<usize> {
+        #[cfg(windows)]
+        if let Some(fg_pid) = crate::hotkeys_win::foreground_pid_windows()
+            && fg_pid != 0
+            && let Some(idx) = running.iter().copied().find(|&idx| {
+                self.config
+                    .accounts
+                    .get(idx)
+                    .and_then(|a| self.sessions.get(&a.id))
+                    .is_some_and(|s| s.host_pid == fg_pid)
+            })
+        {
+            return Some(idx);
+        }
+
         // On Linux tiling Wayland compositors, query authoritative compositor focus first so
         // manual Alt+Tab / mouse focus changes are respected when cycling via controller.
         if let Some(comp) = self
             .linux_compositor
             .filter(|c| c.is_tiling_wayland())
         {
-            let all_names: Vec<&str> = self.config.accounts.iter().map(|a| a.name.as_str()).collect();
+            let all_names_owned = self.wayland_window_filter_names();
+            let all_names: Vec<&str> = all_names_owned.iter().map(String::as_str).collect();
             if let Some(windows) =
                 query_linux_compositor_ffxi_windows(comp, &self.monitors, &all_names)
                 && !windows.is_empty()
@@ -306,6 +369,7 @@ impl Engine {
             self.config.settings.global_hotkeys,
             &self.config.settings.hotkeys,
         );
+        self.drain_hotkey_errors();
         self.logs
             .info("hotkeys", format!("{kind} binding {action:?} -> {label}"));
         self.save_config();
@@ -317,26 +381,41 @@ impl Engine {
             return;
         };
         allow_foreground_handoff();
-        let was_hidden = self
+        let (actually_hidden, was_hidden, live_title, host_pid, external_live) = self
             .sessions
             .get(&acc.id)
-            .is_some_and(|s| s.telemetry.window_hidden)
-            || matches!(acc.eco, EcoMode::Ghost { .. });
-        let live_title = self
-            .sessions
-            .get(&acc.id)
-            .and_then(|s| s.telemetry.window_title.clone());
+            .map(|s| {
+                (
+                    s.telemetry.window_hidden,
+                    s.telemetry.window_hidden || matches!(acc.eco, EcoMode::Ghost { .. }),
+                    s.telemetry.window_title.clone(),
+                    s.host_pid,
+                    s.external_live,
+                )
+            })
+            .unwrap_or((false, matches!(acc.eco, EcoMode::Ghost { .. }), None, 0, false));
         if let Some(s) = self.sessions.get_mut(&acc.id) {
             s.last_pushed_focus = None;
         }
         let _ = self.supervisor.send(&acc.id, HostCommand::FocusWindow);
+        #[cfg(windows)]
+        {
+            if !actually_hidden {
+                if host_pid != 0 {
+                    let _ = crate::hotkeys_win::focus_window_by_pid_windows(host_pid, false);
+                } else if external_live {
+                    let _ = crate::hotkeys_win::focus_window_by_title_windows(&acc.name, false);
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = (actually_hidden, host_pid, external_live);
         if let Some(comp) = self
             .linux_compositor
             .filter(|c| c.is_tiling_wayland())
         {
             let acc_name = acc.name.clone();
-            let acc_names: Vec<String> =
-                self.config.accounts.iter().map(|a| a.name.clone()).collect();
+            let acc_names = self.wayland_window_filter_names();
             let slot = self.visible_live_wayland_slot(idx);
             if was_hidden && self.config.settings.restore_windows_on_launch {
                 self.pending_wayland_arranges.retain(|&(i, _)| i != idx);
@@ -370,4 +449,28 @@ impl Engine {
         self.selected_account = idx;
     }
 
+}
+
+#[cfg(test)]
+mod focus_tests {
+    use super::*;
+    use crate::discovery::{is_ffxi_wayland_window, parse_niri_windows_and_workspaces};
+
+    #[test]
+    fn wayland_window_filter_names_includes_live_telemetry_titles_for_umu_windows() {
+        let names = collect_wayland_window_filter_names(
+            ["Box One", "Box Two"],
+            ["Korokoro", "Box One", ""],
+        );
+        let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(refs, vec!["Box One", "Box Two", "Korokoro"]);
+        assert!(is_ffxi_wayland_window("steam_app_default", "Korokoro", &refs));
+
+        let niri_wins = r#"{"Ok":{"Windows":[{"id":55,"pid":4242,"title":"Korokoro","app_id":"steam_app_default","workspace_id":1,"is_focused":true,"is_floating":false}]}}"#;
+        let niri_ws = r#"{"Ok":{"Workspaces":[{"id":1,"output":"DP-1","is_focused":true,"active_window_id":55}]}}"#;
+        let parsed = parse_niri_windows_and_workspaces(niri_wins, niri_ws, &refs);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].title, "Korokoro");
+        assert!(parsed[0].is_focused);
+    }
 }

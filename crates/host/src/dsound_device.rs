@@ -7,14 +7,19 @@ use crate::com_util::{
 };
 use crate::dsound_buffer::{inspect_our_proxy_buffer, wrap_backing_buffer, BufferMeta};
 use crate::dsound_proxy::{
-    notify_audio_state_changed, DSBCAPS_PRIMARYBUFFER, DS_OK, E_FAIL, E_INVALIDARG, E_NOINTERFACE,
-    IS_WINE,
+    copy_wave_format_with, install_dsound_create8_with, is_valid_copied_wave_format,
+    notify_audio_state_changed, DSBCAPS_PRIMARYBUFFER, DSOUND_CREATE8_ORDINAL, DS_OK, E_FAIL,
+    E_INVALIDARG, E_NOINTERFACE, IS_WINE, WAVE_FORMAT_EX_BYTES,
 };
-use crate::iat::{patch_iat_all_modules, patch_iat_in_module, store_orig_once};
-use crate::win32_util::win::resolve_system_proc;
+use crate::iat::{
+    for_each_user_module, patch_iat_by_ordinal_in_module, patch_iat_by_target_in_module,
+    patch_iat_in_module, store_orig_once,
+};
+use crate::win32_util::win::{module_from_address, resolve_system_proc};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
 
 const E_RENDER: u32 = 0;
 const E_CONSOLE: u32 = 0;
@@ -81,17 +86,13 @@ macro_rules! impl_com_refcount {
 }
 pub(crate) use impl_com_refcount;
 
-#[repr(C, packed(2))]
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub(crate) struct WaveFormatEx {
-    w_format_tag: u16,
-    n_channels: u16,
-    n_samples_per_sec: u32,
-    n_avg_bytes_per_sec: u32,
-    n_block_align: u16,
-    w_bits_per_sample: u16,
-    cb_size: u16,
+    _words: [u16; WAVE_FORMAT_EX_BYTES / 2],
 }
+
+const _: () = assert!(std::mem::size_of::<WaveFormatEx>() == WAVE_FORMAT_EX_BYTES);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -121,16 +122,14 @@ struct PropertyKey {
     pid: u32,
 }
 
-pub(crate) unsafe fn copy_wave_format(wfx: *const WaveFormatEx) -> (Vec<u8>, u16, u32) {
-    if wfx.is_null() {
-        return (Vec::new(), 16, 176_400);
-    }
+pub(crate) unsafe fn copy_wave_format(
+    wfx: *const WaveFormatEx,
+    max_bytes: Option<usize>,
+) -> (Vec<u8>, u16, u32) {
     unsafe {
-        let header = wfx.read_unaligned();
-        let total = std::mem::size_of::<WaveFormatEx>() + (header.cb_size as usize).min(256);
-        let mut buf = vec![0u8; total];
-        std::ptr::copy_nonoverlapping(wfx.cast::<u8>(), buf.as_mut_ptr(), total);
-        (buf, header.w_bits_per_sample, header.n_avg_bytes_per_sec.max(1))
+        copy_wave_format_with(wfx.cast::<u8>(), max_bytes, |ptr, len| {
+            crate::iat::is_readable_range(ptr, len)
+        })
     }
 }
 
@@ -159,27 +158,54 @@ unsafe fn resolve_real_direct_sound_create8() -> Option<FnDirectSoundCreate8> {
 }
 
 pub unsafe fn install_in_module(module: *mut c_void) {
+    let hook_fn = hook_direct_sound_create8 as *const c_void;
     unsafe {
-        if let Some(orig) = patch_iat_in_module(
-            module,
-            "DSOUND.dll",
-            "DirectSoundCreate8",
-            hook_direct_sound_create8 as *const c_void,
-        ) {
-            store_orig_once(&ORIG_DIRECT_SOUND_CREATE8, orig);
+        let cur = ORIG_DIRECT_SOUND_CREATE8.load(Ordering::Acquire);
+        if cur != 0 && module_from_address(cur).is_null() {
+            let _ = ORIG_DIRECT_SOUND_CREATE8.compare_exchange(
+                cur,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
+        let dsmod = GetModuleHandleA(c"DSOUND.dll".as_ptr().cast());
+        let proc_ptr = if !dsmod.is_null() {
+            GetProcAddress(dsmod, c"DirectSoundCreate8".as_ptr().cast())
+                .or_else(|| {
+                    GetProcAddress(dsmod, DSOUND_CREATE8_ORDINAL as usize as *const u8)
+                })
+                .map(|p| p as usize)
+        } else {
+            None
+        };
+        install_dsound_create8_with(
+            &ORIG_DIRECT_SOUND_CREATE8,
+            proc_ptr,
+            hook_fn as usize,
+            |ord| {
+                patch_iat_by_ordinal_in_module(module, "DSOUND.dll", ord, hook_fn)
+                    .map(|p| p as usize)
+            },
+            |target| {
+                patch_iat_by_target_in_module(
+                    module,
+                    "DSOUND.dll",
+                    target as *const c_void,
+                    hook_fn,
+                )
+                .map(|p| p as usize)
+            },
+            |name| {
+                patch_iat_in_module(module, "DSOUND.dll", name, hook_fn).map(|p| p as usize)
+            },
+        );
     }
 }
 
 pub unsafe fn install_all() {
     unsafe {
-        if let Some(orig) = patch_iat_all_modules(
-            "DSOUND.dll",
-            "DirectSoundCreate8",
-            hook_direct_sound_create8 as *const c_void,
-        ) {
-            store_orig_once(&ORIG_DIRECT_SOUND_CREATE8, orig);
-        }
+        for_each_user_module(|module| install_in_module(module));
     }
 }
 
@@ -362,7 +388,7 @@ impl DirectSoundShared {
         let (ds_guard, actual_gen) = unsafe { self.ensure_backing_for_gen(target_gen) }?;
         let ds = ds_guard.as_ptr();
         let is_primary = (desc_flags & DSBCAPS_PRIMARYBUFFER) != 0;
-        let has_wfx = wave_format.len() >= std::mem::size_of::<WaveFormatEx>();
+        let has_wfx = is_valid_copied_wave_format(wave_format);
         // `IDirectSound8::CreateSoundBuffer` rejects `DSBCAPS_PRIMARYBUFFER` unless
         // `dwBufferBytes == 0` and `lpwfxFormat == NULL`; primary format replays via `SetFormat`.
         let desc = DsBufferDesc {
@@ -598,7 +624,7 @@ unsafe extern "system" fn ds_create_sound_buffer(
         ComGuid::new(0, 0, 0, [0; 8])
     };
     let (wave_format, bits_per_sample, avg_bytes_per_sec) =
-        unsafe { copy_wave_format(lpwfx_format) };
+        unsafe { copy_wave_format(lpwfx_format, None) };
     let generation = obj.shared.device_gen.load(Ordering::Acquire);
     let (backing, actual_gen) = match unsafe {
         obj.shared.create_backing_buffer(

@@ -174,7 +174,7 @@ pub fn asset_pool_badge(
     if mib == 0 {
         return None;
     }
-    if acc.telemetry.asset_pool_verified && mib >= 512 {
+    if acc.telemetry.asset_pool_verified && mib >= 384 {
         Some((fmt::pool_badge_label(mib, true, verified_suffix), true))
     } else if !acc.telemetry.asset_pool_verified && acc.effective_asset_pool.is_extended() {
         Some((fmt::pool_badge_label(mib, false, fallback_suffix), false))

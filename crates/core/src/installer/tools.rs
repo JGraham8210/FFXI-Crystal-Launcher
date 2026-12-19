@@ -236,12 +236,7 @@ pub fn run_download_windower4(
         )));
     };
 
-    if let Err(e) = reject_if_symlink(&final_exe) {
-        let _ = std::fs::remove_file(&staging);
-        return Err(InstallerError::Setup(e.to_string()));
-    }
-    let _ = std::fs::remove_file(&final_exe);
-    rename_with_retry(&staging, &final_exe)?;
+    commit_staged_tool_binary(&staging, &final_exe)?;
 
     let existing_hook = find_named_file_depth(dest_dir, "hook.dll", 1);
     let step = if existing_hook.is_some() {
@@ -260,6 +255,24 @@ pub fn run_download_windower4(
 
     emit(false, true, 100, step.into(), detail, existing_hook, true);
     Ok(final_exe)
+}
+
+/// Atomically replace `final_exe` with `staging` (clearing read-only attributes inside
+/// `rename_with_retry`) without prematurely deleting an existing working binary, and clean up
+/// `staging` on any error.
+pub(super) fn commit_staged_tool_binary(
+    staging: &Path,
+    final_exe: &Path,
+) -> Result<(), InstallerError> {
+    if let Err(e) = reject_if_symlink(final_exe) {
+        let _ = std::fs::remove_file(staging);
+        return Err(InstallerError::Setup(e.to_string()));
+    }
+    if let Err(e) = rename_with_retry(staging, final_exe) {
+        let _ = std::fs::remove_file(staging);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 
@@ -405,6 +418,18 @@ pub fn run_install_ashita_v4(
     Ok(final_dll)
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn build_expand_archive_ps_script(zip_path: &Path, out_dir: &Path) -> String {
+    let zip_expr = crate::prereqs::ps_b64_utf8_literal(&zip_path.to_string_lossy());
+    let out_expr = crate::prereqs::ps_b64_utf8_literal(&out_dir.to_string_lossy());
+    format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $zip = {zip_expr}\n\
+         $dst = {out_expr}\n\
+         Expand-Archive -Force -LiteralPath $zip -DestinationPath $dst"
+    )
+}
+
 pub(crate) fn extract_zip_archive(zip_path: &Path, out_dir: &Path) -> Result<(), InstallerError> {
     use std::process::{Command, Stdio};
 
@@ -456,15 +481,12 @@ pub(crate) fn extract_zip_archive(zip_path: &Path, out_dir: &Path) -> Result<(),
                 .arg(out_dir);
             attempts.push(("tar", c));
         }
-        let ps_script = format!(
-            "Expand-Archive -Force -LiteralPath '{}' -DestinationPath '{}'",
-            zip_path.display().to_string().replace('\'', "''"),
-            out_dir.display().to_string().replace('\'', "''")
-        );
+        let ps_script = build_expand_archive_ps_script(zip_path, out_dir);
+        let encoded = crate::prereqs::encode_powershell_encoded_command(&ps_script);
         let mut ps_cmd = Command::new(crate::util::system_powershell());
         ps_cmd
             .creation_flags(CREATE_NO_WINDOW)
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+            .args(["-NoProfile", "-NonInteractive", "-EncodedCommand", &encoded]);
         attempts.push(("PowerShell Expand-Archive", ps_cmd));
     }
 

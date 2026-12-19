@@ -332,6 +332,7 @@ impl ActiveWriteFile {
                 drop(f);
                 reject_if_symlink(&st.dest_path)
                     .map_err(|e| InstallerError::Extract(e.to_string()))?;
+                super::cab_writer::make_file_writable(&st.dest_path);
                 rename_with_retry(&st.temp_path, &st.dest_path)?;
                 st.committed = true;
                 let md5_word = i32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]);

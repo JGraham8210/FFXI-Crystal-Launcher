@@ -1,7 +1,9 @@
-//! Native Win32 `RegisterHotKey` + adaptive 60 Hz XInput/evdev Controller global multibox hotkey engine.
+//! Global multibox hotkey engine: Win32 `RegisterHotKey` + scoped `WH_KEYBOARD_LL` (over tracked
+//! FFXI windows) + adaptive 60 Hz XInput/evdev controller chord watcher.
 //!
-//! - Keyboard shortcuts run on a single zero-CPU-idle `GetMessageW` thread (no `WH_KEYBOARD_LL`,
-//!   zero input latency, zero AV heuristics) with live OS conflict reporting per binding.
+//! - Keyboard shortcuts on Windows run via `RegisterHotKey` for non-game windows plus a scoped
+//!   high-priority `WH_KEYBOARD_LL` hook armed ONLY while a tracked FFXI PID is foreground (ahead
+//!   of `dinput8.dll`), with live OS conflict reporting (`GetLastError`) per binding.
 //! - Controller shortcuts (including Xbox Guide / PS button via `XInputGetStateEx` & Linux `evdev`)
 //!   run on a 60 Hz chord-edge watcher (backing off to 500 ms when no gamepad is connected) ONLY
 //!   while at least one gamepad binding is configured, supporting rapid modifier-hold cycling
@@ -10,8 +12,6 @@
 use crate::gamepad::{any_gamepad_connected, poll_any_gamepad_mask};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
-#[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -462,17 +462,27 @@ pub fn key_name_to_vk(key: &str) -> Option<u32> {
         "numpad." | "num." | "decimal" => 0x6E,
         "numpad/" | "num/" | "divide" => 0x6F,
         "scrolllock" => 0x91,
-        ";" => 0xBA,
-        "=" => 0xBB,
-        "," => 0xBC,
-        "-" => 0xBD,
-        "." => 0xBE,
-        "/" => 0xBF,
-        "`" => 0xC0,
-        "[" => 0xDB,
-        "\\" => 0xDC,
-        "]" => 0xDD,
-        "'" => 0xDE,
+        "!" => b'1' as u32,
+        "@" => b'2' as u32,
+        "#" => b'3' as u32,
+        "$" => b'4' as u32,
+        "%" => b'5' as u32,
+        "^" => b'6' as u32,
+        "&" => b'7' as u32,
+        "*" => b'8' as u32,
+        "(" => b'9' as u32,
+        ")" => b'0' as u32,
+        ";" | ":" => 0xBA,
+        "=" | "+" => 0xBB,
+        "," | "<" => 0xBC,
+        "-" | "_" => 0xBD,
+        "." | ">" => 0xBE,
+        "/" | "?" => 0xBF,
+        "`" | "~" => 0xC0,
+        "[" | "{" => 0xDB,
+        "\\" | "|" => 0xDC,
+        "]" | "}" => 0xDD,
+        "'" | "\"" => 0xDE,
         _ => return None,
     };
     Some(vk)
@@ -520,16 +530,17 @@ fn vk_label(vk: u32) -> String {
     }
 }
 
-/// Owns both the native Win32 `RegisterHotKey` listener thread and the optional XInput watcher.
+/// Owns the Windows `RegisterHotKey` + scoped `WH_KEYBOARD_LL` worker and optional gamepad watcher.
 pub struct HotkeyManager {
     enabled: bool,
+    capture_suspended: bool,
+    last_bindings: HotkeyBindings,
     statuses: Arc<Mutex<HashMap<HotkeyAction, BindingStatus>>>,
+    reg_errors: Arc<Mutex<Vec<String>>>,
+    tracked_pids: Arc<Mutex<Vec<u32>>>,
+    tracked_targets: Arc<Mutex<Vec<(String, u32)>>>,
     #[cfg(windows)]
-    kb_thread_id: Arc<AtomicU32>,
-    #[cfg(windows)]
-    kb_stop_flag: Arc<AtomicBool>,
-    #[cfg(windows)]
-    kb_join: Option<JoinHandle<()>>,
+    kb_worker: Option<crate::hotkeys_win::WinKeyboardWorker>,
     pad_stop: Arc<(Mutex<bool>, Condvar)>,
     pad_join: Option<JoinHandle<()>>,
     tx: mpsc::Sender<FiredHotkey>,
@@ -540,13 +551,14 @@ impl HotkeyManager {
         let (tx, rx) = mpsc::channel();
         let mut mgr = Self {
             enabled: false,
+            capture_suspended: false,
+            last_bindings: bindings.clone(),
             statuses: Arc::new(Mutex::new(HashMap::new())),
+            reg_errors: Arc::new(Mutex::new(Vec::new())),
+            tracked_pids: Arc::new(Mutex::new(Vec::new())),
+            tracked_targets: Arc::new(Mutex::new(Vec::new())),
             #[cfg(windows)]
-            kb_thread_id: Arc::new(AtomicU32::new(0)),
-            #[cfg(windows)]
-            kb_stop_flag: Arc::new(AtomicBool::new(false)),
-            #[cfg(windows)]
-            kb_join: None,
+            kb_worker: None,
             pad_stop: Arc::new((Mutex::new(false), Condvar::new())),
             pad_join: None,
             tx,
@@ -557,8 +569,62 @@ impl HotkeyManager {
 
     /// Re-apply enabled state and custom keyboard/controller bindings.
     pub fn apply(&mut self, enable: bool, bindings: &HotkeyBindings) {
-        self.stop_all();
         self.enabled = enable;
+        self.last_bindings = bindings.clone();
+        self.apply_current();
+    }
+
+    /// Temporarily suspend all OS keyboard/gamepad hooks while the UI is capturing a new shortcut.
+    pub fn set_capture_suspended(&mut self, suspended: bool) {
+        if self.capture_suspended == suspended {
+            return;
+        }
+        self.capture_suspended = suspended;
+        if suspended {
+            self.stop_all();
+        } else {
+            self.apply_current();
+        }
+    }
+
+    /// Update the set of live FFXI process IDs for which Windows arms `WH_KEYBOARD_LL`.
+    pub fn set_tracked_game_pids(&mut self, pids: Vec<u32>) {
+        let filtered: Vec<u32> = pids.into_iter().filter(|&p| p != 0).collect();
+        if let Ok(mut guard) = self.tracked_pids.lock() {
+            if *guard == filtered {
+                return;
+            }
+            *guard = filtered;
+        }
+        #[cfg(windows)]
+        if let Some(ref worker) = self.kb_worker {
+            worker.notify_pids_changed();
+        }
+    }
+
+    /// Update ordered live `(account_id, host_pid)` pairs for zero-lag Windows foreground switching
+    /// and scoped `WH_KEYBOARD_LL` arming.
+    pub fn set_tracked_game_targets(&mut self, targets: Vec<(String, u32)>) {
+        let pids: Vec<u32> = targets.iter().map(|(_, p)| *p).filter(|&p| p != 0).collect();
+        if let Ok(mut guard) = self.tracked_targets.lock() {
+            *guard = targets;
+        }
+        self.set_tracked_game_pids(pids);
+    }
+
+    /// Drain any OS hotkey registration errors (`RegisterHotKey` `GetLastError`) recorded since
+    /// the last drain.
+    pub fn drain_errors(&self) -> Vec<String> {
+        self.reg_errors
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default()
+    }
+
+    fn apply_current(&mut self) {
+        self.stop_all();
+        let enable = self.enabled;
+        let bindings = self.last_bindings.clone();
 
         if let Ok(mut map) = self.statuses.lock() {
             map.clear();
@@ -571,7 +637,7 @@ impl HotkeyManager {
                 }
             }
         }
-        if !enable {
+        if !enable || self.capture_suspended {
             return;
         }
 
@@ -579,7 +645,14 @@ impl HotkeyManager {
         {
             let key_entries = bindings.all_key_entries();
             if !key_entries.is_empty() {
-                self.start_kb_thread(key_entries);
+                self.kb_worker = Some(crate::hotkeys_win::WinKeyboardWorker::spawn(
+                    key_entries,
+                    Arc::clone(&self.statuses),
+                    Arc::clone(&self.reg_errors),
+                    Arc::clone(&self.tracked_pids),
+                    Arc::clone(&self.tracked_targets),
+                    self.tx.clone(),
+                ));
             }
         }
 
@@ -687,122 +760,6 @@ impl HotkeyManager {
             .ok();
     }
 
-    #[cfg(windows)]
-    fn start_kb_thread(&mut self, entries: Vec<(HotkeyAction, KeyBinding)>) {
-        use windows_sys::Win32::System::Threading::GetCurrentThreadId;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-            RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT,
-        };
-        use windows_sys::Win32::UI::WindowsAndMessaging::{
-            AllowSetForegroundWindow, GetMessageW, PeekMessageW, ASFW_ANY, MSG, PM_NOREMOVE,
-            WM_HOTKEY,
-        };
-
-        let tx = self.tx.clone();
-        let tid_slot = Arc::clone(&self.kb_thread_id);
-        let stop_flag = Arc::clone(&self.kb_stop_flag);
-        let statuses = Arc::clone(&self.statuses);
-        let ready = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
-        let ready_worker = Arc::clone(&ready);
-
-        tid_slot.store(0, Ordering::Release);
-        stop_flag.store(false, Ordering::Release);
-
-        self.kb_join = std::thread::Builder::new()
-            .name("crystal-hotkeys".into())
-            .spawn(move || unsafe {
-                let mut msg: MSG = std::mem::zeroed();
-                let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-
-                let tid = GetCurrentThreadId();
-                tid_slot.store(tid, Ordering::Release);
-
-                if stop_flag.load(Ordering::Acquire) {
-                    tid_slot.store(0, Ordering::Release);
-                    let (lk, cv) = &*ready_worker;
-                    if let Ok(mut g) = lk.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                    return;
-                }
-
-                let mut id_map: HashMap<i32, HotkeyAction> = HashMap::new();
-                let mut registered_ids: Vec<i32> = Vec::new();
-                {
-                    let mut st_guard = statuses.lock().ok();
-                    for (idx, (action, kb)) in entries.into_iter().enumerate() {
-                        let id = (idx as i32) + 1;
-                        let ok = RegisterHotKey(
-                            std::ptr::null_mut(),
-                            id,
-                            kb.mods | MOD_NOREPEAT,
-                            kb.vk,
-                        ) != 0;
-                        if ok {
-                            registered_ids.push(id);
-                            id_map.insert(id, action.clone());
-                            if let Some(ref mut m) = st_guard {
-                                m.insert(action, BindingStatus::Active);
-                            }
-                        } else if let Some(ref mut m) = st_guard {
-                            m.insert(action, BindingStatus::Conflict);
-                        }
-                    }
-                }
-
-                // Signal caller that initial registration and conflict statuses are ready to read.
-                {
-                    let (lk, cv) = &*ready_worker;
-                    if let Ok(mut g) = lk.lock() {
-                        *g = true;
-                        cv.notify_all();
-                    }
-                }
-
-                while !stop_flag.load(Ordering::Acquire)
-                    && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
-                {
-                    if msg.message == WM_HOTKEY {
-                        let _ = AllowSetForegroundWindow(ASFW_ANY);
-                        let id = msg.wParam as i32;
-                        if let Some(action) = id_map.get(&id)
-                            && tx
-                                .send(FiredHotkey {
-                                    event: HotkeyEvent::from(action),
-                                    pad_mask: 0,
-                                })
-                                .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-
-                for id in registered_ids {
-                    let _ = UnregisterHotKey(std::ptr::null_mut(), id);
-                }
-                tid_slot.store(0, Ordering::Release);
-            })
-            .ok();
-
-        // Wait briefly (max ~150 ms) for initial `RegisterHotKey` conflict detection to settle.
-        let (lk, cv) = &*ready;
-        if let Ok(mut done) = lk.lock() {
-            let deadline = std::time::Instant::now() + Duration::from_millis(150);
-            while !*done {
-                let rem = deadline.saturating_duration_since(std::time::Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                match cv.wait_timeout(done, rem) {
-                    Ok((next, _)) => done = next,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
-
     fn stop_all(&mut self) {
         let (lock, cv) = &*self.pad_stop;
         if let Ok(mut stopped) = lock.lock() {
@@ -814,23 +771,8 @@ impl HotkeyManager {
         }
 
         #[cfg(windows)]
-        {
-            use windows_sys::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT};
-            self.kb_stop_flag.store(true, Ordering::Release);
-            if let Some(join) = self.kb_join.take() {
-                for _ in 0..50 {
-                    let tid = self.kb_thread_id.load(Ordering::Acquire);
-                    if tid != 0 {
-                        if unsafe { PostThreadMessageW(tid, WM_QUIT, 0, 0) != 0 } {
-                            break;
-                        }
-                    } else if join.is_finished() {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-                let _ = join.join();
-            }
+        if let Some(mut worker) = self.kb_worker.take() {
+            worker.stop();
         }
     }
 }
@@ -971,5 +913,50 @@ vk = 0
         assert_eq!(parsed_partial.cycle_prev, default_cycle_prev());
         assert_eq!(parsed_partial.toggle_eco, default_toggle_eco());
         assert_eq!(parsed_partial.auto_tile, default_auto_tile());
+    }
+
+    #[test]
+    fn key_name_to_vk_maps_all_shifted_us_symbols_and_capture_suspend_pauses_watchers() {
+        let cases = [
+            ("!", b'1' as u32),
+            ("@", b'2' as u32),
+            ("#", b'3' as u32),
+            ("$", b'4' as u32),
+            ("%", b'5' as u32),
+            ("^", b'6' as u32),
+            ("&", b'7' as u32),
+            ("*", b'8' as u32),
+            ("(", b'9' as u32),
+            (")", b'0' as u32),
+            ("_", 0xBD),
+            ("+", 0xBB),
+            ("{", 0xDB),
+            ("}", 0xDD),
+            ("|", 0xDC),
+            (":", 0xBA),
+            ("\"", 0xDE),
+            ("<", 0xBC),
+            (">", 0xBE),
+            ("?", 0xBF),
+            ("~", 0xC0),
+        ];
+        for (sym, expected_vk) in cases {
+            assert_eq!(
+                key_name_to_vk(sym),
+                Some(expected_vk),
+                "shifted symbol {sym:?} must map to VK 0x{expected_vk:02X}"
+            );
+        }
+
+        use crate::gamepad::PAD_LB;
+        let mut bindings = HotkeyBindings::default();
+        bindings.set_pad(&HotkeyAction::CycleNext, Some(PadBinding::new(PAD_LB)));
+        let (mut mgr, _rx) = HotkeyManager::new(true, &bindings);
+        assert!(mgr.has_active_pad_watcher());
+        mgr.set_tracked_game_pids(vec![1234, 0, 5678]);
+        mgr.set_capture_suspended(true);
+        assert!(!mgr.has_active_pad_watcher());
+        mgr.set_capture_suspended(false);
+        assert!(mgr.has_active_pad_watcher());
     }
 }

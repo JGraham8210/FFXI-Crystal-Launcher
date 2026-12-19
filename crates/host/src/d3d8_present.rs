@@ -189,7 +189,12 @@ unsafe fn sync_frame_rate_divisor(state: &GfxRuntimeState) {
             return;
         }
         let current = (div_addr as *const u32).read_unaligned();
-        if let Some(target) = tracker.desired_write(mode, state.in_cutscene(), Some(current)) {
+        let (write_val, ext_zero) =
+            tracker.sync_divisor(mode, state.in_cutscene(), Some(current));
+        if ext_zero {
+            state.note_divisor_externally_zeroed();
+        }
+        if let Some(target) = write_val {
             (div_addr as *mut u32).write_unaligned(target);
         }
     }
@@ -433,7 +438,9 @@ pub(crate) unsafe extern "system" fn hook_present(
         if state.should_poll_game_context(frames) {
             poll_ffxi_game_context(state);
         }
-        sync_frame_rate_divisor(state);
+        if !passthrough {
+            sync_frame_rate_divisor(state);
+        }
 
         let decision = state.eco.decide_next_frame();
         let dev_lost_now = DEVICE_LOST_VIRTUALIZED.load(Ordering::Acquire);

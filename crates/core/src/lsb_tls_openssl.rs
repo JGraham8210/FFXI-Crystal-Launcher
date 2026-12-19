@@ -58,6 +58,7 @@ pub(super) struct OpenSslApi {
     peer_cert: PeerCertFn,
     i2d_x509: unsafe extern "C" fn(*const c_void, *mut *mut u8) -> c_int,
     x509_free: unsafe extern "C" fn(*mut c_void),
+    err_clear_error: unsafe extern "C" fn(),
     err_get_error: unsafe extern "C" fn() -> c_ulong,
     err_error_string_n: unsafe extern "C" fn(c_ulong, *mut c_char, usize),
 }
@@ -137,6 +138,7 @@ impl OpenSslApi {
                 peer_cert,
                 i2d_x509: load_sym(crypto, c"i2d_X509")?,
                 x509_free: load_sym(crypto, c"X509_free")?,
+                err_clear_error: load_sym(crypto, c"ERR_clear_error")?,
                 err_get_error: load_sym(crypto, c"ERR_get_error")?,
                 err_error_string_n: load_sym(crypto, c"ERR_error_string_n")?,
             })
@@ -162,6 +164,7 @@ pub(crate) struct PlatformTlsStream {
     ctx: *mut c_void,
     ssl: *mut c_void,
     tcp: TcpStream,
+    connected: bool,
 }
 
 // SAFETY: Each `PlatformTlsStream` uniquely owns its `SSL_CTX*`, `SSL*`, and `TcpStream`.
@@ -193,7 +196,13 @@ impl PlatformTlsStream {
                 (api.ssl_ctx_free)(ctx);
                 return Err(LsbError::Tls(api.drain_error("SSL_new")));
             }
-            let stream = Self { api, ctx, ssl, tcp };
+            let mut stream = Self {
+                api,
+                ctx,
+                ssl,
+                tcp,
+                connected: false,
+            };
             if let Some(sni) = sni_hostname(host)
                 && let Ok(c_host) = CString::new(sni)
             {
@@ -207,16 +216,19 @@ impl PlatformTlsStream {
             if (api.ssl_set_fd)(stream.ssl, stream.tcp.as_raw_fd()) != 1 {
                 return Err(LsbError::Tls(api.drain_error("SSL_set_fd")));
             }
+            (api.err_clear_error)();
             let ret = (api.ssl_connect)(stream.ssl);
             if ret != 1 {
                 if (api.ssl_get_error)(stream.ssl, ret) == SSL_ERROR_SYSCALL {
                     let os_err = io::Error::last_os_error();
+                    (api.err_clear_error)();
                     if os_err.raw_os_error().unwrap_or(0) != 0 {
                         return Err(LsbError::Io(os_err));
                     }
                 }
                 return Err(LsbError::Tls(api.drain_error("TLS handshake failed")));
             }
+            stream.connected = true;
 
             // Extract peer X.509 DER and verify TOFU SHA-256 BEFORE returning stream.
             let (cert, owned) = match api.peer_cert {
@@ -259,7 +271,10 @@ impl Read for PlatformTlsStream {
             return Ok(0);
         }
         let cap = buf.len().min(i32::MAX as usize) as c_int;
-        let ret = unsafe { (self.api.ssl_read)(self.ssl, buf.as_mut_ptr().cast(), cap) };
+        let ret = unsafe {
+            (self.api.err_clear_error)();
+            (self.api.ssl_read)(self.ssl, buf.as_mut_ptr().cast(), cap)
+        };
         if ret > 0 {
             return Ok(ret as usize);
         }
@@ -291,7 +306,10 @@ impl Write for PlatformTlsStream {
         let cap = buf.len().min(i32::MAX as usize) as c_int;
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            let ret = unsafe { (self.api.ssl_write)(self.ssl, buf.as_ptr().cast(), cap) };
+            let ret = unsafe {
+                (self.api.err_clear_error)();
+                (self.api.ssl_write)(self.ssl, buf.as_ptr().cast(), cap)
+            };
             if ret > 0 {
                 return Ok(ret as usize);
             }
@@ -321,7 +339,10 @@ impl Drop for PlatformTlsStream {
     fn drop(&mut self) {
         unsafe {
             if !self.ssl.is_null() {
-                let _ = (self.api.ssl_shutdown)(self.ssl);
+                if self.connected {
+                    let _ = (self.api.ssl_shutdown)(self.ssl);
+                    (self.api.err_clear_error)();
+                }
                 (self.api.ssl_free)(self.ssl);
                 self.ssl = null_mut();
             }
@@ -330,5 +351,126 @@ impl Drop for PlatformTlsStream {
                 self.ctx = null_mut();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn failed_handshake_drop_does_not_poison_openssl_thread_error_queue() {
+        let api = OpenSslApi::get().expect("libssl.so.3 available on Linux");
+        unsafe { (api.err_clear_error)() };
+
+        // 1. Connect to a plaintext peer that sends non-TLS garbage and closes, forcing
+        // `SSL_connect` to fail so `PlatformTlsStream` drops while `connected == false`.
+        let bad_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let bad_srv = thread::spawn(move || {
+            let (mut s, _) = bad_listener.accept().unwrap();
+            let _ = s.write_all(b"NOT_A_TLS_RECORD\r\n");
+        });
+        let bad_tcp = TcpStream::connect(bad_addr).unwrap();
+        let _ = bad_tcp.set_read_timeout(Some(Duration::from_secs(2)));
+        assert!(PlatformTlsStream::connect(bad_tcp, "localhost", |_| Ok(())).is_err());
+        bad_srv.join().unwrap();
+
+        // Thread error queue MUST be clean after dropping the failed handshake stream
+        // (previously `SSL_shutdown` while in init pushed `SSL_R_SHUTDOWN_WHILE_IN_INIT`).
+        assert_eq!(
+            unsafe { (api.err_get_error)() },
+            0,
+            "failed SSL_connect drop must not leave stale OpenSSL errors on the thread queue"
+        );
+
+        // 2. Subsequent healthy TLS session on the SAME thread with a 2 ms read timeout must
+        // report `WouldBlock`/`TimedOut` cleanly on idle read, never spurious `SSL_ERROR_SSL`.
+        const CERT_HEX: &str = "3082011b3081cea00302010202143f56571e32e4dc47bc74263190b1549d997835f3\
+            300506032b657030143112301006035504030c096c6f63616c686f7374301e170d3236313231313039313732\
+            395a170d3336313230383039313732395a30143112301006035504030c096c6f63616c686f7374302a300506\
+            032b65700321007147c09fc92c4cf0a04841e73715aba6ad6c4f1d8de86bf190ff915df3544676a332303030\
+            1d0603551d0e04160414e914e1ad9e75d07f90e9d2e36be464babb6b8b6c300f0603551d130101ff04053003\
+            0101ff300506032b6570034100646a521c63b160a4daede289f5aa4a75d2eabd430dbb3d14ddbae5411f32f6\
+            b8fe8c8789baa9fa66bb39171ccc4b4099b5a883ab95f88b232f55ced9cfbca90b";
+        const KEY_HEX: &str =
+            "302e020100300506032b657004220420c33741c57bd3a661406dceb695d935f02c1cba79c426795e7bd87e5d45e1a957";
+        fn hex_bytes(h: &str) -> Vec<u8> {
+            (0..h.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&h[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        let good_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let good_addr = good_listener.local_addr().unwrap();
+        let good_srv = thread::spawn(move || unsafe {
+            let server_method: unsafe extern "C" fn() -> *const c_void =
+                load_sym(api.ssl_handle, c"TLS_server_method").unwrap();
+            let use_cert: unsafe extern "C" fn(*mut c_void, c_int, *const u8) -> c_int =
+                load_sym(api.ssl_handle, c"SSL_CTX_use_certificate_ASN1").unwrap();
+            let use_pkey: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int =
+                load_sym(api.ssl_handle, c"SSL_CTX_use_PrivateKey").unwrap();
+            let ssl_accept: unsafe extern "C" fn(*mut c_void) -> c_int =
+                load_sym(api.ssl_handle, c"SSL_accept").unwrap();
+            let d2i_pkey: unsafe extern "C" fn(
+                *mut *mut c_void,
+                *mut *const u8,
+                c_long,
+            ) -> *mut c_void = load_sym(api.crypto_handle, c"d2i_AutoPrivateKey").unwrap();
+            let pkey_free: unsafe extern "C" fn(*mut c_void) =
+                load_sym(api.crypto_handle, c"EVP_PKEY_free").unwrap();
+
+            let (cert_der, key_der) = (hex_bytes(CERT_HEX), hex_bytes(KEY_HEX));
+            let ctx = (api.ssl_ctx_new)(server_method());
+            assert_eq!(use_cert(ctx, cert_der.len() as c_int, cert_der.as_ptr()), 1);
+            let mut key_ptr = key_der.as_ptr();
+            let pkey = d2i_pkey(null_mut(), &raw mut key_ptr, key_der.len() as c_long);
+            assert_eq!(use_pkey(ctx, pkey), 1);
+            pkey_free(pkey);
+
+            let (sock, _) = good_listener.accept().unwrap();
+            let ssl = (api.ssl_new)(ctx);
+            (api.ssl_set_fd)(ssl, sock.as_raw_fd());
+            assert_eq!(ssl_accept(ssl), 1);
+            // Delay briefly so the client's 2 ms read hits EAGAIN/WouldBlock before data arrives.
+            thread::sleep(Duration::from_millis(30));
+            assert_eq!((api.ssl_write)(ssl, b"OK".as_ptr().cast(), 2), 2);
+            let _ = (api.ssl_shutdown)(ssl);
+            (api.ssl_free)(ssl);
+            (api.ssl_ctx_free)(ctx);
+        });
+
+        let good_tcp = TcpStream::connect(good_addr).unwrap();
+        let _ = good_tcp.set_read_timeout(Some(Duration::from_secs(2)));
+        let mut tls = PlatformTlsStream::connect(good_tcp, "localhost", |_| Ok(())).unwrap();
+        tls.tcp_ref()
+            .set_read_timeout(Some(Duration::from_millis(2)))
+            .unwrap();
+        let mut buf = [0u8; 8];
+        let mut got = Vec::new();
+        for _ in 0..100 {
+            match tls.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    got.extend_from_slice(&buf[..n]);
+                    if got.len() >= 2 {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(ref e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) => {}
+                Err(e) => panic!("unexpected TLS read error after failed handshake: {e}"),
+            }
+        }
+        assert_eq!(&got, b"OK");
+        drop(tls);
+        assert_eq!(unsafe { (api.err_get_error)() }, 0);
+        good_srv.join().unwrap();
     }
 }

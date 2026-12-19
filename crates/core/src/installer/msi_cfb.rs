@@ -217,6 +217,7 @@ pub(super) fn parse_msi_string_pool(
     if sp.len() < 4 {
         return Err(InstallerError::Extract("truncated MSI _StringPool".into()));
     }
+    let codepage = u16::from_le_bytes([sp[0], sp[1]]);
     let flags = u16::from_le_bytes([sp[2], sp[3]]);
     let str_bytes = if (flags & 0x8000) != 0 { 3 } else { 2 };
 
@@ -252,7 +253,10 @@ pub(super) fn parse_msi_string_pool(
         if end > sd.len() {
             return Err(InstallerError::Extract("MSI _StringData out of bounds".into()));
         }
-        strings.push(Arc::from(decode_cp1252(&sd[pos..end])));
+        strings.push(Arc::from(super::msi_codepage::decode_msi_string(
+            codepage,
+            &sd[pos..end],
+        )));
         pos = end;
     }
     Ok((str_bytes, strings))
@@ -265,14 +269,6 @@ fn read_str_idx(buf: &[u8], off: usize, width: usize) -> usize {
     } else {
         u16::from_le_bytes([buf[off], buf[off + 1]]) as usize
     }
-}
-
-/// Decode CP1252/Latin-1 MSI strings cleanly (preserves ASCII fast path + UTF-8 if already valid).
-fn decode_cp1252(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
-    }
-    bytes.iter().map(|&b| char::from(b)).collect()
 }
 
 // ─── High-Level Parsed MSI Package Model ──────────────────────────────────────

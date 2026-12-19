@@ -31,7 +31,8 @@ function Assert-ReleasePeBinary {
         [Parameter(Mandatory = $true)][string]$Label,
         [bool]$RequireLaa = $false,
         [bool]$RequireCfg = $false,
-        [bool]$ForbidCfgCet = $false
+        [bool]$ForbidCfgCet = $false,
+        [bool]$RequireDependentLoadFlag = $false
     )
     $peBytes = [IO.File]::ReadAllBytes($PePath)
     if ($peBytes.Length -lt 0x100 -or $peBytes[0] -ne 0x4D -or $peBytes[1] -ne 0x5A) {
@@ -79,6 +80,12 @@ function Assert-ReleasePeBinary {
         $debugRva = [BitConverter]::ToUInt32($peBytes, $ddBase + 48) # DataDirectory[6] (Debug)
         $debugSize = [BitConverter]::ToUInt32($peBytes, $ddBase + 52)
     }
+    $loadCfgRva = 0
+    $loadCfgDirSize = 0
+    if ($numDirs -gt 10 -and ($ddBase + 88) -le ($optOff + $optSize)) {
+        $loadCfgRva = [BitConverter]::ToUInt32($peBytes, $ddBase + 80) # DataDirectory[10] (Load Config)
+        $loadCfgDirSize = [BitConverter]::ToUInt32($peBytes, $ddBase + 84)
+    }
     $secOff = $optOff + $optSize
     $rvaToOff = {
         param([uint32]$rva)
@@ -97,6 +104,27 @@ function Assert-ReleasePeBinary {
             }
         }
         return -1
+    }
+    if ($RequireDependentLoadFlag) {
+        if ($loadCfgRva -eq 0 -or $loadCfgDirSize -lt 4) {
+            throw "$Label is missing PE Load Configuration Directory (required for /DEPENDENTLOADFLAG:0x800): $PePath"
+        }
+        $lcOff = & $rvaToOff $loadCfgRva
+        # IMAGE_LOAD_CONFIG_DIRECTORY64.DependentLoadFlags is u16 at offset 0x4E (Size >= 0x50);
+        # IMAGE_LOAD_CONFIG_DIRECTORY32.DependentLoadFlags is u16 at offset 0x36 (Size >= 0x38).
+        $depFlagRel = if ($magic -eq 0x020B) { 0x4E } else { 0x36 }
+        $minLcSize = $depFlagRel + 2
+        if ($lcOff -lt 0 -or ($lcOff + $minLcSize) -gt $peBytes.Length) {
+            throw "$Label has unmapped or truncated PE Load Configuration Directory (RVA=0x$($loadCfgRva.ToString('X'))): $PePath"
+        }
+        $lcStructSize = [BitConverter]::ToUInt32($peBytes, $lcOff)
+        if ($lcStructSize -lt $minLcSize) {
+            throw "$Label PE Load Configuration Directory too small for DependentLoadFlags (Size=0x$($lcStructSize.ToString('X'))): $PePath"
+        }
+        $depFlags = [BitConverter]::ToUInt16($peBytes, $lcOff + $depFlagRel)
+        if (($depFlags -band 0x0800) -eq 0) {
+            throw "$Label is missing /DEPENDENTLOADFLAG:0x800 (DependentLoadFlags=0x$($depFlags.ToString('X4'))): $PePath"
+        }
     }
     if ($ForbidCfgCet -and $debugRva -ne 0 -and $debugSize -ge 28) {
         $dbgOff = & $rvaToOff $debugRva
@@ -211,12 +239,13 @@ try {
         [string[]]$hostBuildFlags = @(
             "-C", "target-feature=+crt-static"
         )
-        # 64-bit Crystal-Launcher.exe owns the vault and network stack: keep full CFG + CET hardening.
+        # 64-bit Crystal-Launcher.exe owns the vault and network stack: keep full CFG + CET + System32-only DLL search hardening.
         [string[]]$launcherHardeningFlags = @(
             "-C", "target-feature=+crt-static",
             "-C", "control-flow-guard=yes",
             "-C", "link-arg=/guard:cf",
-            "-C", "link-arg=/CETCOMPAT"
+            "-C", "link-arg=/CETCOMPAT",
+            "-C", "link-arg=/DEPENDENTLOADFLAG:0x800"
         )
 
         Write-Host "[1/4] Building 32-bit static-CRT LAA pol.exe (i686-pc-windows-msvc release, hook-compatible)..." -ForegroundColor Cyan
@@ -239,7 +268,7 @@ try {
 
     $appBin = Join-Path $targetDir "release\crystal.exe"
     if (-not (Test-Path $appBin)) { throw "Missing $appBin" }
-    Assert-ReleasePeBinary -PePath $appBin -Label "crystal.exe" -RequireLaa $true -RequireCfg (-not $SkipBuild)
+    Assert-ReleasePeBinary -PePath $appBin -Label "crystal.exe" -RequireLaa $true -RequireCfg (-not $SkipBuild) -RequireDependentLoadFlag (-not $SkipBuild)
 
     Write-Host "[3/4] Staging self-contained 1.2.9-compatible bundle into $OutDir..." -ForegroundColor Cyan
     $stagePath = if ([System.IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $root $OutDir }

@@ -173,31 +173,141 @@ pub(crate) fn parse_steam_library_vdf(vdf: &str) -> Vec<PathBuf> {
     out
 }
 
+/// Canonicalize and deduplicate candidate Steam client roots and secondary `libraryfolders.vdf`
+/// libraries, returning `(all_roots, primary_roots)`.
+#[cfg(any(not(windows), test))]
+fn collect_canonical_steam_roots(base_candidates: &[PathBuf]) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut steam_roots: Vec<PathBuf> = Vec::new();
+    let mut primary_roots: Vec<PathBuf> = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, dir: &Path| {
+        if !dir.is_dir() {
+            return;
+        }
+        let canon = std::fs::canonicalize(dir)
+            .unwrap_or_else(|_| crate::util::canonicalize_with_tail(dir));
+        if !list.contains(&canon) {
+            list.push(canon);
+        }
+    };
+    for base in base_candidates {
+        if !base.is_dir() {
+            continue;
+        }
+        let canon_base = std::fs::canonicalize(base)
+            .unwrap_or_else(|_| crate::util::canonicalize_with_tail(base));
+        if primary_roots.contains(&canon_base) {
+            continue;
+        }
+        primary_roots.push(canon_base.clone());
+        push_unique(&mut steam_roots, &canon_base);
+        let vdf = canon_base.join("steamapps/libraryfolders.vdf");
+        if let Ok(text) = std::fs::read_to_string(&vdf) {
+            for lib in parse_steam_library_vdf(&text) {
+                push_unique(&mut steam_roots, &lib);
+            }
+        }
+    }
+    (steam_roots, primary_roots)
+}
+
+/// Resolve the matching Steam `compatdata/<appid>/pfx` for `region`, prioritizing the region's
+/// AppID (`230350` for EU, `230330` for US) across `library_root` first and then `primary_roots`.
+#[cfg(any(not(windows), test))]
+fn find_steam_compatdata_prefix(
+    library_root: &Path,
+    primary_roots: &[PathBuf],
+    region: Region,
+) -> Option<String> {
+    let appids = match region {
+        Region::Eu => ["230350", "230330", "39250"],
+        Region::Us | Region::Jp => ["230330", "230350", "39250"],
+    };
+    for appid in appids {
+        let local = library_root.join("steamapps/compatdata").join(appid).join("pfx");
+        if local.join("drive_c").is_dir() {
+            let canon = std::fs::canonicalize(&local)
+                .unwrap_or_else(|_| crate::util::canonicalize_with_tail(&local));
+            return Some(canon.to_string_lossy().into_owned());
+        }
+        for primary in primary_roots {
+            if primary == library_root {
+                continue;
+            }
+            let cand = primary.join("steamapps/compatdata").join(appid).join("pfx");
+            if cand.join("drive_c").is_dir() {
+                let canon = std::fs::canonicalize(&cand)
+                    .unwrap_or_else(|_| crate::util::canonicalize_with_tail(&cand));
+                return Some(canon.to_string_lossy().into_owned());
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(not(windows), test))]
+fn discover_steam_installs_from_roots(
+    env: &mut DiscoveredEnvironment,
+    steam_roots: &[PathBuf],
+    primary_roots: &[PathBuf],
+    prefixes: &mut Vec<(String, PathBuf)>,
+) {
+    // Known Steam FFXI AppIDs: 230330 (Ultimate Collection US), 230350 (EU), 39250 (Legacy)
+    for root in steam_roots {
+        for appid in ["230330", "230350", "39250"] {
+            let pfx = root.join("steamapps/compatdata").join(appid).join("pfx");
+            if pfx.join("drive_c").is_dir() {
+                let canon_pfx = std::fs::canonicalize(&pfx)
+                    .unwrap_or_else(|_| crate::util::canonicalize_with_tail(&pfx));
+                if !prefixes.iter().any(|(_, existing)| existing == &canon_pfx) {
+                    prefixes.push((format!("Steam Proton ({appid})"), canon_pfx));
+                }
+            }
+        }
+        // Direct Steam steamapps/common FFXI install folder
+        for folder in ["FFXINA", "FFXIEU", "FFXIJP", "FINAL FANTASY XI"] {
+            let ffxi = root
+                .join("steamapps/common")
+                .join(folder)
+                .join("SquareEnix/FINAL FANTASY XI");
+            let pol = root
+                .join("steamapps/common")
+                .join(folder)
+                .join("SquareEnix/PlayOnlineViewer");
+            if ffxi.join("FFXi.dll").exists() {
+                let region = if folder.ends_with("EU") {
+                    Region::Eu
+                } else if folder.ends_with("JP") {
+                    Region::Jp
+                } else {
+                    Region::Us
+                };
+                let pfx = find_steam_compatdata_prefix(root, primary_roots, region);
+                push_linux_install(
+                    env,
+                    &format!("steam-{}", folder.to_ascii_lowercase()),
+                    &format!("FFXI Steam {} (Detected)", region.label()),
+                    region,
+                    &ffxi,
+                    &pol,
+                    pfx,
+                );
+            }
+        }
+    }
+}
+
 #[cfg(not(windows))]
 fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs: &[PathBuf]) {
     let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else {
         return;
     };
 
-    // 1. Collect Steam roots + secondary library folders from `libraryfolders.vdf`
-    let mut steam_roots: Vec<PathBuf> = Vec::new();
-    for base in [
+    // 1. Collect canonicalized Steam roots + secondary library folders from `libraryfolders.vdf`
+    let (steam_roots, primary_roots) = collect_canonical_steam_roots(&[
         home.join(".local/share/Steam"),
         home.join(".steam/steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ] {
-        if base.is_dir() && !steam_roots.contains(&base) {
-            let vdf = base.join("steamapps/libraryfolders.vdf");
-            if let Ok(text) = std::fs::read_to_string(&vdf) {
-                for lib in parse_steam_library_vdf(&text) {
-                    if lib.is_dir() && !steam_roots.contains(&lib) {
-                        steam_roots.push(lib);
-                    }
-                }
-            }
-            steam_roots.push(base);
-        }
-    }
+    ]);
 
     // 2. Collect candidate Wine/Proton prefixes (Crystal managed, Steam FFXI AppIDs, Lutris, ~/.wine)
     let mut prefixes: Vec<(String, PathBuf)> = Vec::new();
@@ -219,49 +329,7 @@ fn discover_linux_environment(env: &mut DiscoveredEnvironment, extra_prefix_dirs
         .unwrap_or_else(|| home.join(".local/share"));
     scan_prefix_container(&mut prefixes, &xdg_data.join("crystal-launcher/prefixes"), "Crystal");
 
-    // Known Steam FFXI AppIDs: 230330 (Ultimate Collection US), 230350 (EU), 39250 (Legacy)
-    for root in &steam_roots {
-        for appid in ["230330", "230350", "39250"] {
-            let pfx = root.join("steamapps/compatdata").join(appid).join("pfx");
-            if pfx.join("drive_c").is_dir() {
-                prefixes.push((format!("Steam Proton ({appid})"), pfx));
-            }
-        }
-        // Direct Steam steamapps/common FFXI install folder
-        for folder in ["FFXINA", "FFXIEU", "FFXIJP", "FINAL FANTASY XI"] {
-            let ffxi = root
-                .join("steamapps/common")
-                .join(folder)
-                .join("SquareEnix/FINAL FANTASY XI");
-            let pol = root
-                .join("steamapps/common")
-                .join(folder)
-                .join("SquareEnix/PlayOnlineViewer");
-            if ffxi.join("FFXi.dll").exists() {
-                let region = if folder.ends_with("EU") {
-                    Region::Eu
-                } else if folder.ends_with("JP") {
-                    Region::Jp
-                } else {
-                    Region::Us
-                };
-                let pfx = ["230330", "230350", "39250"]
-                    .iter()
-                    .map(|id| root.join("steamapps/compatdata").join(id).join("pfx"))
-                    .find(|p| p.join("drive_c").is_dir())
-                    .map(|p| p.to_string_lossy().into_owned());
-                push_linux_install(
-                    env,
-                    &format!("steam-{}", folder.to_ascii_lowercase()),
-                    &format!("FFXI Steam {} (Detected)", region.label()),
-                    region,
-                    &ffxi,
-                    &pol,
-                    pfx,
-                );
-            }
-        }
-    }
+    discover_steam_installs_from_roots(env, &steam_roots, &primary_roots, &mut prefixes);
 
     // User-configured custom install/prefix hints (supports both direct prefixes and container folders)
     for hint in extra_prefix_dirs {
@@ -434,16 +502,18 @@ fn push_linux_install(
     pol: &Path,
     wine_prefix: Option<String>,
 ) {
-    let ffxi_str = ffxi.to_string_lossy().into_owned();
-    if env
-        .installations
-        .iter()
-        .any(|i| i.ffxi_dir.eq_ignore_ascii_case(&ffxi_str))
-    {
+    let ffxi_canon = crate::util::canonicalize_with_tail(ffxi);
+    let ffxi_str = ffxi_canon.to_string_lossy().into_owned();
+    if env.installations.iter().any(|i| {
+        i.ffxi_dir.eq_ignore_ascii_case(&ffxi_str)
+            || crate::util::canonicalize_with_tail(Path::new(&i.ffxi_dir)) == ffxi_canon
+    }) {
         return;
     }
     let pol_str = if pol.exists() {
-        pol.to_string_lossy().into_owned()
+        crate::util::canonicalize_with_tail(pol)
+            .to_string_lossy()
+            .into_owned()
     } else {
         ffxi_str.clone()
     };

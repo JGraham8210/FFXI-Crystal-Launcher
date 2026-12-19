@@ -191,7 +191,7 @@ pub(crate) fn prefix_drive_c(prefix: &Path) -> Option<PathBuf> {
 
 /// Walk ancestors of `path` looking for a `drive_c` directory (case-insensitively) and return
 /// its owning Wine prefix root.
-#[cfg(not(windows))]
+#[cfg(any(not(windows), test))]
 pub(crate) fn find_wine_prefix_root(path: &Path) -> Option<PathBuf> {
     for dir in path.ancestors() {
         if dir
@@ -284,8 +284,33 @@ fn unescape_wine_reg_str(s: &str) -> String {
     out
 }
 
+#[cfg(any(not(windows), test))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WineSectionMatch {
+    None,
+    Wow6432,
+    Plain,
+}
+
+#[cfg(any(not(windows), test))]
+fn decode_wine_reg_hex(hex_acc: &str) -> Option<Vec<u8>> {
+    if hex_acc.is_empty() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for part in hex_acc.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        out.push(u8::from_str_radix(p, 16).ok()?);
+    }
+    Some(out)
+}
+
 /// Stream a Wine `system.reg` file looking for `"<value_name>"="<val>"` under
-/// `[Software\\Wow6432Node\\<subkey_parts>]` or `[Software\\<subkey_parts>]`.
+/// `[Software\\Wow6432Node\\<subkey_parts>]`, falling back to `[Software\\<subkey_parts>]`
+/// only when no `Wow6432Node` key exists.
 #[cfg(any(not(windows), test))]
 pub(crate) fn read_wine_reg_string(
     reg_path: &Path,
@@ -299,18 +324,27 @@ pub(crate) fn read_wine_reg_string(
     let (target_wow, target_plain) = wine_section_targets(subkey_parts);
     let quoted_key_low = format!("\"{}\"=", value_name.to_ascii_lowercase());
 
-    let mut in_section = false;
+    let mut section = WineSectionMatch::None;
+    let mut saw_wow_section = false;
+    let mut plain_fallback: Option<String> = None;
     let mut raw_line = Vec::with_capacity(256);
     while reader.read_until(b'\n', &mut raw_line).unwrap_or(0) > 0 {
         let line = String::from_utf8_lossy(&raw_line);
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             let lower = trimmed.to_ascii_lowercase();
-            in_section = lower.starts_with(&target_wow) || lower.starts_with(&target_plain);
+            section = if lower.starts_with(&target_wow) {
+                saw_wow_section = true;
+                WineSectionMatch::Wow6432
+            } else if lower.starts_with(&target_plain) {
+                WineSectionMatch::Plain
+            } else {
+                WineSectionMatch::None
+            };
             raw_line.clear();
             continue;
         }
-        if !in_section {
+        if section == WineSectionMatch::None {
             raw_line.clear();
             continue;
         }
@@ -320,16 +354,28 @@ pub(crate) fn read_wine_reg_string(
         {
             let val = trimmed[quoted_key_low.len()..].trim();
             if let Some(inner) = val.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                return Some(unescape_wine_reg_str(inner));
+                let decoded = unescape_wine_reg_str(inner);
+                match section {
+                    WineSectionMatch::Wow6432 => return Some(decoded),
+                    WineSectionMatch::Plain if plain_fallback.is_none() => {
+                        plain_fallback = Some(decoded);
+                    }
+                    WineSectionMatch::Plain | WineSectionMatch::None => {}
+                }
             }
         }
         raw_line.clear();
     }
-    None
+    if saw_wow_section {
+        None
+    } else {
+        plain_fallback
+    }
 }
 
 /// Parse a `REG_BINARY` (`"<value_name>"=hex:...` with `\` line continuations) from Wine
-/// `system.reg` text under `[Software\\Wow6432Node\\<subkey_parts>]` or `[Software\\<subkey_parts>]`.
+/// `system.reg` text under `[Software\\Wow6432Node\\<subkey_parts>]`, falling back to
+/// `[Software\\<subkey_parts>]` only when no `Wow6432Node` key exists.
 #[cfg(any(not(windows), test))]
 pub(crate) fn parse_wine_reg_hex_from_text(
     reg_text: &str,
@@ -339,20 +385,38 @@ pub(crate) fn parse_wine_reg_hex_from_text(
     let (target_wow, target_plain) = wine_section_targets(subkey_parts);
     let key_prefix = format!("\"{}\"=hex:", value_name.to_ascii_lowercase());
 
-    let mut in_section = false;
+    let mut section = WineSectionMatch::None;
+    let mut saw_wow_section = false;
     let mut collecting = false;
     let mut hex_acc = String::new();
+    let mut plain_fallback: Option<Vec<u8>> = None;
+
     for line in reg_text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('[') {
             if collecting {
-                break;
+                match section {
+                    WineSectionMatch::Wow6432 => return decode_wine_reg_hex(&hex_acc),
+                    WineSectionMatch::Plain if plain_fallback.is_none() => {
+                        plain_fallback = decode_wine_reg_hex(&hex_acc);
+                    }
+                    WineSectionMatch::Plain | WineSectionMatch::None => {}
+                }
+                collecting = false;
+                hex_acc.clear();
             }
             let lower = trimmed.to_ascii_lowercase();
-            in_section = lower.starts_with(&target_wow) || lower.starts_with(&target_plain);
+            section = if lower.starts_with(&target_wow) {
+                saw_wow_section = true;
+                WineSectionMatch::Wow6432
+            } else if lower.starts_with(&target_plain) {
+                WineSectionMatch::Plain
+            } else {
+                WineSectionMatch::None
+            };
             continue;
         }
-        if !in_section {
+        if section == WineSectionMatch::None {
             continue;
         }
         if !collecting {
@@ -364,28 +428,46 @@ pub(crate) fn parse_wine_reg_hex_from_text(
                 let rest = &trimmed[key_prefix.len()..];
                 hex_acc.push_str(rest.trim_end_matches('\\'));
                 if !trimmed.ends_with('\\') {
-                    break;
+                    match section {
+                        WineSectionMatch::Wow6432 => return decode_wine_reg_hex(&hex_acc),
+                        WineSectionMatch::Plain if plain_fallback.is_none() => {
+                            plain_fallback = decode_wine_reg_hex(&hex_acc);
+                        }
+                        WineSectionMatch::Plain | WineSectionMatch::None => {}
+                    }
+                    collecting = false;
+                    hex_acc.clear();
                 }
             }
         } else {
             hex_acc.push_str(trimmed.trim_end_matches('\\'));
             if !trimmed.ends_with('\\') {
-                break;
+                match section {
+                    WineSectionMatch::Wow6432 => return decode_wine_reg_hex(&hex_acc),
+                    WineSectionMatch::Plain if plain_fallback.is_none() => {
+                        plain_fallback = decode_wine_reg_hex(&hex_acc);
+                    }
+                    WineSectionMatch::Plain | WineSectionMatch::None => {}
+                }
+                collecting = false;
+                hex_acc.clear();
             }
         }
     }
-    if hex_acc.is_empty() {
-        return None;
-    }
-    let mut out = Vec::new();
-    for part in hex_acc.split(',') {
-        let p = part.trim();
-        if p.is_empty() {
-            continue;
+    if collecting {
+        match section {
+            WineSectionMatch::Wow6432 => return decode_wine_reg_hex(&hex_acc),
+            WineSectionMatch::Plain if plain_fallback.is_none() => {
+                plain_fallback = decode_wine_reg_hex(&hex_acc);
+            }
+            WineSectionMatch::Plain | WineSectionMatch::None => {}
         }
-        out.push(u8::from_str_radix(p, 16).ok()?);
     }
-    Some(out)
+    if saw_wow_section {
+        None
+    } else {
+        plain_fallback
+    }
 }
 
 #[cfg(test)]
@@ -426,5 +508,65 @@ mod tests {
         assert!(resolve_wine_drive_c_path(tmp.path(), "c:/Program Files/FFXI").is_some());
         assert!(resolve_wine_drive_c_path(tmp.path(), r"D:\Games\FFXI").is_none());
         assert!(resolve_wine_drive_c_path(tmp.path(), r"Z:\home\user").is_none());
+    }
+
+    #[test]
+    fn wine_reg_prefers_wow6432node_over_earlier_64bit_section() {
+        let tmp = TestDir::new("winreg-wow-pref");
+        let reg_path = tmp.join("system.reg");
+        let both = concat!(
+            "WINE REGISTRY Version 2\n",
+            "[Software\\\\PlayOnlineUS\\\\InstallFolder] 100\n",
+            "\"0001\"=\"C:\\\\Stale64\\\\FFXI\"\n",
+            "\"ONLY64\"=\"C:\\\\Stale64\\\\Only\"\n",
+            "\n",
+            "[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\InstallFolder] 200\n",
+            "\"0001\"=\"C:\\\\Real32\\\\FFXI\"\n",
+        );
+        std::fs::write(&reg_path, both).unwrap();
+        assert_eq!(
+            read_wine_reg_string(&reg_path, &["PlayOnlineUS", "InstallFolder"], "0001").as_deref(),
+            Some(r"C:\Real32\FFXI")
+        );
+        assert_eq!(
+            read_wine_reg_string(&reg_path, &["PlayOnlineUS", "InstallFolder"], "ONLY64"),
+            None,
+            "must not fall back to 64-bit key when Wow6432Node key exists"
+        );
+
+        let plain_only_path = tmp.join("system_win32.reg");
+        std::fs::write(
+            &plain_only_path,
+            "[Software\\\\PlayOnlineUS\\\\InstallFolder] 100\n\"0001\"=\"C:\\\\Win32\\\\FFXI\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            read_wine_reg_string(&plain_only_path, &["PlayOnlineUS", "InstallFolder"], "0001")
+                .as_deref(),
+            Some(r"C:\Win32\FFXI")
+        );
+
+        let hex_both = concat!(
+            "[Software\\\\PlayOnlineUS\\\\SquareEnix] 1\n",
+            "\"SPS000\"=hex:aa,bb,\\\n  cc,dd\n",
+            "\"ONLY64\"=hex:11,22\n",
+            "[Software\\\\Wow6432Node\\\\PlayOnlineUS\\\\SquareEnix] 2\n",
+            "\"SPS000\"=hex:de,ad,\\\n  be,ef\n",
+        );
+        assert_eq!(
+            parse_wine_reg_hex_from_text(hex_both, &["PlayOnlineUS", "SquareEnix"], "SPS000"),
+            Some(vec![0xDE, 0xAD, 0xBE, 0xEF])
+        );
+        assert_eq!(
+            parse_wine_reg_hex_from_text(hex_both, &["PlayOnlineUS", "SquareEnix"], "ONLY64"),
+            None
+        );
+
+        let hex_plain_only =
+            "[Software\\\\PlayOnlineUS\\\\SquareEnix] 1\n\"SPS000\"=hex:01,02,\\\n  03\n";
+        assert_eq!(
+            parse_wine_reg_hex_from_text(hex_plain_only, &["PlayOnlineUS", "SquareEnix"], "SPS000"),
+            Some(vec![0x01, 0x02, 0x03])
+        );
     }
 }

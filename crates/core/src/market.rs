@@ -308,12 +308,51 @@ pub fn parse_item_quote(
     }
 }
 
+fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return None;
+    }
+    h.windows(n.len()).position(|w| w.eq_ignore_ascii_case(n))
+}
+
 fn extract_u64_after(haystack: &str, marker: &str) -> Option<u64> {
     let idx = haystack.find(marker)?;
-    let tail = &haystack[idx + marker.len()..];
+    let raw_tail = &haystack[idx + marker.len()..];
+    let mut bound = raw_tail.len().min(512);
+    while bound > 0 && !raw_tail.is_char_boundary(bound) {
+        bound -= 1;
+    }
+    let mut tail = &raw_tail[..bound];
+    // If the marker itself was inside a label cell (e.g. `"In Stock"` followed immediately by
+    // `</td><td>5</td>`), advance past the label cell's closing `</td>` before capping at the
+    // value cell's closing `</td>` / `</tr>`.
+    let trimmed = tail.trim_start();
+    if trimmed.len() >= 5 && trimmed.as_bytes()[..5].eq_ignore_ascii_case(b"</td>") {
+        tail = &trimmed[5..];
+    }
+    let cell_end = [find_ascii_ci(tail, "</td>"), find_ascii_ci(tail, "</tr>")]
+        .into_iter()
+        .flatten()
+        .min()
+        .unwrap_or(tail.len());
+    let cell = &tail[..cell_end];
+    // Strip HTML tags `<...>` first so attribute numbers (`colspan="2"`, hex colors `#ff8800`)
+    // are never mistaken for the cell's value.
+    let mut text = String::with_capacity(cell.len());
+    let mut in_tag = false;
+    for ch in cell.chars() {
+        match ch {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => text.push(ch),
+            _ => {}
+        }
+    }
     let mut digits = String::new();
     let mut started = false;
-    for ch in tail.chars().take(64) {
+    for ch in text.chars().take(64) {
         if ch.is_ascii_digit() {
             started = true;
             digits.push(ch);
@@ -404,5 +443,35 @@ mod tests {
         assert_eq!(format_gil(0), "0");
         assert_eq!(format_gil(3500), "3,500");
         assert_eq!(format_gil(1_250_000), "1,250,000");
+    }
+
+    #[test]
+    fn extract_u64_after_ignores_html_attributes_and_stops_at_cell_boundary() {
+        let html = r#"
+            <script>
+                Site.sid = "28";
+                Item.sales = [{"saleon":1795814284,"price":4200}];
+            </script>
+            <tr><td>Stock</td><td colspan="2" style="color:#ff8800"><span class="col-3">14</span></td></tr>
+            <tr><td>Median</td><td colspan="2" style="color:#123456">N/A</td></tr>
+            <tr><td>Rate</td><td>99</td></tr>
+        "#;
+        let quote = parse_item_quote(2488, "Alexandrite", 28, false, html);
+        assert_eq!(quote.stock, Some(14), "must skip colspan/color/class digits");
+        assert_eq!(
+            quote.price,
+            Some(4_200),
+            "empty Median cell must stop at </td> and fall back to last sale, never read Rate=99 or #123456"
+        );
+        assert!(quote.last_sale);
+
+        let empty_stock = r#"
+            <script>Site.sid = "28";</script>
+            <tr><td>Stock</td><td>-</td></tr>
+            <tr><td>Median</td><td style="color:#00aa99"><span>5,250</span></td></tr>
+        "#;
+        let q2 = parse_item_quote(2488, "Alexandrite", 28, false, empty_stock);
+        assert_eq!(q2.stock, None, "missing Stock must stop at </td></tr> and not bleed into Median");
+        assert_eq!(q2.price, Some(5_250));
     }
 }

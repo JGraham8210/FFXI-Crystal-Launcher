@@ -9,6 +9,9 @@ pub mod gamepad;
 pub mod graphics;
 pub mod hook_manager;
 pub mod hotkeys;
+pub(crate) mod hotkeys_ll_matcher;
+pub mod hotkeys_win;
+pub(crate) mod hotkeys_win_focus;
 pub(crate) mod http;
 pub mod import;
 pub mod installer;
@@ -38,6 +41,7 @@ pub(crate) mod winreg;
 pub use backups::BackupRecord;
 pub use config::{
     AccountGroup, AccountProfile, AppSettings, CompanionProgram, Installation, LauncherConfig,
+    GRAPHICS_FFXI_DWORD_KEYS, SOUND_FFXI_DWORD_KEYS,
 };
 pub use discord::DiscordStatus;
 pub use game_settings::GameSettingsBackup;
@@ -48,7 +52,7 @@ pub use graphics::{
 pub use hook_manager::{
     CapabilityFlag, GithubCandidate, GithubInspectReport, HookGithubTracking, HookItemKind,
     HookItemSource, HookManagedItem, HookManagerInventory, HookManagerTool,
-    WindowerProfileSummary,
+    WindowerProfileDisplay, WindowerProfileSummary,
 };
 pub use locale::{fmt as i18n_fmt, is_japanese, phrase, t, UiLanguage};
 pub use market::{format_gil, MarketQuote, MarketSearchResult};
@@ -59,9 +63,9 @@ pub use discovery::{
     SnapResult, SystemHealth, WindowControlMode,
 };
 pub use engine::{
-    ffxiah_server_id, AccountLamp, AccountSelectionFilter, AccountView, AppSnapshot,
-    CrashedAccountView, Engine, EngineAction, LastUpdateResult, LsbOpStatus, NewsFilter, PadPreset,
-    FFXIAH_SERVERS,
+    ffxiah_server_id, AccountLamp, AccountOverrideDiagnostics, AccountSelectionFilter, AccountView,
+    AppSnapshot, CopySettingsScope, CrashedAccountView, Engine, EngineAction, LastUpdateResult,
+    LsbOpStatus, NewsFilter, PadPreset, FFXIAH_SERVERS,
 };
 pub use installer::{
     default_installer_dir, default_linux_prefix_dir, format_bytes, official_download_page_url,

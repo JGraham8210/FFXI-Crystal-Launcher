@@ -83,17 +83,27 @@ pub fn detect_wine_version() -> Option<String> {
 
 #[cfg(windows)]
 pub mod win {
-    use std::ffi::{CStr, OsStr};
+    use std::ffi::{c_void, CStr, OsStr};
     use std::os::windows::ffi::OsStrExt;
     use std::path::Path;
     use std::sync::OnceLock;
-    use windows_sys::Win32::Foundation::{FILETIME, HMODULE};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, GENERIC_ALL, HANDLE, HMODULE};
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser, ACL,
+        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+    };
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleFileNameW, GetModuleHandleA, GetModuleHandleExA, GetProcAddress, LoadLibraryExA,
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         LOAD_LIBRARY_SEARCH_SYSTEM32,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessTimes, OpenProcessToken,
+    };
+
+    const ACL_REVISION: u32 = 2;
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
 
     /// Encode a Rust `&str` as a NUL-terminated UTF-16 `Vec<u16>`.
     pub fn to_wide_nul(s: &str) -> Vec<u16> {
@@ -208,27 +218,97 @@ pub mod win {
             Some((to_u64(creation), to_u64(kernel).saturating_add(to_u64(user))))
         }
     }
+
+    /// Self-contained current-user-SID-only `SECURITY_ATTRIBUTES` builder for Win32 named objects
+    /// and private files (`CreateMutex*`, `CreateFileMapping*`, `CreateFileW`), preventing
+    /// cross-user or untrusted SID access/squatting.
+    pub struct OwnerOnlySecurity {
+        _token_buf: Vec<u8>,
+        _acl_buf: Vec<u8>,
+        _sd: Box<SECURITY_DESCRIPTOR>,
+        pub attrs: SECURITY_ATTRIBUTES,
+    }
+
+    impl OwnerOnlySecurity {
+        pub unsafe fn current_user() -> Option<Self> {
+            unsafe {
+                let mut token: HANDLE = std::ptr::null_mut();
+                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
+                    || token.is_null()
+                {
+                    return None;
+                }
+                let mut needed = 0u32;
+                let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+                if needed == 0 || needed > 4096 {
+                    CloseHandle(token);
+                    return None;
+                }
+                let mut token_buf = vec![0u8; needed as usize];
+                let ok = GetTokenInformation(
+                    token,
+                    TokenUser,
+                    token_buf.as_mut_ptr() as *mut c_void,
+                    needed,
+                    &mut needed,
+                );
+                CloseHandle(token);
+                if ok == 0 {
+                    return None;
+                }
+                let tu = &*(token_buf.as_ptr() as *const TOKEN_USER);
+                let sid = tu.User.Sid;
+                if sid.is_null() || IsValidSid(sid) == 0 {
+                    return None;
+                }
+                let sid_len = GetLengthSid(sid) as usize;
+                let acl_len = (std::mem::size_of::<ACL>() + 16 + sid_len + 7) & !7;
+                let mut acl_buf = vec![0u8; acl_len];
+                let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
+                if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0
+                    || AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sid) == 0
+                {
+                    return None;
+                }
+                let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(std::mem::zeroed());
+                let sd_ptr = (&mut *sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+                if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0
+                    || SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0
+                {
+                    return None;
+                }
+                let attrs = SECURITY_ATTRIBUTES {
+                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+                    lpSecurityDescriptor: sd_ptr,
+                    bInheritHandle: 0,
+                };
+                Some(Self {
+                    _token_buf: token_buf,
+                    _acl_buf: acl_buf,
+                    _sd: sd,
+                    attrs,
+                })
+            }
+        }
+
+        pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
+            &self.attrs as *const SECURITY_ATTRIBUTES
+        }
+    }
 }
 
 #[cfg(all(windows, target_arch = "x86"))]
 pub mod x86 {
+    pub use super::win::OwnerOnlySecurity;
     use super::win::path_to_wide_nul;
     use std::ffi::{c_void, CStr};
     use std::path::Path;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use windows_sys::Win32::Foundation::{CloseHandle, BOOL, GENERIC_ALL, HANDLE};
-    use windows_sys::Win32::Security::{
-        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
-        InitializeSecurityDescriptor, IsValidSid, SetSecurityDescriptorDacl, TokenUser, ACL,
-        SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-    };
+    use windows_sys::Win32::Foundation::{BOOL, HANDLE};
     use windows_sys::Win32::System::LibraryLoader::{
         GetModuleHandleA, GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
     };
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-    const ACL_REVISION: u32 = 2;
-    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
     const CP_ACP: u32 = 0;
 
     /// Load a DLL by explicit path with `LOAD_WITH_ALTERED_SEARCH_PATH`.
@@ -391,82 +471,6 @@ pub mod x86 {
             return None;
         }
         Some(unsafe { wide_ptr_to_string_bounded(ptr, 32_768) })
-    }
-
-    /// Self-contained current-user-SID-only `SECURITY_ATTRIBUTES` builder for Win32 named objects
-    /// (`CreateMutex*`, `CreateFileMapping*`), preventing cross-user or untrusted SID squatting.
-    pub struct OwnerOnlySecurity {
-        _token_buf: Vec<u8>,
-        _acl_buf: Vec<u8>,
-        _sd: Box<SECURITY_DESCRIPTOR>,
-        pub attrs: SECURITY_ATTRIBUTES,
-    }
-
-    impl OwnerOnlySecurity {
-        pub unsafe fn current_user() -> Option<Self> {
-            unsafe {
-                let mut token: HANDLE = std::ptr::null_mut();
-                if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0
-                    || token.is_null()
-                {
-                    return None;
-                }
-                let mut needed = 0u32;
-                let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-                if needed == 0 || needed > 4096 {
-                    CloseHandle(token);
-                    return None;
-                }
-                let mut token_buf = vec![0u8; needed as usize];
-                let ok = GetTokenInformation(
-                    token,
-                    TokenUser,
-                    token_buf.as_mut_ptr() as *mut c_void,
-                    needed,
-                    &mut needed,
-                );
-                CloseHandle(token);
-                if ok == 0 {
-                    return None;
-                }
-                let tu = &*(token_buf.as_ptr() as *const TOKEN_USER);
-                let sid = tu.User.Sid;
-                if sid.is_null() || IsValidSid(sid) == 0 {
-                    return None;
-                }
-                let sid_len = GetLengthSid(sid) as usize;
-                let acl_len = (std::mem::size_of::<ACL>() + 16 + sid_len + 7) & !7;
-                let mut acl_buf = vec![0u8; acl_len];
-                let acl_ptr = acl_buf.as_mut_ptr() as *mut ACL;
-                if InitializeAcl(acl_ptr, acl_len as u32, ACL_REVISION) == 0
-                    || AddAccessAllowedAce(acl_ptr, ACL_REVISION, GENERIC_ALL, sid) == 0
-                {
-                    return None;
-                }
-                let mut sd: Box<SECURITY_DESCRIPTOR> = Box::new(std::mem::zeroed());
-                let sd_ptr = (&mut *sd as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
-                if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0
-                    || SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0
-                {
-                    return None;
-                }
-                let attrs = SECURITY_ATTRIBUTES {
-                    nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                    lpSecurityDescriptor: sd_ptr,
-                    bInheritHandle: 0,
-                };
-                Some(Self {
-                    _token_buf: token_buf,
-                    _acl_buf: acl_buf,
-                    _sd: sd,
-                    attrs,
-                })
-            }
-        }
-
-        pub fn as_ptr(&self) -> *const SECURITY_ATTRIBUTES {
-            &self.attrs as *const SECURITY_ATTRIBUTES
-        }
     }
 
     // Kernel32 functions whose `windows-sys` feature flags are not enabled in root `Cargo.toml`.

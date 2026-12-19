@@ -2,7 +2,10 @@ use crate::controller_rig::{
     is_ffxi_code_lit, render_analog_trigger_row, render_pad_binding_row, render_photo_rig_stage,
     PadBindRow, RigStageState,
 };
-use crate::settings_page::{render_settings_for_bar, SettingsDropdown};
+use crate::settings_page::scope_bar::{
+    is_controller_customized, render_scope_bar, ScopeBarKind, DEFAULT_PAD_FLAGS,
+};
+use crate::settings_page::SettingsDropdown;
 use crate::theme::SkylineTheme;
 use crate::widgets::{
     action_btn, bold_txt, card, hbetween, hstack, left_toggle_row, mono_txt, pane_title,
@@ -79,15 +82,27 @@ impl Default for PadBenchState {
     }
 }
 
+pub struct ControllerPaneState<'a> {
+    pub open_dd: Option<SettingsDropdown>,
+    pub copy_menu_open: bool,
+    pub gp: GamepadSnapshot,
+    pub bench: &'a PadBenchState,
+    pub window_width: f32,
+}
+
 pub fn render_controller_pane(
     snap: &AppSnapshot,
-    open_dd: Option<SettingsDropdown>,
-    gp: GamepadSnapshot,
-    bench: &PadBenchState,
-    window_width: f32,
+    state: ControllerPaneState<'_>,
     theme: SkylineTheme,
     cx: &mut Context<CrystalApp>,
 ) -> impl IntoElement {
+    let ControllerPaneState {
+        open_dd,
+        copy_menu_open,
+        gp,
+        bench,
+        window_width,
+    } = state;
     let compact_stage = window_width < 1420.0;
     let stack_columns = window_width < if is_japanese() { 1180.0 } else { 1080.0 };
     let acc = snap.accounts.get(snap.selected_account);
@@ -159,6 +174,17 @@ pub fn render_controller_pane(
                         }))),
                 ),
         )
+        .when(acc.is_some(), |el| {
+            el.child(render_scope_bar(
+                snap,
+                ScopeBarKind::Controller,
+                false,
+                open_dd,
+                copy_menu_open,
+                theme,
+                cx,
+            ))
+        })
         .child(
             vstack(0.0)
                 .rounded(px(12.0))
@@ -213,6 +239,8 @@ pub fn render_controller_pane(
                                                 .bg(if active { rgba(0x62C2FA28) } else { rgba(0xFFFFFF0A) })
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .whitespace_nowrap()
+                                                .hover(|s| s.opacity(0.9))
+                                                .active(|s| s.opacity(0.78))
                                                 .cursor_pointer()
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.pad_bench.selected_pad_slot = Some(slot);
@@ -236,6 +264,7 @@ pub fn render_controller_pane(
                                 .border_color(rgba(0xFFFFFF2E))
                                 .bg(rgba(0xFFFFFF0D))
                                 .hover(|s| s.bg(rgba(0xFFFFFF1F)))
+                                .active(|s| s.opacity(0.78))
                                 .cursor_pointer()
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     if hw_connected {
@@ -318,7 +347,11 @@ pub fn render_controller_pane(
         .when_some(acc, |el, acc| {
             let idx = acc.index;
             let padsin = acc.padsin;
-            let is_custom = padsin != FFXI_XINPUT_DEFAULT_PADSIN;
+            let pad_flags = acc.pad_flags;
+            let block_unfocused_pad = acc.block_unfocused_pad;
+            let bindings_custom = padsin != FFXI_XINPUT_DEFAULT_PADSIN;
+            let options_custom = pad_flags != DEFAULT_PAD_FLAGS || !block_unfocused_pad;
+            let controller_custom = is_controller_customized(acc);
             let swap_label = t(if is_ds { "Swap ×/○" } else { "Swap A/B" });
             let subtitle = if let Some(slot) = remap_slot {
                 fmt::listening_for_slot(ffxi_slot_label(slot))
@@ -328,8 +361,7 @@ pub fn render_controller_pane(
             let left_slots: [usize; 8] = [7, 5, 6, 8, 4, 28, 30, 31];
             let right_slots: [usize; 7] = [1, 3, 2, 9, 0, 25, 12];
 
-            el.child(render_settings_for_bar(snap, acc, open_dd, None, theme, cx))
-                .child(
+            el.child(
                     card(18.0, 12.0, theme)
                         .border_color(if remap_slot.is_some() { theme.ice.opacity(0.55) } else { theme.hairline })
                         .child(
@@ -340,7 +372,7 @@ pub fn render_controller_pane(
                                         .child(
                                             hstack(8.0)
                                                 .child(bold_txt(14.5, theme.ink, t("Button bindings")).whitespace_nowrap())
-                                                .when(is_custom, |r| {
+                                                .when(bindings_custom, |r| {
                                                     r.child(
                                                         pill_badge(t("Custom"), theme.ice_hi, false)
                                                             .rounded(px(999.0))
@@ -357,6 +389,7 @@ pub fn render_controller_pane(
                                                     bold_txt(12.0, theme.sub, swap_label)
                                                         .id("ctrl-swap-confirm-cancel")
                                                         .hover(|s| s.text_color(theme.ice_hi))
+                                                        .active(|s| s.opacity(0.78))
                                                         .whitespace_nowrap()
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -369,6 +402,7 @@ pub fn render_controller_pane(
                                                     bold_txt(12.0, theme.sub, status::pad_preset_label(PadPreset::SteamDeck))
                                                         .id("ctrl-preset-deck")
                                                         .hover(|s| s.text_color(theme.gold))
+                                                        .active(|s| s.opacity(0.78))
                                                         .whitespace_nowrap()
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -377,14 +411,31 @@ pub fn render_controller_pane(
                                                         })),
                                                 )
                                                 .child(
-                                                    bold_txt(12.0, if is_custom { theme.gold } else { theme.sub }, t("Reset defaults"))
+                                                    bold_txt(12.0, if controller_custom { theme.gold } else { theme.sub }, t("Reset defaults"))
                                                         .id("ctrl-reset-default")
                                                         .hover(|s| s.text_color(theme.ink))
+                                                        .active(|s| s.opacity(0.78))
                                                         .whitespace_nowrap()
                                                         .cursor_pointer()
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             this.pad_bench.remap_slot = None;
                                                             this.pad_bench.last_event = t("Restored default XInput bindings").into();
+                                                            for (bit, (&cur, &def)) in
+                                                                pad_flags.iter().zip(DEFAULT_PAD_FLAGS.iter()).enumerate()
+                                                            {
+                                                                if cur != def {
+                                                                    this.dispatch(
+                                                                        EngineAction::TogglePadModeBit { idx, bit },
+                                                                        cx,
+                                                                    );
+                                                                }
+                                                            }
+                                                            if !block_unfocused_pad {
+                                                                this.dispatch(
+                                                                    EngineAction::ToggleAccountPadBlock(idx),
+                                                                    cx,
+                                                                );
+                                                            }
                                                             this.dispatch(EngineAction::ResetAccountPadBindings(idx), cx);
                                                         })),
                                                 ),
@@ -453,7 +504,19 @@ pub fn render_controller_pane(
                         }))
                     };
                     card(18.0, 14.0, theme)
-                        .child(bold_txt(14.5, theme.ink, t("Game options")))
+                        .child(
+                            hstack(8.0)
+                                .child(bold_txt(14.5, theme.ink, t("Game options")))
+                                .when(options_custom, |r| {
+                                    r.child(
+                                        pill_badge(t("Custom"), theme.ice_hi, false)
+                                            .rounded(px(999.0))
+                                            .bg(theme.badge)
+                                            .border_1()
+                                            .border_color(theme.ice.opacity(0.45)),
+                                    )
+                                }),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -464,7 +527,7 @@ pub fn render_controller_pane(
                                     pad_col(&[(1, "Vibration (force feedback)"), (3, "POV hat (D-pad)")], cx).child(left_toggle_row(
                                         "set-pad-unfocused-block",
                                         t("Block unfocused input"),
-                                        "",
+                                        t("Isolates controller input and vibration to the focused FFXI window only (default ON · updates live)."),
                                         acc.block_unfocused_pad,
                                         theme,
                                         cx.listener(move |this, _, _, cx| this.dispatch(EngineAction::ToggleAccountPadBlock(idx), cx)),

@@ -357,6 +357,7 @@ pub unsafe fn patch_iat_in_module(
     replacement: *const c_void,
 ) -> Option<*const c_void> {
     const MAX_THUNKS: usize = 16_384;
+    let rep_addr = replacement as usize;
     let mut found = None;
     unsafe {
         for_each_import_descriptor(
@@ -391,6 +392,7 @@ pub unsafe fn patch_iat_in_module(
                         && let Some(name_ptr_rva) = (thunk as usize).checked_add(2)
                         && name_ptr_rva < image_size
                         && cstr_matches_bounded(base.add(name_ptr_rva), end_ptr, fn_name, false)
+                        && iat.read_unaligned() != rep_addr
                         && let Some(prev) = overwrite_ptr_slot(iat, replacement)
                         && found.is_none()
                     {
@@ -454,6 +456,61 @@ pub unsafe fn patch_iat_by_target_in_module(
     first_prev
 }
 
+/// Patch every IAT entry inside `module` under `dll_name` whose Import Lookup Table (ILT) entry
+/// imports by `ordinal` (`thunk & 0x8000_0000 != 0 && (thunk & 0xFFFF) == ordinal`), regardless of
+/// whether another hook already modified the resolved IAT slot.
+pub unsafe fn patch_iat_by_ordinal_in_module(
+    module: *mut c_void,
+    dll_name: &str,
+    ordinal: u16,
+    replacement: *const c_void,
+) -> Option<*const c_void> {
+    const MAX_THUNKS: usize = 16_384;
+    let rep_addr = replacement as usize;
+    let mut first_prev = None;
+    unsafe {
+        for_each_import_descriptor(
+            module,
+            dll_name,
+            |base, image_size, end_ptr, orig_first_thunk, first_thunk| {
+                if orig_first_thunk == 0
+                    || orig_first_thunk.saturating_add(4) > image_size
+                    || first_thunk.saturating_add(4) > image_size
+                {
+                    return false;
+                }
+                let mut ilt = base.add(orig_first_thunk) as *const u32;
+                let mut iat = base.add(first_thunk) as *mut usize;
+                for _ in 0..MAX_THUNKS {
+                    if (ilt as usize).saturating_add(4) > (end_ptr as usize)
+                        || (iat as usize).saturating_add(4) > (end_ptr as usize)
+                        || !is_readable_range(ilt as *const u8, 4)
+                        || !is_readable_range(iat as *const u8, 4)
+                    {
+                        break;
+                    }
+                    let thunk = ilt.read_unaligned();
+                    if thunk == 0 {
+                        break;
+                    }
+                    if (thunk & 0x8000_0000) != 0
+                        && (thunk & 0xFFFF) as u16 == ordinal
+                        && iat.read_unaligned() != rep_addr
+                        && let Some(prev) = overwrite_ptr_slot(iat, replacement)
+                        && first_prev.is_none()
+                    {
+                        first_prev = Some(prev);
+                    }
+                    ilt = ilt.add(1);
+                    iat = iat.add(1);
+                }
+                false
+            },
+        );
+    }
+    first_prev
+}
+
 /// Enumerate all loaded modules in the current 32-bit process, dynamically growing past 256 DLLs.
 pub unsafe fn loaded_modules() -> Vec<*mut c_void> {
     const MAX_MODULES: usize = 8192;
@@ -492,15 +549,10 @@ pub fn store_orig_once(slot: &AtomicUsize, orig: *const c_void) {
     }
 }
 
-/// Patch one imported function across every currently loaded non-kernel module (excluding our own host binary).
-pub unsafe fn patch_iat_all_modules(
-    dll_name: &str,
-    fn_name: &str,
-    replacement: *const c_void,
-) -> Option<*const c_void> {
+/// Visit every currently loaded non-kernel module in the current process (excluding our own host binary).
+pub unsafe fn for_each_user_module(mut visit: impl FnMut(*mut c_void)) {
     unsafe {
         let self_mod = GetModuleHandleA(std::ptr::null());
-        let mut first_orig = None;
         for module in loaded_modules() {
             if module == self_mod {
                 continue;
@@ -512,12 +564,26 @@ pub unsafe fn patch_iat_all_modules(
             {
                 continue;
             }
+            visit(module);
+        }
+    }
+}
+
+/// Patch one imported function across every currently loaded non-kernel module (excluding our own host binary).
+pub unsafe fn patch_iat_all_modules(
+    dll_name: &str,
+    fn_name: &str,
+    replacement: *const c_void,
+) -> Option<*const c_void> {
+    unsafe {
+        let mut first_orig = None;
+        for_each_user_module(|module| {
             if let Some(orig) = patch_iat_in_module(module, dll_name, fn_name, replacement)
                 && first_orig.is_none()
             {
                 first_orig = Some(orig);
             }
-        }
+        });
         first_orig
     }
 }

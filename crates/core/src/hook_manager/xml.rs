@@ -15,6 +15,8 @@ pub(super) struct TagSpan {
     pub self_closing: bool,
 }
 
+const MAX_ORIG_BACKUP_BYTES: u64 = 4 * 1024 * 1024;
+
 pub(super) fn ensure_one_time_orig_backup(target: &Path) -> Result<(), String> {
     let fname = target.file_name().and_then(|s| s.to_str()).unwrap_or("config");
     reject_if_symlink(target).map_err(|_| format!("Refused symbolic link for {fname}."))?;
@@ -25,7 +27,15 @@ pub(super) fn ensure_one_time_orig_backup(target: &Path) -> Result<(), String> {
     let orig = target.with_file_name(&orig_name);
     reject_if_symlink(&orig).map_err(|_| format!("Refused symbolic link for {orig_name}."))?;
     if fs::symlink_metadata(&orig).is_err() {
-        let bytes = fs::read(target).map_err(|e| format!("Read {fname} failed: {e}"))?;
+        let mut bytes = Vec::new();
+        File::open(target)
+            .and_then(|f| f.take(MAX_ORIG_BACKUP_BYTES + 1).read_to_end(&mut bytes))
+            .map_err(|e| format!("Read {fname} failed: {e}"))?;
+        if bytes.len() as u64 > MAX_ORIG_BACKUP_BYTES {
+            return Err(format!(
+                "Refused backup for {fname}: file exceeds 4 MiB safety limit."
+            ));
+        }
         write_private_atomic(&orig, &bytes)
             .map_err(|e| format!("Backup {orig_name} failed: {e}"))?;
     }
@@ -148,22 +158,64 @@ pub(super) fn extract_all_tag_values(xml: &str, tag: &str) -> Vec<String> {
 }
 
 pub(super) fn extract_attr_value<'a>(header: &'a str, attr: &str) -> Option<&'a str> {
+    let (start, end) = find_attr_value_span(header, attr)?;
+    Some(&header[start..end])
+}
+
+fn find_attr_value_span(header: &str, attr: &str) -> Option<(usize, usize)> {
     let (lower, mut cur) = (header.to_ascii_lowercase(), 0usize);
-    while let Some(rel) = lower[cur..].find(attr) {
+    let attr_lower = attr.to_ascii_lowercase();
+    while let Some(rel) = lower[cur..].find(&attr_lower) {
         let pos = cur + rel;
         let before_ok = pos == 0 || header.as_bytes()[pos - 1].is_ascii_whitespace();
-        let after = header[pos + attr.len()..].trim_start();
+        let after_start = pos + attr_lower.len();
+        let after = header[after_start..].trim_start();
         if before_ok
             && let Some(after_eq) = after.strip_prefix('=')
             && let Some(q) = after_eq.trim_start().chars().next()
             && (q == '"' || q == '\'')
         {
-            let rest = &after_eq.trim_start()[1..];
-            if let Some(end) = rest.find(q) {
-                return Some(&rest[..end]);
+            let trimmed_eq = after_eq.trim_start();
+            let val_start = header.len() - trimmed_eq.len() + 1;
+            if let Some(end_rel) = header[val_start..].find(q) {
+                return Some((val_start, val_start + end_rel));
             }
         }
-        cur = pos + attr.len();
+        cur = after_start;
     }
     None
+}
+
+pub(super) fn replace_attr_value(header: &str, attr: &str, new_val_escaped: &str) -> Option<String> {
+    let (start, end) = find_attr_value_span(header, attr)?;
+    Some(format!(
+        "{}{}{}",
+        &header[..start],
+        new_val_escaped,
+        &header[end..]
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::TestDir;
+
+    #[test]
+    fn ensure_one_time_orig_backup_caps_read_at_4_mib() {
+        let tmp = TestDir::new("xml-backup-cap");
+        let small = tmp.join("settings.xml");
+        fs::write(&small, b"<settings />").unwrap();
+        ensure_one_time_orig_backup(&small).unwrap();
+        assert_eq!(
+            fs::read(tmp.join("settings.xml.crystal-orig")).unwrap(),
+            b"<settings />"
+        );
+
+        let huge = tmp.join("huge.xml");
+        fs::write(&huge, vec![b'x'; (MAX_ORIG_BACKUP_BYTES as usize) + 1]).unwrap();
+        let err = ensure_one_time_orig_backup(&huge).unwrap_err();
+        assert!(err.contains("4 MiB"), "unexpected error: {err}");
+        assert!(!tmp.join("huge.xml.crystal-orig").exists());
+    }
 }

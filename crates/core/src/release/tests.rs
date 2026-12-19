@@ -163,11 +163,36 @@ use crate::util::reject_symlinks_in_tree;
             .stage_with(root.path(), |_, _, _| panic!("should reuse verified file"))
             .unwrap();
         assert_eq!(reused, staged);
-        // Corrupted cached file is caught.
+        // Corrupted cached file is evicted and re-fetched cleanly.
+        fs::write(&staged, b"corrupted!!!").unwrap();
+        let redownloaded = rel
+            .stage_with(root.path(), |_, _, w| {
+                w.write_all(b"hello-world!").unwrap();
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(redownloaded, staged);
+        assert_eq!(fs::read(&redownloaded).unwrap(), b"hello-world!");
+
+        // Quarantined/missing archive inside an existing release_dir is also cleaned and re-fetched.
+        fs::remove_file(&staged).unwrap();
+        assert!(staged.parent().unwrap().is_dir());
+        let recovered = rel
+            .stage_with(root.path(), |_, _, w| {
+                w.write_all(b"hello-world!").unwrap();
+                Ok(true)
+            })
+            .unwrap();
+        assert_eq!(fs::read(&recovered).unwrap(), b"hello-world!");
+
+        // Corrupting cache and returning bad payload on re-fetch still fails with integrity_error.
         fs::write(&staged, b"corrupted!!!").unwrap();
         assert_eq!(
-            rel.stage_with(root.path(), |_, _, _| panic!("should fail integrity"))
-                .unwrap_err(),
+            rel.stage_with(root.path(), |_, _, w| {
+                w.write_all(b"still-bad!!!").unwrap();
+                Ok(true)
+            })
+            .unwrap_err(),
             integrity_error()
         );
     }

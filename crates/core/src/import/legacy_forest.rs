@@ -94,7 +94,7 @@ pub fn import_from_forest(data_dir: &Path) -> Result<ImportBundle, ImportError> 
             auto_login_slot: auto_slot,
             pre_sign_in: None,
             prevent_idle_priority: true,
-            block_unfocused_pad: false,
+            block_unfocused_pad: true,
             playtime_secs: 0,
             sessions_count: 0,
             last_played: None,

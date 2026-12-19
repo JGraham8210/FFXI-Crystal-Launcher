@@ -12,13 +12,14 @@ use crate::layout::FfxiLayout;
 use crate::os_hooks::{
     encode_pool_size, evict_unloaded_module, install_loader_hooks_in_module, install_module_hooks,
     install_xiris_wine_helper_hook, try_claim_hooked_module, SessionAssetPoolGuard,
-    ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN, SESSION_POOL_PREPARED, SESSION_POOL_TARGET,
+    ACTIVE_XINPUT_SLOT, PRELOADED_FFXI_MAIN, SESSION_LOW_VA_COMPAT, SESSION_POOL_PREPARED,
+    SESSION_POOL_TARGET, XINPUT_RUMBLING,
 };
 use crate::polcore_bridge::win32::PolCoreSession;
 use crate::win32_util::win::{path_to_wide_nul, resolve_system_proc};
 use crate::win32_util::x86::load_dll_altered_search;
-use crate::windower_mmf::build_windower_mmf;
 use crate::windower_mmf::win32::WindowerMmfGuard;
+use crate::windower_mmf::build_windower_mmf_with_sync;
 use crystal_ipc::{GraphicsWrapper, HookLayer, LaunchSpec, LogLevel, RuntimeStage};
 use std::ffi::c_void;
 use std::path::Path;
@@ -228,16 +229,13 @@ where
                 }
                 let windower_dir = p.parent().unwrap_or_else(|| Path::new("."));
                 crate::config_guard::win32::init_root(windower_dir);
-                let mmf = build_windower_mmf(spec, windower_dir);
+                let (mmf, display_sync) = build_windower_mmf_with_sync(spec, windower_dir);
                 crate::regvirt::sync_windower_display_to_virtual_registry(
-                    mmf.width,
-                    mmf.height,
-                    mmf.ui_width,
-                    mmf.ui_height,
-                    mmf.fullscreen,
-                    mmf.borderless,
+                    &display_sync,
+                    spec.block_unfocused_pad,
                 );
-                let (guard, h_hook) = WindowerMmfGuard::publish_and_load_hook(p, &mmf)?;
+                let (guard, h_hook) =
+                    WindowerMmfGuard::publish_and_load_hook(p, &mmf, display_sync)?;
                 arm_loaded_hook_module(h_hook, true);
                 *windower_guard = Some(guard);
                 emit_log(
@@ -332,6 +330,7 @@ where
         fn drop(&mut self) {
             PRELOADED_FFXI_MAIN.store(0, Ordering::SeqCst);
             ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
+            XINPUT_RUMBLING.store(false, Ordering::Relaxed);
             crate::crash::clear_child_unhandled_filter();
             let will_stay_alive = !self.shutdown_requested.load(Ordering::Acquire)
                 && !self.exited_with_error
@@ -350,6 +349,7 @@ where
                     let _ = FreeLibrary(self.h_ffxi);
                 }
                 CoFreeUnusedLibraries();
+                crate::os_xinput::on_module_unloaded();
             }
         }
     }
@@ -365,6 +365,7 @@ where
         let _exec_state_guard = ExecutionStateGuard::acquire();
         let _screensaver_guard = ScreensaverGuard::acquire();
         ACTIVE_XINPUT_SLOT.store(u8::MAX, Ordering::Relaxed);
+        XINPUT_RUMBLING.store(false, Ordering::Relaxed);
         emit_stage(RuntimeStage::LoadingGame);
         switch_cwd(ffxi_dir, "ffxi", emit_log);
 
@@ -387,8 +388,26 @@ where
 
         let mut _auto_login_guard = None;
         let mut _runtime_probe_guard = None;
-        SESSION_POOL_TARGET.store(encode_pool_size(spec.asset_pool), Ordering::Release);
+        let (effective_pool, clamped_for_low_va) =
+            crate::asset_pool_split::effective_pool_for_low_va_compat(
+                spec.asset_pool,
+                spec.low_va_compat,
+            );
+        if clamped_for_low_va {
+            emit_log(
+                LogLevel::Info,
+                "pool",
+                format!(
+                    "32-bit external tool compatibility (< 2 GiB VA guard) active: clamping {} asset pool to {} so all allocations stay below 0x80000000",
+                    spec.asset_pool.short_label(),
+                    effective_pool.short_label(),
+                ),
+            );
+        }
+        SESSION_POOL_TARGET.store(encode_pool_size(effective_pool), Ordering::Release);
+        SESSION_LOW_VA_COMPAT.store(spec.low_va_compat, Ordering::Release);
         SESSION_POOL_PREPARED.store(false, Ordering::Release);
+        crate::asset_pool_split::win32::reset_split_init_complete();
         let _asset_pool_guard = SessionAssetPoolGuard;
         let ffxi_main_path = ffxi_dir.join("FFXiMain.dll");
         let h_main = if ffxi_main_path.is_file() {
@@ -414,18 +433,56 @@ where
                 let layout = FfxiLayout::scan(h_main as usize, slice);
                 emit_log(LogLevel::Info, "layout", layout.summary());
 
-                if spec.asset_pool.is_extended()
+                if effective_pool.is_extended()
                     || crate::asset_pool::win32_pool::was_module_patched(h_main as usize)
                 {
                     SESSION_POOL_PREPARED.store(true, Ordering::Release);
-                    match crate::asset_pool::win32_pool::prepare(h_main as usize, spec.asset_pool) {
-                        Ok(prepared) if spec.asset_pool.is_extended() => {
+                    match crate::asset_pool::win32_pool::prepare(
+                        h_main as usize,
+                        effective_pool,
+                        spec.low_va_compat,
+                    ) {
+                        Ok(prepared) if effective_pool.is_extended() => {
                             crate::asset_pool::win32_pool::arm_probe(prepared);
-                            let reused = if prepared.already_applied { ", reused" } else { "" };
-                            emit_log(LogLevel::Info, "pool", format!("Armed {} FFXI asset pool (GnN::MemManager::Init @ +0x{:X}{reused})", spec.asset_pool.short_label(), prepared.init_rva));
+                            if prepared.split_mode {
+                                emit_log(
+                                    LogLevel::Info,
+                                    "pool",
+                                    format!(
+                                        "Armed {} FFXI split-pool allocator (GnN::MemManager::Init @ +0x{:X}; Class 0 prefers >= 2 GiB, Classes 1/4/5/6 < 2 GiB)",
+                                        effective_pool.short_label(),
+                                        prepared.init_rva,
+                                    ),
+                                );
+                            } else {
+                                let reused = if prepared.already_applied { ", reused" } else { "" };
+                                emit_log(
+                                    LogLevel::Info,
+                                    "pool",
+                                    format!(
+                                        "Armed {} FFXI low-VA asset pool (GnN::MemManager::Init @ +0x{:X}{reused}; < 2 GiB compat guard active)",
+                                        effective_pool.short_label(),
+                                        prepared.init_rva,
+                                    ),
+                                );
+                            }
                         }
-                        Ok(prepared) => emit_log(LogLevel::Info, "pool", format!("Restored stock 192 MiB FFXI asset pool (GnN::MemManager::Init @ +0x{:X})", prepared.init_rva)),
-                        Err(err) => emit_log(LogLevel::Warn, "pool", format!("Skipped {} FFXI asset pool ({err}) — launching with stock 192 MiB pool", spec.asset_pool.short_label())),
+                        Ok(prepared) => emit_log(
+                            LogLevel::Info,
+                            "pool",
+                            format!(
+                                "Restored stock 192 MiB FFXI asset pool (GnN::MemManager::Init @ +0x{:X})",
+                                prepared.init_rva
+                            ),
+                        ),
+                        Err(err) => emit_log(
+                            LogLevel::Warn,
+                            "pool",
+                            format!(
+                                "Skipped {} FFXI asset pool ({err}) — launching with stock 192 MiB pool",
+                                effective_pool.short_label()
+                            ),
+                        ),
                     }
                 }
                 crate::asset_pool::win32_pool::note_session_module(h_main as usize);

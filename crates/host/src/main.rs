@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
 mod asset_pool;
+mod asset_pool_split;
 mod audio;
 mod com;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -33,6 +34,8 @@ mod layout;
 #[cfg(all(windows, target_arch = "x86"))]
 mod os_hooks;
 #[cfg(all(windows, target_arch = "x86"))]
+mod os_xinput;
+#[cfg(all(windows, target_arch = "x86"))]
 mod polcore_auth;
 mod polcore_bridge;
 #[cfg(all(windows, target_arch = "x86"))]
@@ -52,19 +55,22 @@ mod sibling_spawn;
 mod win32_util;
 mod window;
 #[cfg(any(test, all(windows, target_arch = "x86")))]
+mod windower_init;
+#[cfg(any(test, all(windows, target_arch = "x86")))]
 mod windower_mmf;
 
 use com::{HostControl, HostSessionCallbacks};
 use crystal_ipc::{
-    decode_token_hex, encode_token_hex, fill_os_random, write_client_handshake, zeroize_byte_slice,
-    zeroize_string_in_place, HostEvent, RuntimeStage, ENV_IPC_ADDR, ENV_IPC_TOKEN,
+    decode_token_hex, write_client_handshake, zeroize_byte_slice, zeroize_string_in_place,
+    HostEvent, RuntimeStage, ENV_IPC_ADDR, ENV_IPC_TOKEN,
 };
 use d3d8::init_gfx_state;
 use eco::EcoController;
 use ipc_loop::{
-    make_hello_event, send_event, send_exit_and_close, spawn_ipc_rx_thread, spawn_telemetry_thread,
-    try_send_event, try_send_exit_and_close, try_send_stack_crash_notice, try_send_stack_warn_log,
-    DeferredSqexMailbox, IpcRxContext, OtpMailbox,
+    clear_reattach_token, init_reattach_token, scrub_reattach_token_for_crash, send_event,
+    send_exit_and_close, send_hello_with_ephemeral_token, spawn_ipc_rx_thread,
+    spawn_telemetry_thread, try_send_event, try_send_exit_and_close, try_send_stack_crash_notice,
+    try_send_stack_warn_log, DeferredSqexMailbox, IpcRxContext, OtpMailbox,
 };
 use sibling_spawn::scrub_env_var;
 use std::net::{TcpListener, TcpStream};
@@ -134,20 +140,16 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
     zeroize_byte_slice(&mut bootstrap_token);
     hs_res?;
 
-    // Generate a distinct in-process 256-bit `reattach_token` (never stored in environment vars)
-    // exclusively for authenticating launcher reattachments on `reattach_listener`.
+    // Generate a distinct in-process 256-bit `reattach_token` strictly off thread stacks
+    // (heap-backed store scrubbed before any crash minidump) exclusively for authenticating
+    // launcher reattachments on `reattach_listener`.
     let reattach_listener = TcpListener::bind("127.0.0.1:0").ok();
     let reattach_port = reattach_listener
         .as_ref()
         .and_then(|l| l.local_addr().ok())
-        .map(|a| a.port());
-    let mut reattach_token = [0u8; 32];
-    let reattach_token_hex = if reattach_port.is_some() && fill_os_random(&mut reattach_token).is_ok()
-    {
-        Some(encode_token_hex(&reattach_token))
-    } else {
-        None
-    };
+        .map(|a| a.port())
+        .filter(|_| init_reattach_token());
+    crash::register_pre_dump_scrubber(scrub_reattach_token_for_crash);
     let start_time = current_process_start_time();
 
     let reader = stream.try_clone()?;
@@ -193,15 +195,7 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
         );
     }
 
-    send_event(
-        &writer,
-        &make_hello_event(
-            wine_version.clone(),
-            reattach_port,
-            reattach_token_hex.clone(),
-            start_time,
-        ),
-    );
+    send_hello_with_ephemeral_token(&writer, wine_version.clone(), reattach_port, start_time);
 
     let game_started = Arc::new(AtomicBool::new(false));
     let signed_in_idle = Arc::new(AtomicBool::new(false));
@@ -223,8 +217,6 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
         reader,
         reattach_listener,
         reattach_port,
-        reattach_token,
-        reattach_token_hex,
         start_time,
         wine_version,
         eco,
@@ -349,6 +341,7 @@ fn run() -> Result<(bool, i32), Box<dyn std::error::Error>> {
     }
 
     shutdown_requested.store(true, Ordering::Release);
+    clear_reattach_token();
     stop_telemetry.store(true, Ordering::Relaxed);
     if let Some(h) = telemetry_handle {
         let _ = h.join();

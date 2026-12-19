@@ -1,7 +1,7 @@
 //! Engine state, background workers, and dispatch handlers for the Windower 4 & Ashita v4
 //! Addon, Plugin & Profile Manager.
 
-use super::poll::ensure_and_open_dir;
+use super::poll::{ensure_and_open_dir, open_path_in_shell};
 use super::Engine;
 use crate::discovery::is_valid_ashita_boot_ini;
 use crate::hook_manager::{
@@ -9,8 +9,8 @@ use crate::hook_manager::{
     GithubUpdateOutcome, HookGithubTracking, HookItemKind, HookManagedItem, HookManagerInventory,
     HookManagerTool, TrackedGithubItem, WindowerProfileSummary,
 };
-use crate::tool_updates::find_case_insensitive_dir;
-use crate::util::{canonicalize_with_tail_no_symlink, is_real_dir, reject_if_symlink};
+use crate::tool_updates::{find_case_insensitive_dir, find_case_insensitive_file};
+use crate::util::{canonicalize_with_tail_no_symlink, is_real_dir, is_real_file, reject_if_symlink};
 use crystal_ipc::HookLayer;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -194,13 +194,14 @@ impl Engine {
     /// Re-scan Windower 4 and Ashita v4 inventories on disk into `self.hook_mgr.cached`
     /// so `Engine::snapshot()` performs zero disk I/O.
     pub(super) fn refresh_hook_manager_cache(&mut self) {
-        let (w_detected, mut w_items, w_profiles, w_catalog_loaded) =
+        let (w_detected, mut w_items, w_profiles, w_catalog_loaded, w_init_count, w_overlap_count) =
             match self.resolved_windower_update_dir().as_deref() {
                 Some(dir) if is_real_dir(dir) => {
                     let (items, profiles, loaded) = hook_manager::scan_windower_inventory(dir);
-                    (true, items, profiles, loaded)
+                    let (init_cnt, overlap_cnt) = hook_manager::windower_init_and_overlap_counts(dir);
+                    (true, items, profiles, loaded, init_cnt, overlap_cnt)
                 }
-                _ => (false, Vec::new(), Vec::new(), false),
+                _ => (false, Vec::new(), Vec::new(), false, 0, 0),
             };
 
         let ini_hint = self.ashita_boot_ini_hint();
@@ -226,6 +227,8 @@ impl Engine {
             windower_profiles: w_profiles,
             windower_catalog_loaded: w_catalog_loaded,
             windower_catalog_busy: self.hook_mgr.catalog_busy,
+            windower_init_txt_count: w_init_count,
+            windower_overlap_count: w_overlap_count,
             ashita_detected: a_detected,
             ashita_boot_inis: a_inis,
             ashita_selected_ini: a_sel,
@@ -488,10 +491,15 @@ impl Engine {
             "Downloading missing Windower LuaCore.dll in background for XIris addon…",
         );
         let tx = self.hook_mgr.tx.clone();
+        let prefer_init_txt = self.config.settings.windower_prefer_init_txt;
         if let Err(err) = std::thread::Builder::new()
             .name("crystal-windower-luacore".into())
             .spawn(move || {
-                let result = hook_manager::install_windower_plugin(&wdir, "LuaCore");
+                let result = hook_manager::install_windower_plugin_with_opts(
+                    &wdir,
+                    "LuaCore",
+                    prefer_init_txt,
+                );
                 let _ = tx.send(HookManagerWorkerMsg::WindowerInstallDone {
                     kind: HookItemKind::Plugin,
                     name: "LuaCore".into(),
@@ -527,12 +535,21 @@ impl Engine {
         self.hook_mgr.sync_transient_flags();
         let tx = self.hook_mgr.tx.clone();
         let item_name = name.clone();
+        let prefer_init_txt = self.config.settings.windower_prefer_init_txt;
         if let Err(err) = std::thread::Builder::new()
             .name("crystal-windower-item-install".into())
             .spawn(move || {
                 let result = match kind {
-                    HookItemKind::Plugin => hook_manager::install_windower_plugin(&dir, &name),
-                    HookItemKind::Addon => hook_manager::install_windower_addon(&dir, &name),
+                    HookItemKind::Plugin => hook_manager::install_windower_plugin_with_opts(
+                        &dir,
+                        &name,
+                        prefer_init_txt,
+                    ),
+                    HookItemKind::Addon => hook_manager::install_windower_addon_with_opts(
+                        &dir,
+                        &name,
+                        prefer_init_txt,
+                    ),
                     HookItemKind::PolPlugin => Err("Windower 4 does not use POL plugins.".into()),
                 };
                 let _ = tx.send(HookManagerWorkerMsg::WindowerInstallDone { kind, name, result });
@@ -575,54 +592,40 @@ impl Engine {
         rename_from: Option<String>,
     ) {
         let Some(dir) = self.require_windower_dir() else { return };
-        match hook_manager::save_windower_profile(&dir, &profile) {
+        let rename_old = rename_from
+            .as_deref()
+            .map(str::trim)
+            .filter(|old| !old.is_empty() && !old.eq_ignore_ascii_case("Default"));
+        match hook_manager::save_windower_profile_with_rename(&dir, &profile, rename_old) {
             Ok(()) => {
                 let p = profile.name.trim().to_string();
-                let mut notice = if p.is_empty() {
+                let notice = if p.is_empty() {
                     "Saved Windower default profile.".into()
                 } else {
                     format!("Saved Windower profile '{p}'.")
                 };
-                if let Some(old_raw) = rename_from {
-                    let old = old_raw.trim();
-                    if !old.is_empty()
-                        && !old.eq_ignore_ascii_case("Default")
-                        && !old.eq_ignore_ascii_case(&p)
-                    {
-                        match hook_manager::delete_windower_profile(&dir, old) {
-                            Ok(()) => {
-                                let rebound_val = (!p.is_empty()).then(|| p.clone());
-                                let mut rebound = false;
-                                for acc in &mut self.config.accounts {
-                                    if acc
-                                        .windower_profile
-                                        .as_deref()
-                                        .is_some_and(|cur| cur.eq_ignore_ascii_case(old))
-                                    {
-                                        acc.windower_profile = rebound_val.clone();
-                                        rebound = true;
-                                    }
-                                }
-                                if rebound {
-                                    self.save_config();
-                                }
-                            }
-                            Err(err) => {
-                                self.logs.warn(
-                                    "hooks",
-                                    format!(
-                                        "Saved Windower profile '{p}', but could not remove previous profile '{old}': {err}"
-                                    ),
-                                );
-                                notice = format!(
-                                    "Saved Windower profile '{p}', but could not remove '{old}': {err}"
-                                );
-                            }
+                if let Some(old) = rename_old
+                    && old != p
+                {
+                    let rebound_val = (!p.is_empty()).then(|| p.clone());
+                    let mut rebound = false;
+                    for acc in &mut self.config.accounts {
+                        if acc
+                            .windower_profile
+                            .as_deref()
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(old))
+                        {
+                            acc.windower_profile = rebound_val.clone();
+                            rebound = true;
                         }
+                    }
+                    if rebound {
+                        self.save_config();
                     }
                 }
                 self.hook_mgr.set_notice(true, notice);
                 self.refresh_hook_profiles();
+                self.refresh_windower_profile_displays();
                 self.refresh_hook_manager_cache();
             }
             Err(err) => self.hook_mgr.set_notice(false, err),
@@ -644,6 +647,7 @@ impl Engine {
                 if cleared { self.save_config(); }
                 self.hook_mgr.set_notice(true, format!("Deleted Windower profile '{trimmed}'."));
                 self.refresh_hook_profiles();
+                self.refresh_windower_profile_displays();
                 self.refresh_hook_manager_cache();
             }
             Err(err) => self.hook_mgr.set_notice(false, err),
@@ -660,7 +664,24 @@ impl Engine {
         self.refresh_hook_manager_cache();
     }
 
+    fn ashita_script_mutation_busy(&self) -> bool {
+        self.is_hook_updating(HookLayer::Ashita4)
+            || self.hook_mgr.github_batch_busy
+            || self
+                .hook_mgr
+                .busy_item
+                .as_ref()
+                .is_some_and(|(tool, _, _)| *tool == HookManagerTool::Ashita4)
+    }
+
     pub(super) fn toggle_ashita_item_action(&mut self, kind: HookItemKind, name: String, enable: bool) {
+        if self.ashita_script_mutation_busy() {
+            self.hook_mgr.set_notice(
+                false,
+                "Wait for the current Ashita v4 addon or plugin task to finish first.",
+            );
+            return;
+        }
         let Some(dir) = self.resolved_hook_dir(HookLayer::Ashita4).filter(|d| is_real_dir(d)) else {
             self.hook_mgr.set_notice(false, "Ashita v4 folder was not found.");
             return;
@@ -731,6 +752,120 @@ impl Engine {
             ensure_and_open_dir(&dir);
         } else {
             self.hook_mgr.set_notice(false, missing_msg);
+        }
+    }
+
+    pub(super) fn reorder_hook_item_action(
+        &mut self,
+        tool: HookManagerTool,
+        kind: HookItemKind,
+        name: String,
+        move_up: bool,
+    ) {
+        let res = match tool {
+            HookManagerTool::Windower4 => {
+                let Some(dir) = self.require_windower_dir() else {
+                    return;
+                };
+                hook_manager::reorder_windower_autoload(&dir, kind, &name, move_up)
+            }
+            HookManagerTool::Ashita4 => {
+                if self.ashita_script_mutation_busy() {
+                    self.hook_mgr.set_notice(
+                        false,
+                        "Wait for the current Ashita v4 addon or plugin task to finish first.",
+                    );
+                    return;
+                }
+                let Some(dir) = self
+                    .resolved_hook_dir(HookLayer::Ashita4)
+                    .filter(|d| is_real_dir(d))
+                else {
+                    self.hook_mgr
+                        .set_notice(false, "Ashita v4 folder was not found.");
+                    return;
+                };
+                let ini = self.hook_mgr.cached.ashita_selected_ini.clone();
+                hook_manager::reorder_ashita_item(&dir, &ini, kind, &name, move_up)
+            }
+        };
+        match res {
+            Ok(()) => {
+                self.hook_mgr.set_notice(
+                    true,
+                    format!(
+                        "Moved '{name}' {} in load order.",
+                        if move_up { "up" } else { "down" }
+                    ),
+                );
+                self.refresh_hook_manager_cache();
+            }
+            Err(err) => self.hook_mgr.set_notice(false, err),
+        }
+    }
+
+    pub(super) fn clean_windower_init_duplicates_action(&mut self) {
+        let Some(dir) = self.require_windower_dir() else {
+            return;
+        };
+        match hook_manager::clean_windower_init_duplicates(&dir) {
+            Ok(removed) => {
+                let msg = if removed == 0 {
+                    "No duplicate entries between settings.xml and scripts/init.txt.".into()
+                } else {
+                    format!("Removed {removed} duplicate <autoload> entry(s) already in init.txt.")
+                };
+                self.logs.info("hooks", &msg);
+                self.hook_mgr.set_notice(true, msg);
+                self.refresh_hook_manager_cache();
+            }
+            Err(err) => self.hook_mgr.set_notice(false, err),
+        }
+    }
+
+    pub(super) fn open_windower_init_script_action(&mut self) {
+        let Some(dir) = self.require_windower_dir() else {
+            return;
+        };
+        if reject_if_symlink(&dir).is_err() {
+            self.hook_mgr
+                .set_notice(false, "Windower 4 folder was not found.");
+            return;
+        }
+        let scripts_dir =
+            find_case_insensitive_dir(&dir, "scripts").unwrap_or_else(|| dir.join("scripts"));
+        let init_file = find_case_insensitive_file(&scripts_dir, "init.txt");
+        let target = init_file.as_deref().unwrap_or(&scripts_dir);
+        if reject_if_symlink(target).is_ok()
+            && let (Ok(cr), Ok(ct)) = (
+                canonicalize_with_tail_no_symlink(&dir),
+                canonicalize_with_tail_no_symlink(target),
+            )
+            && ct.starts_with(&cr)
+        {
+            if is_real_file(target) {
+                open_path_in_shell(target);
+            } else {
+                ensure_and_open_dir(&scripts_dir);
+            }
+        } else {
+            self.hook_mgr
+                .set_notice(false, "Windower scripts folder could not be opened.");
+        }
+    }
+
+    pub(super) fn set_windower_prefer_init_txt_action(&mut self, prefer: bool) {
+        if self.config.settings.windower_prefer_init_txt != prefer {
+            self.config.settings.windower_prefer_init_txt = prefer;
+            self.logs.info(
+                "hooks",
+                if prefer {
+                    "Windower init.txt mode enabled (new installs will not modify settings.xml <autoload>)"
+                } else {
+                    "Windower settings.xml <autoload> mode enabled"
+                },
+            );
+            self.save_config();
         }
     }
 }

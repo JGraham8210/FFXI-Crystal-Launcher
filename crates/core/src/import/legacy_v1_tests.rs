@@ -239,14 +239,14 @@ use super::*;
         assert_eq!(alt.pre_sign_in, Some(false));
         assert!(alt.mute_in_background);
         assert_eq!(alt.eco, EcoMode::Full);
-        assert!(!alt.block_unfocused_pad);
+        assert!(alt.block_unfocused_pad);
 
         assert_eq!(main.target, ServerTarget::Retail { region: Region::Us });
         assert_eq!(main.hook, HookLayer::Windower4);
         assert_eq!(main.auto_login_slot, Some(3));
         assert_eq!(main.pre_sign_in, Some(true));
         assert_eq!(main.eco, EcoMode::Full);
-        assert!(!main.block_unfocused_pad);
+        assert!(main.block_unfocused_pad);
         assert_eq!(main.playtime_secs, 5400);
         assert_eq!(main.sessions_count, 6);
         assert!(main.last_played.is_some());
@@ -383,7 +383,7 @@ use super::*;
         assert_eq!(bundle.installations[0].wrapper, GraphicsWrapper::DgVoodoo2);
         assert_eq!(bundle.accounts[0].profile.hook, HookLayer::Vanilla);
         assert_eq!(bundle.accounts[0].profile.eco, EcoMode::Full);
-        assert!(!bundle.accounts[0].profile.block_unfocused_pad);
+        assert!(bundle.accounts[0].profile.block_unfocused_pad);
         assert_eq!(
             bundle.accounts[0].profile.virtual_config.window_pos,
             Some((40, 20))
@@ -392,7 +392,7 @@ use super::*;
 
         assert_eq!(bundle.accounts[1].profile.hook, HookLayer::Ashita4);
         assert_eq!(bundle.accounts[1].profile.eco, EcoMode::Full);
-        assert!(!bundle.accounts[1].profile.block_unfocused_pad);
+        assert!(bundle.accounts[1].profile.block_unfocused_pad);
         assert_eq!(key_priv.len(), 40);
 
         let features_with_size = serde_json::json!({

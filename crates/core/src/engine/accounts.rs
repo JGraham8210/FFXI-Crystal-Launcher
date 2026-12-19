@@ -460,9 +460,10 @@ impl Engine {
     }
 
     pub(super) fn reset_account_graphics_defaults(&mut self, idx: usize) {
+        let settings = &self.config.settings;
         if let Some(acc) = self.config.accounts.get_mut(idx) {
             let name = acc.name.clone();
-            acc.reset_graphics_defaults();
+            acc.reset_graphics_defaults_for(settings);
             self.save_config();
             self.logs.info(
                 "graphics",
@@ -472,9 +473,10 @@ impl Engine {
     }
 
     pub(super) fn reset_account_sound_defaults(&mut self, idx: usize) {
+        let settings = &self.config.settings;
         if let Some(acc) = self.config.accounts.get_mut(idx) {
             let name = acc.name.clone();
-            acc.reset_sound_and_interface_defaults();
+            acc.reset_sound_and_interface_defaults_for(settings);
             self.save_config();
             self.logs.info(
                 "sound",
@@ -751,7 +753,7 @@ pub(super) fn starter_profile(
         auto_login_slot: Some(1),
         pre_sign_in: None,
         prevent_idle_priority: true,
-        block_unfocused_pad: is_priv || n > 1,
+        block_unfocused_pad: true,
         playtime_secs: 0,
         sessions_count: 0,
         last_played: None,
@@ -765,7 +767,7 @@ pub(super) fn starter_profile(
 }
 
 pub(super) fn parse_pad_flags(raw: Option<&str>) -> [bool; 6] {
-    let mut flags = [true, false, true, true, true, true];
+    let mut flags = [true, false, true, true, false, true];
     let Some(s) = raw else {
         return flags;
     };
